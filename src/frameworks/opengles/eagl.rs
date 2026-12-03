@@ -3094,6 +3094,17 @@ fn direct_present_probe_pending() -> bool {
     if DIRECT_PRESENT_PROBE_DONE.load(Ordering::Relaxed) {
         return false;
     }
+    // On iOS the window is a Metal-backed drawable that glReadPixels cannot
+    // read reliably, so the window sample comes back black even when the
+    // present worked, and a game whose first frames are dim (a fade-in from
+    // black, as in Pixel Gun 3D's splash) was judged "broken" and moved to the
+    // readback path, which stops updating the iOS window altogether. The GPU
+    // path is the one that works there, so skip the check entirely.
+    if cfg!(target_os = "ios") {
+        DIRECT_PRESENT_PROBE_DONE.store(true, Ordering::Relaxed);
+        log!("EAGL presenter: iOS host, keeping the GPU present path (no black-frame check).");
+        return false;
+    }
     let frame = DIRECT_PRESENT_PROBE_FRAMES.fetch_add(1, Ordering::Relaxed);
     if frame >= DIRECT_PRESENT_PROBE_MAX_FRAMES {
         DIRECT_PRESENT_PROBE_DONE.store(true, Ordering::Relaxed);

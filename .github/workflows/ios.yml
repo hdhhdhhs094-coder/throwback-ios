@@ -49,10 +49,31 @@ jobs:
             -import-objc-header platform/ios/Sources/TouchHLEHost-Bridging-Header.h \
             platform/ios/Sources/*.swift
 
-      - name: Cache Rust builds
-        uses: Swatinem/rust-cache@v2
+      # sccache keeps compiled Rust crates and C/C++ objects (dynarmic, SDL)
+      # between runs. A restored target folder did not help: checkout gives
+      # every file a new timestamp, so Cargo and CMake rebuilt everything.
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Use sccache for Rust, C and C++
+        run: |
+          {
+            echo "SCCACHE_GHA_ENABLED=true"
+            echo "RUSTC_WRAPPER=sccache"
+            echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
+            echo "CARGO_INCREMENTAL=0"
+          } >> "$GITHUB_ENV"
+
+      - name: Cache Cargo downloads
+        uses: actions/cache@v4
         with:
-          workspaces: ". -> build/rust-ios-native"
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-
 
       - name: Cache Boost
         id: cache-boost
@@ -79,6 +100,10 @@ jobs:
 
       - name: Build the core and the app
         run: sh platform/ios/scripts/build-host.sh iphoneos Release
+
+      - name: Show cache hits
+        if: always()
+        run: sccache --show-stats || true
 
       - name: Package the IPAs
         run: |
