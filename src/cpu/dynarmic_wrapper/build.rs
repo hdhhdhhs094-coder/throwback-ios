@@ -51,6 +51,10 @@ fn main() {
     build.define("DYNARMIC_TESTS", "OFF");
     build.define("DYNARMIC_USE_BUNDLED_EXTERNALS", "ON");
     build.define("CMAKE_POLICY_VERSION_MINIMUM", "3.5");
+    // The precompiled header gets an `-Xarch_arm64 -arch arm64` argument on
+    // Apple targets, which sccache (used by CI to cache C++ objects) mangles.
+    // sccache cannot cache PCH users anyway, so build without one.
+    build.define("CMAKE_DISABLE_PRECOMPILE_HEADERS", "ON");
 
     // The fmt library bundled with dynarmic (v10.1.0) uses a `consteval`
     // constructor for `basic_format_string` to perform compile-time format
