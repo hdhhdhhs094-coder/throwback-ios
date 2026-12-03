@@ -423,3 +423,9 @@ com.gameloft.BackStab: --zero-memory-on-alloc
 # request times out and the game continues, and let the launcher-era Vungle
 # SDK recreate its SQLite journal files.
 fi.twomenandadog.zombiecatchers: --ignore-main-runloop-stop --device-family=iphone-4
+
+# Pixel Gun 3D (Unity 4.5, Mono). Its splash fades in from black, which made
+# --present-mode=auto fall back to readback, and the readback path stops
+# updating the iOS window. It checks its version online at startup and its
+# Mono heap outgrows the 3GS profile.
+zombiegun3d.YLQ9477Q2U: --present-mode=direct --device-family=iphone-4s --memory-limit=512 --allow-network-access
