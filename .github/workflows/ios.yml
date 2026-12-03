@@ -1,0 +1,96 @@
+name: Build iOS app
+
+# Builds Throwback with both emulator cores (HyperHLE from this repository and
+# touchHLE 0.2.3) and uploads the unsigned and TrollStore IPAs.
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # touchHLE 0.2.3 packaged as an iOS core dylib.
+  TOUCHHLE_CORE_URL: https://github.com/johnny901901901/touchHLE.git
+  TOUCHHLE_CORE_BRANCH: ios-core-dylib
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - name: Check out Throwback
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Check out the touchHLE core
+        run: |
+          git clone --depth 1 --branch "$TOUCHHLE_CORE_BRANCH" \
+            --recurse-submodules --shallow-submodules \
+            "$TOUCHHLE_CORE_URL" "$RUNNER_TEMP/touchHLE"
+
+      - name: Cache Boost
+        id: cache-boost
+        uses: actions/cache@v4
+        with:
+          path: vendor/boost
+          key: boost_1_81_0_headers
+
+      - name: Download Boost
+        if: steps.cache-boost.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -O "https://archives.boost.io/release/1.81.0/source/boost_1_81_0.tar.gz"
+          mkdir -p vendor
+          tar xzf boost_1_81_0.tar.gz -C vendor
+          mv vendor/boost_1_81_0 vendor/boost
+
+      - name: Install tools
+        run: |
+          brew install ninja ldid
+          rustup target add aarch64-apple-ios
+
+      - name: Cache Rust builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            build/rust-ios-native
+            ${{ runner.temp }}/touchHLE/build/rust-ios-native
+          key: rust-ios-${{ hashFiles('Cargo.lock', 'platform/ios/rust-entry/Cargo.toml') }}
+          restore-keys: rust-ios-
+
+      - name: Build SDL2
+        run: sh platform/ios/scripts/build-sdl-shared.sh iphoneos
+
+      - name: Build cores and app
+        run: |
+          TOUCHHLE_CORE_REPO="$RUNNER_TEMP/touchHLE" \
+            sh platform/ios/scripts/build-host.sh iphoneos Release
+
+      - name: Package IPAs
+        run: |
+          sh platform/ios/scripts/package-ipa.sh "$PWD/dist/Throwback-unsigned.ipa"
+          sh platform/ios/scripts/package-ipa.sh --trollstore "$PWD/dist/Throwback-trollstore.ipa"
+          ls -la dist
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Throwback-unsigned
+          path: dist/Throwback-unsigned.ipa
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload TrollStore IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Throwback-trollstore
+          path: dist/Throwback-trollstore.ipa
+          if-no-files-found: error
+          compression-level: 0
