@@ -7,6 +7,11 @@ on:
   push:
     branches: [ "main" ]
   workflow_dispatch:
+    inputs:
+      full_optimization:
+        description: "Full optimization (fat LTO, one codegen unit): slowest build, a few percent faster emulation"
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -63,6 +68,17 @@ jobs:
             echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
             echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
             echo "CARGO_INCREMENTAL=0"
+          } >> "$GITHUB_ENV"
+
+      # Cargo.toml's release profile is fat LTO with one codegen unit: the best
+      # code, but the final crate then compiles on a single thread and nothing
+      # can be cached. Everyday builds use thin LTO and 16 units instead.
+      - name: Choose the build profile
+        if: ${{ !inputs.full_optimization }}
+        run: |
+          {
+            echo "CARGO_PROFILE_RELEASE_LTO=thin"
+            echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16"
           } >> "$GITHUB_ENV"
 
       - name: Cache Cargo downloads

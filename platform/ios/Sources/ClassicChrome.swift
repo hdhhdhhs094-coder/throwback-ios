@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 
 // Colors sampled at one point per pixel from the 2013 UIKit Controls screen.
@@ -12,23 +13,11 @@ enum ClassicChrome {
     static let header = color(76, 86, 108)
     static let value = color(56, 84, 135)
     static let rule = color(171, 175, 183)
-    static let navigation = LinearGradient(stops: [
-        .init(color: color(213, 221, 232), location: 0),
-        .init(color: color(191, 205, 222), location: 0.025),
-        .init(color: color(172, 188, 208), location: 0.23),
-        .init(color: color(138, 158, 185), location: 0.50),
-        .init(color: color(110, 133, 166), location: 0.74),
-        .init(color: color(88, 114, 151), location: 0.97),
-        .init(color: color(69, 97, 131), location: 1)
-    ], startPoint: .top, endPoint: .bottom)
-    static let button = LinearGradient(stops: [
-        .init(color: color(163, 181, 204), location: 0),
-        .init(color: color(112, 139, 174), location: 0.48),
-        .init(color: color(92, 120, 159), location: 0.50),
-        .init(color: color(65, 93, 133), location: 1)
-    ], startPoint: .top, endPoint: .bottom)
-    static let selected = LinearGradient(colors: [color(106, 159, 223), color(38, 99, 186)],
-                                         startPoint: .top, endPoint: .bottom)
+    /// Bar, bar-button and highlighted-button gradients follow the chosen theme.
+    static var navigation: LinearGradient { RetroTheme.current.bar }
+    static var button: LinearGradient { RetroTheme.current.button }
+    static var selected: LinearGradient { RetroTheme.current.selected }
+
     static func gameControl() -> UIButton.Configuration {
         let size = CGSize(width: 20, height: 32)
         let plate = UIGraphicsImageRenderer(size: size).image { image in
@@ -121,6 +110,7 @@ private struct ClassicButtonShape: Shape {
 }
 
 struct ClassicPage<Leading: View, Trailing: View, Content: View>: View {
+    @AppStorage(RetroTheme.storageKey) private var themeRaw = 0
     let title: String
     @ViewBuilder var leading: () -> Leading
     @ViewBuilder var trailing: () -> Trailing
@@ -144,7 +134,7 @@ struct ClassicPage<Leading: View, Trailing: View, Content: View>: View {
             }
             .frame(height: 44)
             .background(ClassicChrome.navigation)
-            .background(ClassicChrome.color(69, 97, 131).ignoresSafeArea(edges: .top))
+            .background(RetroTheme.current.barBottom.ignoresSafeArea(edges: .top))
             content()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -201,7 +191,7 @@ struct ClassicToggle: ToggleStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         HStack {
-            Button { configuration.isOn.toggle() } label: {
+            Button { RetroSound.play(.toggle); configuration.isOn.toggle() } label: {
                 configuration.label.frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
             }
@@ -263,6 +253,7 @@ struct ClassicToggle: ToggleStyle {
                 .onEnded { value in
                     let dx = value.translation.width
                     let target = abs(dx) < 4 ? !isOn : (isOn ? travel : 0) + dx >= travel / 2
+                    if target != isOn { RetroSound.play(.toggle) }
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
                         delta = nil
                         isOn = target
@@ -336,13 +327,11 @@ struct ClassicChoiceRow: View {
 }
 
 struct ClassicWallpaper: View {
+    @AppStorage(RetroWallpaper.storageKey) private var wallpaperRaw = 0
+
     var body: some View {
-        GeometryReader { bounds in
-            Image("touchHLE_wallpaper").resizable().scaledToFill()
-                .frame(width: bounds.size.width, height: bounds.size.height)
-                .clipped()
-        }
-        .accessibilityHidden(true)
+        RetroWallpaper(rawValue: wallpaperRaw).map { RetroWallpaperView(wallpaper: $0) }
+            ?? RetroWallpaperView(wallpaper: .blueMarble)
     }
 }
 
@@ -409,6 +398,7 @@ struct ClassicLockScreen: View {
                                     .onChanged { drag = $0.translation.width }
                                     .onEnded { value in
                                         if value.translation.width >= travel * 0.96 {
+                                            RetroSound.play(.unlock)
                                             unlock()
                                         } else {
                                             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { drag = 0 }
@@ -417,7 +407,7 @@ struct ClassicLockScreen: View {
                         }
                         .coordinateSpace(name: "lock-track")
                         .accessibilityRepresentation {
-                            Button("Slide to unlock", action: unlock)
+                            Button("Slide to unlock") { RetroSound.play(.unlock); unlock() }
                         }
                     }
                     .frame(height: 50).padding(.horizontal, 18).padding(.vertical, 22)
@@ -450,14 +440,15 @@ struct ClassicDeleteAlert: View {
     var body: some View {
         ZStack {
             Color.black.opacity(0.4).ignoresSafeArea().onTapGesture(perform: cancel)
+                .onAppear { RetroSound.play(.alert) }
             VStack(spacing: 9) {
                 Text("Delete “\(name)”?").font(.custom("HelveticaNeue-Bold", size: 18))
                     .accessibilityFocused($focused)
                 Text("Remove “\(name)” from your library?")
                     .font(.custom("HelveticaNeue", size: 16))
                 HStack(spacing: 6) {
-                    Button(action: cancel) { Text("Cancel").fontWeight(.bold).frame(maxWidth: .infinity) }
-                    Button(action: delete) { Text("Delete").frame(maxWidth: .infinity) }
+                    Button { RetroSound.play(.tap); cancel() } label: { Text("Cancel").fontWeight(.bold).frame(maxWidth: .infinity) }
+                    Button { RetroSound.play(.delete); delete() } label: { Text("Delete").frame(maxWidth: .infinity) }
                 }
                 .buttonStyle(ClassicBarButton(alert: true))
             }
@@ -479,5 +470,360 @@ struct ClassicDeleteAlert: View {
         }
         .onAppear { focused = true }
         .accessibilityAction(.escape, cancel)
+    }
+}
+
+
+// MARK: - Throwback retro themes, wallpapers, icons and sounds
+//
+// Everything here is drawn or synthesized in code. It is inspired by the
+// iPod touch / iOS 6 era (glossy bars, pinstripes, shiny icons, a glass dock),
+// but uses no Apple artwork or sound files.
+
+/// The colour of the bars and buttons.
+enum RetroTheme: Int, CaseIterable, Identifiable {
+    case classicBlue, graphite, cherry, mint, grape, sunset
+
+    static let storageKey = "retroTheme"
+
+    var id: Int { rawValue }
+
+    static var current: RetroTheme {
+        RetroTheme(rawValue: UserDefaults.standard.integer(forKey: storageKey)) ?? .classicBlue
+    }
+
+    var name: String {
+        switch self {
+        case .classicBlue: return "Classic Blue"
+        case .graphite: return "Graphite"
+        case .cherry: return "Cherry"
+        case .mint: return "Mint"
+        case .grape: return "Grape"
+        case .sunset: return "Sunset"
+        }
+    }
+
+    /// The bar's base colour, before the gloss is applied.
+    private var base: (Double, Double, Double) {
+        switch self {
+        case .classicBlue: return (110, 133, 166)
+        case .graphite: return (78, 80, 86)
+        case .cherry: return (170, 48, 52)
+        case .mint: return (52, 150, 112)
+        case .grape: return (112, 76, 160)
+        case .sunset: return (226, 116, 44)
+        }
+    }
+
+    private func shade(_ factor: Double) -> Color {
+        let (r, g, b) = base
+        func f(_ c: Double) -> Double {
+            factor >= 1 ? c + (255 - c) * (factor - 1) : c * factor
+        }
+        return Color(.sRGB, red: f(r) / 255, green: f(g) / 255, blue: f(b) / 255, opacity: 1)
+    }
+
+    /// Light at the top, a soft highlight, darker towards the bottom.
+    var bar: LinearGradient {
+        LinearGradient(stops: [
+            .init(color: shade(1.62), location: 0),
+            .init(color: shade(1.42), location: 0.025),
+            .init(color: shade(1.25), location: 0.23),
+            .init(color: shade(1.0), location: 0.50),
+            .init(color: shade(0.84), location: 0.74),
+            .init(color: shade(0.70), location: 0.97),
+            .init(color: shade(0.60), location: 1)
+        ], startPoint: .top, endPoint: .bottom)
+    }
+
+    var barBottom: Color { shade(0.60) }
+
+    /// Buttons have the hard glossy split in the middle.
+    var button: LinearGradient {
+        LinearGradient(stops: [
+            .init(color: shade(1.30), location: 0),
+            .init(color: shade(1.02), location: 0.48),
+            .init(color: shade(0.86), location: 0.50),
+            .init(color: shade(0.62), location: 1)
+        ], startPoint: .top, endPoint: .bottom)
+    }
+
+    var selected: LinearGradient {
+        LinearGradient(stops: [
+            .init(color: shade(1.45), location: 0),
+            .init(color: shade(1.12), location: 0.48),
+            .init(color: shade(0.95), location: 0.50),
+            .init(color: shade(0.78), location: 1)
+        ], startPoint: .top, endPoint: .bottom)
+    }
+
+    var accent: Color { shade(0.95) }
+}
+
+/// The picture behind the home and lock screens.
+enum RetroWallpaper: Int, CaseIterable, Identifiable {
+    case blueMarble, aurora, starfield, sunset, linen, pinstripe, themeGlow
+
+    static let storageKey = "retroWallpaper"
+
+    var id: Int { rawValue }
+
+    var name: String {
+        switch self {
+        case .blueMarble: return "Blue Marble"
+        case .aurora: return "Aurora"
+        case .starfield: return "Starfield"
+        case .sunset: return "Sunset"
+        case .linen: return "Linen"
+        case .pinstripe: return "Pinstripe"
+        case .themeGlow: return "Theme Glow"
+        }
+    }
+}
+
+struct RetroWallpaperView: View {
+    let wallpaper: RetroWallpaper
+
+    var body: some View {
+        GeometryReader { bounds in
+            content
+                .frame(width: bounds.size.width, height: bounds.size.height)
+                .clipped()
+        }
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch wallpaper {
+        case .blueMarble:
+            ZStack {
+                Color.black
+                Image("touchHLE_wallpaper").resizable().scaledToFill()
+            }
+        case .aurora:
+            ZStack {
+                Color(red: 0.03, green: 0.05, blue: 0.14)
+                RadialGradient(colors: [Color(red: 0.2, green: 0.9, blue: 0.6).opacity(0.75), .clear],
+                               center: UnitPoint(x: 0.25, y: 0.3), startRadius: 0, endRadius: 360)
+                RadialGradient(colors: [Color(red: 0.45, green: 0.3, blue: 1).opacity(0.7), .clear],
+                               center: UnitPoint(x: 0.8, y: 0.45), startRadius: 0, endRadius: 380)
+                RadialGradient(colors: [Color(red: 0.1, green: 0.5, blue: 1).opacity(0.6), .clear],
+                               center: UnitPoint(x: 0.5, y: 0.9), startRadius: 0, endRadius: 420)
+            }
+        case .starfield:
+            Canvas { ctx, size in
+                ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .linearGradient(
+                    Gradient(colors: [Color(red: 0.01, green: 0.01, blue: 0.06), Color(red: 0.06, green: 0.04, blue: 0.16)]),
+                    startPoint: .zero, endPoint: CGPoint(x: 0, y: size.height)))
+                var seed: UInt64 = 0x5EED
+                func next() -> Double {
+                    seed = seed &* 6364136223846793005 &+ 1442695040888963407
+                    return Double(seed >> 33) / Double(1 << 31)
+                }
+                for _ in 0..<260 {
+                    let x = next() * size.width, y = next() * size.height
+                    let r = 0.4 + next() * 1.4
+                    ctx.fill(Path(ellipseIn: CGRect(x: x, y: y, width: r, height: r)),
+                             with: .color(.white.opacity(0.35 + next() * 0.65)))
+                }
+            }
+        case .sunset:
+            LinearGradient(colors: [Color(red: 0.16, green: 0.1, blue: 0.35), Color(red: 0.85, green: 0.3, blue: 0.4),
+                                    Color(red: 1, green: 0.62, blue: 0.3), Color(red: 1, green: 0.85, blue: 0.55)],
+                           startPoint: .top, endPoint: .bottom)
+        case .linen:
+            Canvas { ctx, size in
+                ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color(white: 0.2)))
+                var seed: UInt64 = 0x11AE
+                func next() -> Double {
+                    seed = seed &* 6364136223846793005 &+ 1442695040888963407
+                    return Double(seed >> 33) / Double(1 << 31)
+                }
+                for y in stride(from: 0.0, to: size.height, by: 2) {
+                    ctx.fill(Path(CGRect(x: 0, y: y, width: size.width, height: 1)),
+                             with: .color(.white.opacity(0.015 + next() * 0.03)))
+                }
+                for x in stride(from: 0.0, to: size.width, by: 2) {
+                    ctx.fill(Path(CGRect(x: x, y: 0, width: 1, height: size.height)),
+                             with: .color(.black.opacity(0.02 + next() * 0.04)))
+                }
+            }
+        case .pinstripe:
+            ClassicStripes()
+        case .themeGlow:
+            ZStack {
+                RetroTheme.current.barBottom
+                RadialGradient(colors: [RetroTheme.current.accent.opacity(0.9), .black.opacity(0.85)],
+                               center: .top, startRadius: 10, endRadius: 700)
+            }
+        }
+    }
+}
+
+/// The shine on an icon: a bright arc over its top half.
+struct RetroGloss: View {
+    var cornerRadius: CGFloat
+
+    var body: some View {
+        GeometryReader { g in
+            Ellipse()
+                .fill(LinearGradient(colors: [.white.opacity(0.62), .white.opacity(0.12)],
+                                     startPoint: .top, endPoint: .bottom))
+                .frame(width: g.size.width * 1.7, height: g.size.height * 0.95)
+                .offset(x: -g.size.width * 0.35, y: -g.size.height * 0.47)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .allowsHitTesting(false)
+    }
+}
+
+/// An app-style icon drawn from a symbol, for the dock.
+struct RetroSymbolIcon: View {
+    let systemImage: String
+    var tint: Color? = nil
+    var size: CGFloat = 57
+    @AppStorage("retroIconGloss") private var gloss = true
+    @AppStorage(RetroTheme.storageKey) private var themeRaw = 0
+
+    var body: some View {
+        let radius = size * 0.2
+        ZStack {
+            if let tint {
+                LinearGradient(colors: [tint.opacity(0.75), tint], startPoint: .top, endPoint: .bottom)
+            } else {
+                RetroTheme.current.button
+            }
+            Image(systemName: systemImage)
+                .font(.system(size: size * 0.46, weight: .bold))
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.45), radius: 0, y: -1)
+            if gloss { RetroGloss(cornerRadius: radius) }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .shadow(color: .black.opacity(0.5), radius: 2, y: 2)
+    }
+}
+
+/// The glass shelf at the bottom of the home screen.
+struct RetroDock<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 0, content: content)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+            .frame(maxWidth: .infinity)
+            .background(
+                ZStack(alignment: .top) {
+                    LinearGradient(colors: [.white.opacity(0.32), .white.opacity(0.12), .black.opacity(0.25)],
+                                   startPoint: .top, endPoint: .bottom)
+                    Color.white.opacity(0.55).frame(height: 1)
+                }
+                .ignoresSafeArea(edges: .bottom)
+            )
+    }
+}
+
+/// Sound effects, synthesized once and kept in memory.
+enum RetroSound: CaseIterable {
+    case tap, toggle, unlock, launch, delete, alert
+
+    static let storageKey = "retroSounds"
+
+    private static var players: [RetroSound: AVAudioPlayer] = [:]
+
+    static func play(_ sound: RetroSound) {
+        let enabled = UserDefaults.standard.object(forKey: storageKey) as? Bool ?? true
+        guard enabled else { return }
+        if players[sound] == nil, let player = try? AVAudioPlayer(data: sound.wav) {
+            player.volume = 0.6
+            player.prepareToPlay()
+            players[sound] = player
+        }
+        guard let player = players[sound] else { return }
+        player.currentTime = 0
+        player.play()
+    }
+
+    private static let rate = 44_100.0
+
+    /// Samples in -1...1.
+    private var samples: [Double] {
+        let r = RetroSound.rate
+        var noiseSeed: UInt32 = 0x1234_5678
+        func noise() -> Double {
+            noiseSeed ^= noiseSeed << 13
+            noiseSeed ^= noiseSeed >> 17
+            noiseSeed ^= noiseSeed << 5
+            return Double(noiseSeed) / Double(UInt32.max) * 2 - 1
+        }
+        func tick(_ t: Double, freq: Double, decay: Double) -> Double {
+            (sin(2 * .pi * freq * t) * 0.7 + noise() * 0.3) * exp(-t * decay)
+        }
+        switch self {
+        case .tap:
+            return (0..<Int(r * 0.03)).map { i in tick(Double(i) / r, freq: 2600, decay: 260) * 0.8 }
+        case .toggle:
+            return (0..<Int(r * 0.04)).map { i in tick(Double(i) / r, freq: 1800, decay: 180) * 0.9 }
+        case .unlock:
+            // Two latch clicks, the second higher.
+            let n = Int(r * 0.16)
+            return (0..<n).map { i in
+                let t = Double(i) / r
+                let a = tick(t, freq: 1500, decay: 140)
+                let b = t > 0.07 ? tick(t - 0.07, freq: 2300, decay: 150) : 0
+                return (a + b) * 0.8
+            }
+        case .launch:
+            // A soft rising whoosh.
+            var low = 0.0
+            let n = Int(r * 0.22)
+            return (0..<n).map { i in
+                let t = Double(i) / r
+                let k = 0.02 + 0.25 * (t / 0.22)
+                low += (noise() - low) * k
+                let env = sin(.pi * t / 0.22)
+                return low * env * 1.4
+            }
+        case .delete:
+            // A pop that falls in pitch.
+            var phase = 0.0
+            let n = Int(r * 0.12)
+            return (0..<n).map { i in
+                let t = Double(i) / r
+                let freq = 700 * exp(-t * 14) + 160
+                phase += 2 * .pi * freq / r
+                return sin(phase) * exp(-t * 28) * 0.9
+            }
+        case .alert:
+            // Two gentle bell notes.
+            let n = Int(r * 0.5)
+            return (0..<n).map { i in
+                let t = Double(i) / r
+                let a = sin(2 * .pi * 1320 * t) * exp(-t * 7)
+                let b = t > 0.12 ? sin(2 * .pi * 990 * (t - 0.12)) * exp(-(t - 0.12) * 7) : 0
+                return (a + b) * 0.35
+            }
+        }
+    }
+
+    /// 16-bit mono PCM in a WAV container.
+    private var wav: Data {
+        let pcm = samples.map { Int16(max(-1, min(1, $0)) * 32_000) }
+        var data = Data()
+        func append<T: FixedWidthInteger>(_ value: T) {
+            withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
+        }
+        let byteCount = UInt32(pcm.count * 2)
+        data.append(contentsOf: Array("RIFF".utf8)); append(UInt32(36) + byteCount)
+        data.append(contentsOf: Array("WAVE".utf8))
+        data.append(contentsOf: Array("fmt ".utf8)); append(UInt32(16))
+        append(UInt16(1)); append(UInt16(1)); append(UInt32(44_100)); append(UInt32(88_200))
+        append(UInt16(2)); append(UInt16(16))
+        data.append(contentsOf: Array("data".utf8)); append(byteCount)
+        for sample in pcm { append(sample) }
+        return data
     }
 }
