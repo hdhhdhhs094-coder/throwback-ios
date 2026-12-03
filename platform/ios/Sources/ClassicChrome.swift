@@ -760,50 +760,60 @@ enum RetroSound: CaseIterable {
             return Double(noiseSeed) / Double(UInt32.max) * 2 - 1
         }
         func tick(_ t: Double, freq: Double, decay: Double) -> Double {
-            (sin(2 * .pi * freq * t) * 0.7 + noise() * 0.3) * exp(-t * decay)
+            let tone: Double = sin(2 * Double.pi * freq * t) * 0.7
+            let hiss: Double = noise() * 0.3
+            return (tone + hiss) * exp(-t * decay)
         }
         switch self {
         case .tap:
-            return (0..<Int(r * 0.03)).map { i in tick(Double(i) / r, freq: 2600, decay: 260) * 0.8 }
+            return (0..<Int(r * 0.03)).map { (i: Int) -> Double in tick(Double(i) / r, freq: 2600, decay: 260) * 0.8 }
         case .toggle:
-            return (0..<Int(r * 0.04)).map { i in tick(Double(i) / r, freq: 1800, decay: 180) * 0.9 }
+            return (0..<Int(r * 0.04)).map { (i: Int) -> Double in tick(Double(i) / r, freq: 1800, decay: 180) * 0.9 }
         case .unlock:
             // Two latch clicks, the second higher.
             let n = Int(r * 0.16)
-            return (0..<n).map { i in
-                let t = Double(i) / r
-                let a = tick(t, freq: 1500, decay: 140)
-                let b = t > 0.07 ? tick(t - 0.07, freq: 2300, decay: 150) : 0
+            return (0..<n).map { (i: Int) -> Double in
+                let t: Double = Double(i) / r
+                let a: Double = tick(t, freq: 1500, decay: 140)
+                let b: Double = t > 0.07 ? tick(t - 0.07, freq: 2300, decay: 150) : 0
                 return (a + b) * 0.8
             }
         case .launch:
             // A soft rising whoosh.
             var low = 0.0
             let n = Int(r * 0.22)
-            return (0..<n).map { i in
-                let t = Double(i) / r
-                let k = 0.02 + 0.25 * (t / 0.22)
+            return (0..<n).map { (i: Int) -> Double in
+                let t: Double = Double(i) / r
+                let k: Double = 0.02 + 0.25 * (t / 0.22)
                 low += (noise() - low) * k
-                let env = sin(.pi * t / 0.22)
+                let env: Double = sin(Double.pi * t / 0.22)
                 return low * env * 1.4
             }
         case .delete:
             // A pop that falls in pitch.
             var phase = 0.0
             let n = Int(r * 0.12)
-            return (0..<n).map { i in
-                let t = Double(i) / r
-                let freq = 700 * exp(-t * 14) + 160
-                phase += 2 * .pi * freq / r
-                return sin(phase) * exp(-t * 28) * 0.9
+            return (0..<n).map { (i: Int) -> Double in
+                let t: Double = Double(i) / r
+                let fall: Double = exp(-t * 14)
+                let freq: Double = 700 * fall + 160
+                phase += 2 * Double.pi * freq / r
+                let env: Double = exp(-t * 28)
+                return sin(phase) * env * 0.9
             }
         case .alert:
             // Two gentle bell notes.
             let n = Int(r * 0.5)
-            return (0..<n).map { i in
-                let t = Double(i) / r
-                let a = sin(2 * .pi * 1320 * t) * exp(-t * 7)
-                let b = t > 0.12 ? sin(2 * .pi * 990 * (t - 0.12)) * exp(-(t - 0.12) * 7) : 0
+            func bell(_ t: Double, freq: Double) -> Double {
+                guard t > 0 else { return 0 }
+                let tone: Double = sin(2 * Double.pi * freq * t)
+                let env: Double = exp(-t * 7)
+                return tone * env
+            }
+            return (0..<n).map { (i: Int) -> Double in
+                let t: Double = Double(i) / r
+                let a: Double = bell(t, freq: 1320)
+                let b: Double = bell(t - 0.12, freq: 990)
                 return (a + b) * 0.35
             }
         }
