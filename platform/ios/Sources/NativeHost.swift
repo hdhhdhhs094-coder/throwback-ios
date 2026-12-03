@@ -805,6 +805,7 @@ private struct LibraryView: View {
     @State private var showingImporter = false
     @State private var showingSettings = false
     @State private var showingAbout = false
+    @State private var searchText = ""
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
 
@@ -814,6 +815,12 @@ private struct LibraryView: View {
     @AppStorage("analogTilt") private var analogTilt = true
 
     private static let ipaType = UTType(filenameExtension: "ipa") ?? .archive
+
+    private var visibleGames: [GameFile] {
+        let query = searchText.trimmingCharacters(in: .whitespaces)
+        guard !query.isEmpty else { return library.games }
+        return library.games.filter { $0.displayName.localizedCaseInsensitiveContains(query) }
+    }
 
     var body: some View {
         TouchHLENavigationContainer {
@@ -828,11 +835,22 @@ private struct LibraryView: View {
                     )
                 } else {
                     ScrollView {
+                        LibraryHeader(gameCount: library.games.count)
+                            .padding(.horizontal, 18)
+                            .padding(.top, 4)
+
+                        if visibleGames.isEmpty {
+                            Text("No games match \u{201C}\(searchText)\u{201D}")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 40)
+                        }
+
                         LazyVGrid(
                             columns: [GridItem(.adaptive(minimum: 150), spacing: 16)],
                             spacing: 16
                         ) {
-                            ForEach(library.games) { game in
+                            ForEach(visibleGames) { game in
                                 GameCard(
                                     game: game,
                                     launch: {
@@ -857,7 +875,8 @@ private struct LibraryView: View {
                     }
                 }
             }
-            .navigationTitle("Library")
+            .navigationTitle("Throwback")
+            .searchable(text: $searchText, prompt: "Search games")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
@@ -868,7 +887,7 @@ private struct LibraryView: View {
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    EnableJITButton()
+                    JITStatusButton()
 
                     Button {
                         showingSettings = true
@@ -1021,11 +1040,11 @@ private enum JITMethod {
     var unavailableMessage: String {
         switch self {
         case .permanent, .stikDebug:
-            return "Games need JIT, and without it Applesauce closes the moment one starts. "
+            return "Games need JIT, and without it Throwback closes the moment one starts. "
                 + "Enable JIT in StikDebug, then start the game again."
         case .external:
-            return "Games need JIT, and without it Applesauce closes the moment one starts. "
-                + "Enable JIT for Applesauce in TrollStore, or with AltJIT, then start the "
+            return "Games need JIT, and without it Throwback closes the moment one starts. "
+                + "Enable JIT for Throwback in TrollStore, or with AltJIT, then start the "
                 + "game again."
         }
     }
@@ -1036,9 +1055,9 @@ private enum JITMethod {
         case .permanent:
             return "This install has permanent JIT, so there is nothing to enable."
         case .stikDebug:
-            return "JIT must be enabled again whenever Applesauce starts as a new app process."
+            return "JIT must be enabled again whenever Throwback starts as a new app process."
         case .external:
-            return "StikDebug needs iOS 17.4 or newer. Enable JIT for Applesauce in TrollStore, "
+            return "StikDebug needs iOS 17.4 or newer. Enable JIT for Throwback in TrollStore, "
                 + "or with AltJIT, each time it starts as a new app process."
         }
     }
@@ -1071,7 +1090,7 @@ private struct EnableJITButton: View {
         } label: {
             Label("Enable JIT", systemImage: "bolt.fill")
         }
-        .accessibilityHint("Opens StikDebug and enables JIT for Applesauce")
+        .accessibilityHint("Opens StikDebug and enables JIT for Throwback")
         .alert("StikDebug Not Available", isPresented: $showingUnavailableAlert) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -1084,11 +1103,11 @@ private extension View {
     @ViewBuilder
     func touchHLEImportButtonStyle() -> some View {
         if #available(iOS 26.0, *) {
-            glassEffect(.regular.tint(.blue).interactive(), in: Capsule())
+            glassEffect(.regular.tint(.orange).interactive(), in: Capsule())
         } else {
             background(.ultraThinMaterial, in: Capsule())
                 .overlay {
-                    Capsule().stroke(.blue.opacity(0.2), lineWidth: 1)
+                    Capsule().stroke(.orange.opacity(0.25), lineWidth: 1)
                 }
         }
     }
@@ -1106,15 +1125,68 @@ private extension View {
     }
 }
 
+/// "3 games" under the title.
+private struct LibraryHeader: View {
+    let gameCount: Int
+
+    var body: some View {
+        HStack {
+            Text(gameCount == 1 ? "1 game" : "\(gameCount) games")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+    }
+}
+
+/// A coloured bolt showing whether JIT is on. Tapping it asks StikDebug for JIT
+/// when that can help, and otherwise explains what to do.
+private struct JITStatusButton: View {
+    @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var isEnabled = touchhle_ios_jit_available()
+    @State private var showingInfo = false
+
+    var body: some View {
+        Button {
+            if !isEnabled, JITMethod.current == .stikDebug, let url = StikDebug.enableJITURL {
+                openURL(url) { accepted in
+                    if !accepted {
+                        showingInfo = true
+                    }
+                }
+            } else {
+                showingInfo = true
+            }
+        } label: {
+            Label(isEnabled ? "JIT On" : "JIT Off", systemImage: isEnabled ? "bolt.fill" : "bolt.slash.fill")
+                .foregroundStyle(isEnabled ? Color.green : Color.red)
+        }
+        .accessibilityHint(isEnabled ? "JIT is enabled" : "Enables JIT so games can run")
+        .touchHLEOnChange(of: scenePhase) { newPhase in
+            if newPhase == .active {
+                isEnabled = touchhle_ios_jit_available()
+            }
+        }
+        .alert(isEnabled ? "JIT Is On" : "JIT Is Off", isPresented: $showingInfo) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(isEnabled
+                ? "Games are ready to run."
+                : JITMethod.current.unavailableMessage + " Inside LiveContainer, turn on Launch with JIT for Throwback instead.")
+        }
+    }
+}
+
 private struct LibraryBackground: View {
     var body: some View {
         ZStack {
             Color(uiColor: .systemGroupedBackground)
             LinearGradient(
                 colors: [
-                    Color.blue.opacity(0.13),
+                    Color.orange.opacity(0.14),
                     Color.clear,
-                    Color.indigo.opacity(0.08)
+                    Color.pink.opacity(0.09)
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
@@ -1158,7 +1230,7 @@ private struct GameCard: View {
                     RoundedRectangle(cornerRadius: 22, style: .continuous)
                         .fill(
                             LinearGradient(
-                                colors: [.blue.opacity(0.2), .indigo.opacity(0.12)],
+                                colors: [.orange.opacity(0.22), .pink.opacity(0.14)],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             )
@@ -1174,7 +1246,7 @@ private struct GameCard: View {
                     } else {
                         Image(systemName: "gamecontroller.fill")
                             .font(.system(size: 42, weight: .medium))
-                            .foregroundStyle(.blue)
+                            .foregroundStyle(.orange)
                     }
                 }
                 .frame(height: 112)
@@ -1185,9 +1257,18 @@ private struct GameCard: View {
                         .lineLimit(2)
                         .minimumScaleFactor(0.8)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text(CoreKind.installed.count > 1 ? core.displayName : "Tap to play")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    if CoreKind.installed.count > 1 {
+                        Text(core.displayName)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(coreOverride == nil ? Color.secondary : Color.orange)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(.quaternary, in: Capsule())
+                    } else {
+                        Text("Tap to play")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1423,9 +1504,9 @@ private struct AboutView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
 
                         VStack(spacing: 4) {
-                            Text("Applesauce")
+                            Text("Throwback")
                                 .font(.title2.bold())
-                            Text("A playful emulator for iOS")
+                            Text("Classic iPhone games on today\u{2019}s iPhone")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                             Text(versionDescription)
@@ -1446,17 +1527,21 @@ private struct AboutView: View {
                 }
 
                 Section("About") {
-                    Text("Applesauce plays older 32-bit iPhone games on modern devices, without including any Apple software. It is an experimental community project, and no games are included.")
+                    Text("Throwback plays older 32-bit iPhone games on modern devices, without including any Apple software. It is an experimental community project, and no games are included.")
 
-                    Link(destination: URL(string: "https://github.com/johnny901901901/Applesauce")!) {
-                        Label("Applesauce on GitHub", systemImage: "chevron.left.forwardslash.chevron.right")
+                    Link(destination: URL(string: "https://github.com/hdhhdhhs094-coder/throwback-ios")!) {
+                        Label("Throwback on GitHub", systemImage: "chevron.left.forwardslash.chevron.right")
                     }
                 }
 
                 Section {
-                    Text("The emulation is entirely the work of touchHLE and its fork HyperHLE. Applesauce is the iOS app built around them — the interface, the build system and the packaging — and ships both cores so you can choose which one runs each game.")
+                    Text("The emulation is entirely the work of touchHLE and its fork HyperHLE. Throwback is built on Applesauce, the iOS app around them, and ships both cores so you can choose which one runs each game.")
 
-                    Text("Applesauce is an unaffiliated fork. Neither project is connected to it or endorses it, and problems you hit here should be reported to Applesauce rather than to them.")
+                    Text("Throwback is an unaffiliated fork. touchHLE, HyperHLE and Applesauce are not connected to it and do not endorse it, so please report problems here rather than to them.")
+
+                    Link(destination: URL(string: "https://github.com/johnny901901901/Applesauce")!) {
+                        Label("Applesauce", systemImage: "chevron.left.forwardslash.chevron.right")
+                    }
 
                     Link(destination: URL(string: "https://touchhle.org/")!) {
                         Label("touchHLE Website", systemImage: "safari")

@@ -2,22 +2,35 @@
   <img src="branding/banner.png" alt="Applesauce — A playful emulator for iOS" width="760">
 </p>
 
-# Applesauce
+# Throwback
 
-**A playful emulator for iOS.** It plays supported 32-bit iPhone games on modern
-iPhones — **no jailbreak required**, though JIT is. It installs and runs on
-iPadOS too, but every game runs as an iPhone guest for now: the core's iPad
-device families are not yet reachable from the app.
+**Classic 32-bit iPhone games on today's iPhone.** No jailbreak needed, but JIT is.
 
-Applesauce is an **unaffiliated fork**. The emulation is entirely the work of
-[touchHLE](https://github.com/touchHLE/touchHLE) and its fork
-[HyperHLE](https://github.com/HyperHLE/HyperHLE); this project is the iOS app
-built around them — the interface, the build system and the packaging. Neither
-project is connected to Applesauce or endorses it, so please report problems
-here rather than to them. No games or Apple software are included.
+Throwback is an **unaffiliated fork** of [Applesauce](https://github.com/johnny901901901/Applesauce),
+the iOS app around the [touchHLE](https://github.com/touchHLE/touchHLE) and
+[HyperHLE](https://github.com/HyperHLE/HyperHLE) emulators. The emulation is entirely
+their work. No games or Apple software are included: you need your own decrypted
+32-bit `.ipa` files.
 
-**One app, two emulator cores.** They support different sets of games, so both
-ship inside the app and you choose which one runs each game:
+## Download
+
+Every push to `main` builds the app on GitHub Actions. Open the latest run under
+**Actions → Build iOS app** and download:
+
+- **Throwback-unsigned**: install with SideStore, AltStore or LiveContainer.
+- **Throwback-trollstore**: for TrollStore.
+
+## JIT
+
+Games need JIT every time the app starts.
+
+- **SideStore/AltStore install:** tap the red bolt in the library, or pick Throwback in StikDebug.
+- **Inside LiveContainer:** set LiveContainer's JIT enabler to StikDebug and turn on
+  **Launch with JIT** for Throwback.
+
+The bolt in the library turns green when JIT is on.
+
+## Emulator cores
 
 | Core | Version | |
 | --- | --- | --- |
@@ -29,7 +42,7 @@ in your library to give that game its own core.
 
 | | |
 | --- | --- |
-| Latest build | 0.4.1 |
+| Based on | Applesauce 0.4.1 |
 | Emulator cores | HyperHLE v1.0.6 and touchHLE 0.2.3, switchable per game |
 | Minimum iOS | 15.0 |
 | Tested on | iPhone 16 Pro, iOS 27 beta 4 (24A5390f) |
