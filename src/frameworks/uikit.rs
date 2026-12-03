@@ -9,12 +9,53 @@
 //! likely to use UIKit in very simple and limited ways, so this implementation
 //! will probably take a lot of shortcuts.
 
-use crate::{msg, Environment};
+use crate::{msg, msg_class, Environment};
 use std::time::Instant;
 
-use crate::dyld::HostConstant;
+use crate::dyld::{export_c_func, FunctionExports, HostConstant};
+use crate::frameworks::core_graphics::cg_geometry::CGSize;
 use crate::mem::{ConstVoidPtr, MutPtr};
+use crate::objc::id;
 
+/// HyperHLE does not emulate an active iOS Guided Access session.
+/// `BOOL UIAccessibilityIsVoiceOverRunning(void)`
+///
+/// touchHLE does not model accessibility services, so VoiceOver is never
+/// running. Apps use this to decide whether to speak menu items (RetroArch
+/// asks for it while building its menu); the unimplemented function was a
+/// return-0 stub, which is the same answer but without the warning.
+/// https://developer.apple.com/documentation/uikit/1615157-uiaccessibilityisvoiceoverru
+fn UIAccessibilityIsVoiceOverRunning(_env: &mut Environment) -> bool {
+    false
+}
+
+fn UIAccessibilityIsGuidedAccessEnabled(_env: &mut Environment) -> bool {
+    false
+}
+
+/// `void UIAccessibilityPostNotification(
+///     UIAccessibilityPostNotification notification, id argument)`
+///
+/// HyperHLE does not model assistive technologies, so posting an
+/// accessibility notification has no observable effect. Exporting a real
+/// no-op (instead of the generic return-0 stub) silences the "call to
+/// unimplemented function _UIAccessibilityPostNotification" warning; as the
+/// real function returns `void`, there is no value to fake either.
+/// https://developer.apple.com/documentation/uikit/1615130-uiaccessibilitypostnotification
+fn UIAccessibilityPostNotification(
+    _env: &mut Environment,
+    _notification: id,
+    _argument: id,
+) {
+}
+
+const FUNCTIONS: FunctionExports = &[
+    export_c_func!(UIAccessibilityIsGuidedAccessEnabled()),
+    export_c_func!(UIAccessibilityIsVoiceOverRunning()),
+    export_c_func!(UIAccessibilityPostNotification(_, _)),
+];
+
+pub mod ns_paragraph_style;
 pub mod ui_accelerometer;
 pub mod ui_action_sheet;
 pub mod ui_activity;
@@ -26,6 +67,7 @@ pub mod ui_custom_object;
 pub mod ui_device;
 pub mod ui_document;
 pub mod ui_event;
+pub mod ui_bezier_path;
 pub mod ui_font;
 pub mod ui_geometry;
 pub mod ui_gesture_recognizer;
@@ -33,10 +75,13 @@ pub mod ui_graphics;
 pub mod ui_image;
 pub mod ui_image_picker_controller;
 pub mod ui_keyboard;
+pub mod ui_launch_delegate;
 pub mod ui_layout_placeholders;
 pub mod ui_local_notification;
+pub mod ui_menu;
 pub mod ui_navigation_bar;
 pub mod ui_nib;
+pub mod ui_page_view_controller;
 pub mod ui_pasteboard;
 pub mod ui_pinch_gesture_recognizer;
 pub mod ui_popover_controller;
@@ -49,6 +94,7 @@ pub mod ui_split_view_controller;
 pub mod ui_storyboard;
 pub mod ui_tab_bar_controller;
 pub mod ui_tab_bar_item;
+pub mod ui_text_input;
 pub mod ui_touch;
 pub mod ui_view;
 pub mod ui_view_controller;
@@ -218,10 +264,25 @@ fn uia_trait_tab_bar(env: &mut Environment) -> ConstVoidPtr {
     write_uiaccessibility_trait(env, 1 << 18)
 }
 
+fn ui_layout_fitting_size(env: &mut Environment, width: f32, height: f32) -> ConstVoidPtr {
+    env.mem
+        .alloc_and_write(crate::frameworks::core_graphics::CGSize { width, height })
+        .cast()
+        .cast_const()
+}
+
 pub const CONSTANTS: &[(&str, HostConstant)] = &[
     (
         "_UIBackgroundTaskInvalid",
         HostConstant::Custom(ui_background_task_invalid),
+    ),
+    (
+        "_UILayoutFittingCompressedSize",
+        HostConstant::Custom(|env| ui_layout_fitting_size(env, 0.0, 0.0)),
+    ),
+    (
+        "_UILayoutFittingExpandedSize",
+        HostConstant::Custom(|env| ui_layout_fitting_size(env, -1.0, -1.0)),
     ),
     (
         "_UIImagePickerControllerOriginalImage",
@@ -248,8 +309,12 @@ pub const CONSTANTS: &[(&str, HostConstant)] = &[
         HostConstant::NSString("UIImagePickerControllerReferenceURL"),
     ),
     (
-        "_UIScreenDidConnectNotification",
-        HostConstant::NSString("UIScreenDidConnectNotification"),
+        "_UIPageViewControllerOptionSpineLocationKey",
+        HostConstant::NSString("UIPageViewControllerOptionSpineLocationKey"),
+    ),
+    (
+        "_UIPageViewControllerOptionInterPageSpacingKey",
+        HostConstant::NSString("UIPageViewControllerOptionInterPageSpacingKey"),
     ),
     // -----------------------------------------------------------------
     // UIPasteboard well-known pasteboard names.
@@ -374,15 +439,6 @@ pub const CONSTANTS: &[(&str, HostConstant)] = &[
     (
         "_UIScrollViewDecelerationRateFast",
         HostConstant::Custom(ui_scroll_view_deceleration_rate_fast),
-    ),
-    // -----------------------------------------------------------------
-    // UIScreen disconnect notification (paired with the existing
-    // UIScreenDidConnectNotification above), per
-    // <https://developer.apple.com/documentation/uikit/uiscreen/1617835-disconnect>.
-    // -----------------------------------------------------------------
-    (
-        "_UIScreenDidDisconnectNotification",
-        HostConstant::NSString("UIScreenDidDisconnectNotification"),
     ),
     (
         "_UIScreenModeDidChangeNotification",
@@ -892,6 +948,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
     path: "/System/Library/Frameworks/UIKit.framework/UIKit",
     aliases: &[],
     class_exports: &[
+        ns_paragraph_style::CLASSES,
         ui_accelerometer::CLASSES,
         ui_action_sheet::CLASSES,
         ui_activity_indicator_view::CLASSES,
@@ -899,6 +956,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         ui_alert_controller::CLASSES,
         ui_application::CLASSES,
         ui_color::CLASSES,
+        ui_bezier_path::CLASSES,
         ui_custom_object::CLASSES,
         ui_device::CLASSES,
         ui_document::CLASSES,
@@ -908,7 +966,9 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         ui_image::CLASSES,
         ui_image_picker_controller::CLASSES,
         ui_keyboard::CLASSES,
+        ui_launch_delegate::CLASSES,
         ui_local_notification::CLASSES,
+        ui_menu::CLASSES,
         ui_navigation_bar::CLASSES,
         ui_nib::CLASSES,
         ui_pasteboard::CLASSES,
@@ -938,6 +998,8 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         ui_view::ui_image_view::CLASSES,
         ui_view::ui_label::CLASSES,
         ui_view::ui_page_control::CLASSES,
+        ui_view::ui_refresh_control::CLASSES,
+        ui_text_input::CLASSES,
         ui_view::ui_picker_view::CLASSES,
         ui_view::ui_scroll_view::CLASSES,
         ui_view::ui_scroll_view::ui_text_view::CLASSES,
@@ -947,20 +1009,24 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         ui_view::ui_web_view::CLASSES,
         ui_view::ui_window::CLASSES,
         ui_view_controller::CLASSES,
+        ui_page_view_controller::CLASSES,
         ui_view_controller::ui_navigation_controller::CLASSES,
     ],
     constant_exports: &[
         ui_application::CONSTANTS,
         ui_device::CONSTANTS,
+        ui_screen::CONSTANTS,
         ui_geometry::CONSTANTS,
         ui_keyboard::CONSTANTS,
         ui_local_notification::CONSTANTS,
         ui_nib::CONSTANTS,
         ui_view::ui_control::ui_text_field::CONSTANTS,
         ui_view::ui_window::CONSTANTS,
+        ui_view_controller::ui_navigation_controller::CONSTANTS,
         CONSTANTS,
     ],
     function_exports: &[
+        FUNCTIONS,
         ui_application::FUNCTIONS,
         ui_geometry::FUNCTIONS,
         ui_graphics::FUNCTIONS,
@@ -972,6 +1038,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
 #[derive(Default)]
 pub struct State {
     ui_accelerometer: ui_accelerometer::State,
+    ui_alert_view: ui_view::ui_alert_view::State,
     ui_application: ui_application::State,
     ui_color: ui_color::State,
     ui_device: ui_device::State,
@@ -980,10 +1047,13 @@ pub struct State {
     ui_graphics: ui_graphics::State,
     ui_image: ui_image::State,
     ui_keyboard: ui_keyboard::State,
+    ui_launch_delegate: ui_launch_delegate::State,
+    ui_menu: ui_menu::State,
     ui_screen: ui_screen::State,
     ui_touch: ui_touch::State,
     pub ui_view: ui_view::State,
     ui_responder: ui_responder::State,
+    pub autorotation_transform_applied: bool,
 }
 
 /// For use by `NSRunLoop`: handles any events that have queued up.
@@ -1012,31 +1082,61 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
                 echo!("User requested quit, exiting.");
                 ui_application::exit(env);
             }
+            Event::CloseWindow => {
+                if !env.is_app_picker && cfg!(not(any(target_os = "android", target_os = "ios"))) {
+                    echo!("Game window closed; returning to the app picker.");
+                    ui_application::prepare_for_termination(env);
+                    env.request_guest_termination(
+                        crate::environment::GuestTermination::ReturnToPicker,
+                    );
+                    break;
+                } else {
+                    echo!("User closed the app picker window, exiting.");
+                    ui_application::exit(env);
+                }
+            }
             Event::TouchesDown(..) | Event::TouchesMove(..) | Event::TouchesUp(..) => {
                 ui_touch::handle_event(env, event)
             }
             Event::AppWillResignActive => {
-                // Getting this event means touchHLE is becoming inactive, e.g.
-                // due to switching apps. The obvious way to handle this would
-                // be to just send `applicationWillResignActive:` to the
-                // UIApplicationDelegate. However:
-                // - touchHLE's event loop can't handle an inactive app well
-                //   right now. For example, audio isn't paused.
-                // - touchHLE's event loop can't handle the subsequent
-                //   termination of an app right now: it doesn't manage to send
-                //   the `applicationWillTerminate:` message in time. This can
-                //   mean loss of data!
-                // Therefore, for the moment we will simulate the early iOS
-                // behavior where switching app usually resulted in termination.
-                // We can usually handle this in time, so there won't be data
-                // loss, nor problems with background resource usage or audio.
-                // TODO: Handle this better.
-                log!("Handling app-will-resign-active event: exiting.");
-                ui_application::exit(env);
+                // touchHLE has become inactive (e.g. the user is switching
+                // apps, a system dialog took focus, the screen is turning
+                // off, etc.). Per Apple's UIApplicationDelegate lifecycle
+                // docs, notify the app delegate so it can pause its game
+                // logic, save state, etc., but DO NOT terminate the process.
+                // On Android the SDL event pump will block on the resume
+                // semaphore once the activity finishes pausing, so the
+                // emulator will pause naturally and resume when the user
+                // returns; only `AppWillTerminate` (Android `onDestroy`) is
+                // treated as a real shutdown.
+                // https://developer.apple.com/documentation/uikit/uiapplicationdelegate/applicationwillresignactive(_:)
+                log_dbg!("Handling app-will-resign-active event.");
+                ui_application::handle_will_resign_active(env);
+            }
+            Event::AppDidEnterBackground => {
+                // https://developer.apple.com/documentation/uikit/uiapplicationdelegate/applicationdidenterbackground(_:)
+                log_dbg!("Handling app-did-enter-background event.");
+                ui_application::handle_did_enter_background(env);
+            }
+            Event::AppWillEnterForeground => {
+                // https://developer.apple.com/documentation/uikit/uiapplicationdelegate/applicationwillenterforeground(_:)
+                log_dbg!("Handling app-will-enter-foreground event.");
+                ui_application::handle_will_enter_foreground(env);
+            }
+            Event::AppDidBecomeActive => {
+                // https://developer.apple.com/documentation/uikit/uiapplicationdelegate/applicationdidbecomeactive(_:)
+                log_dbg!("Handling app-did-become-active event.");
+                ui_application::handle_did_become_active(env);
             }
             Event::AppWillTerminate => {
-                log!("Handling app-will-terminate event.");
+                log_dbg!("Handling app-will-terminate event.");
                 ui_application::exit(env);
+            }
+            Event::ArrowKey(dir) => {
+                crate::environment::app_picker::post_arrow_key(dir);
+            }
+            Event::MouseWheel(delta) => {
+                crate::environment::app_picker::post_mouse_wheel(delta);
             }
             Event::EnterDebugger => {
                 if env.is_debugging_enabled() {
@@ -1048,20 +1148,61 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
             }
             Event::TextInput(text_event) => {
                 let responder = env.framework_state.uikit.ui_responder.first_responder;
-                let class = msg![env; responder class];
-                let ui_text_field_class = env.objc.get_known_class("UITextField", &mut env.mem);
-
-                if !responder.is_null() && env.objc.class_is_subclass_of(class, ui_text_field_class)
-                {
-                    match text_event {
-                        TextInputEvent::Text(text) => {
-                            ui_view::ui_control::ui_text_field::handle_text(env, responder, text)
+                if !responder.is_null() {
+                    let class = msg![env; responder class];
+                    let ui_text_field_class = env.objc.get_known_class("UITextField", &mut env.mem);
+                    if env.objc.class_is_subclass_of(class, ui_text_field_class) {
+                        match text_event {
+                            TextInputEvent::Text(text) => {
+                                ui_view::ui_control::ui_text_field::handle_text(
+                                    env, responder, text,
+                                )
+                            }
+                            TextInputEvent::Backspace => {
+                                ui_view::ui_control::ui_text_field::handle_backspace(env, responder)
+                            }
+                            TextInputEvent::Return => {
+                                ui_view::ui_control::ui_text_field::handle_return(env, responder)
+                            }
                         }
-                        TextInputEvent::Backspace => {
-                            ui_view::ui_control::ui_text_field::handle_backspace(env, responder)
-                        }
-                        TextInputEvent::Return => {
-                            ui_view::ui_control::ui_text_field::handle_return(env, responder)
+                    } else {
+                        let ui_text_view_class = env.objc.get_known_class("UITextView", &mut env.mem);
+                        if env.objc.class_is_subclass_of(class, ui_text_view_class) {
+                            match text_event {
+                                TextInputEvent::Text(text) => {
+                                    ui_view::ui_scroll_view::ui_text_view::handle_text(
+                                        env, responder, text,
+                                    )
+                                }
+                                TextInputEvent::Backspace => {
+                                    ui_view::ui_scroll_view::ui_text_view::handle_backspace(
+                                        env, responder,
+                                    )
+                                }
+                                TextInputEvent::Return => {
+                                    ui_view::ui_scroll_view::ui_text_view::handle_return(
+                                        env, responder,
+                                    )
+                                }
+                            }
+                        } else {
+                            let ui_search_bar_class =
+                                env.objc.get_known_class("UISearchBar", &mut env.mem);
+                            if env.objc.class_is_subclass_of(class, ui_search_bar_class) {
+                                match text_event {
+                                    TextInputEvent::Text(text) => {
+                                        ui_search_bar::handle_text(env, responder, text)
+                                    }
+                                    TextInputEvent::Backspace => {
+                                        ui_search_bar::handle_backspace(env, responder)
+                                    }
+                                    TextInputEvent::Return => {
+                                        ui_search_bar::handle_return(env, responder)
+                                    }
+                                }
+                            } else if ui_responder::is_text_input_responder(env, responder) {
+                                ui_responder::handle_text_input_event(env, responder, text_event);
+                            }
                         }
                     }
                 }
@@ -1070,4 +1211,25 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
     }
 
     ui_accelerometer::handle_accelerometer(env)
+}
+
+#[cfg(test)]
+mod accessibility_export_tests {
+    #[test]
+    fn guided_access_query_is_exported_as_a_function() {
+        let exports: Vec<_> = super::DYLIB.function_exports.iter()
+            .flat_map(|table| table.iter())
+            .filter(|(name, _)| *name == "_UIAccessibilityIsGuidedAccessEnabled")
+            .collect();
+        assert_eq!(exports.len(), 1);
+    }
+
+    #[test]
+    fn accessibility_post_notification_is_exported_as_a_function() {
+        let exports: Vec<_> = super::DYLIB.function_exports.iter()
+            .flat_map(|table| table.iter())
+            .filter(|(name, _)| *name == "_UIAccessibilityPostNotification")
+            .collect();
+        assert_eq!(exports.len(), 1);
+    }
 }

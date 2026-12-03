@@ -1,12 +1,19 @@
 View options:
     --fullscreen
+    --no-fullscreen
         Display the app in full screen. The default is to display in a window
         instead, except on Android which always uses full screen.
 
-        The app's output will be scaled to fit your screen. This is independent
-        of the internal resolution, so if the scale hack (see below) is not also
-        in use, the result may be a bit blurry. An internal resolution larger
-        than your screen's is possible, in which case the output is downscaled.
+        The app's output will be scaled uniformly to fit your screen and centered
+        with black bars where needed to preserve its aspect ratio. This is
+        independent of the internal resolution, so if the scale hack (see below)
+        is not also in use, the result may be a bit blurry. An internal resolution
+        larger than your screen's is possible, in which case output is downscaled.
+
+    --preserve-aspect-ratio / --no-preserve-aspect-ratio
+        On desktop systems, choose whether resizing a window preserves the
+        emulated display's aspect ratio. By default, the display stretches to
+        fill the window. The app picker also exposes this in Graphics settings.
 
     --landscape-left
     --landscape-right
@@ -18,17 +25,29 @@ View options:
         --landscape-right means rotate 90° clockwise from portrait.
         --upside-down means rotate 180° from portrait (portrait upside-down).
 
-        Usually apps that require landscape mode will tell touchHLE about this,
+        Usually apps that require landscape mode will tell HyperHLE about this,
         and it will automatically rotate the window, but some apps neglect to
         do this. These options may be useful in that case.
 
     --scale-hack=...
-        Set a scaling factor for the window. touchHLE will attempt to run the
+        Set a scaling factor for the window. HyperHLE will attempt to run the
         app with an increased internal resolution. This is a hack and there's
         no guarantee it will work correctly for all apps.
 
         The default is no scale hack, which is equivalent to a value of 1 (i.e.
         a scale of 1×).
+
+        This is a natural number that is at least 1.
+
+    --ui-scale=...
+        Set a resolution multiplier for the user interface that HyperHLE
+        itself renders (the app picker and UIKit-based app UIs). Layer
+        bitmaps (including text) are rasterized at N times their logical
+        size and composited into a proportionally larger framebuffer, which
+        makes them sharp on high-resolution displays. This is a hack and
+        there's no guarantee it will work correctly for all apps.
+
+        The default is a value of 2 (i.e. a scale of 2×).
 
         This is a natural number that is at least 1.
 
@@ -49,7 +68,7 @@ Device options:
             iphone-2g  (iPhone1,1)   iphone-3g  (iPhone1,2)
             iphone-3gs (iPhone2,1)   iphone-4   (iPhone3,1)
             iphone-4s  (iPhone4,1)   iphone-5   (iPhone5,1)
-            iphone-5c  (iPhone5,3)
+            iphone-5c  (iPhone5,3)   iphone-6   (iPhone7,2)
         iPad family (32-bit):
             ipad-1  (iPad1,1)   ipad-2  (iPad2,1)   ipad-3  (iPad3,1)
             ipad-4  (iPad3,4)   ipad-5  (iPad6,11)
@@ -62,7 +81,7 @@ Device options:
 
         A model's hardware identifier (e.g. "iphone4,1") is also accepted.
 
-        Use "auto" to let touchHLE inspect your host display's resolution,
+        Use "auto" to let HyperHLE inspect your host display's resolution,
         expose that resolution directly to the app, and still pick the device
         family whose bundled resources are the closest match. The chosen family
         is still validated against what the app bundle supports, so an
@@ -78,6 +97,10 @@ Device options:
         (smaller value becomes the width), and the initial orientation option
         still applies. A manual --screen-size= always wins over the resolution
         auto-detection.
+    --ios-version=MAJOR.MINOR[.PATCH]
+        Select the iOS version reported to the game. The default is "Latest",
+        currently the highest compatibility version exposed by HyperHLE.
+
 
 Game controller options:
     --deadzone=...
@@ -90,10 +113,11 @@ Game controller options:
         This is a floating-point (decimal) number between 0 and 1.
 
     --disable-analog-stick-tilt-controls
+    --enable-analog-stick-tilt-controls
         Disables mapping of analog stick input to simulated rotation of the
         device.
 
-        By default, if touchHLE detects a game controller, its analog sticks
+        By default, if HyperHLE detects a game controller, its analog sticks
         will be used for simulated accelerometer tilt controls. When this
         happens, the real accelerometer (e.g. on an Android phone), if present,
         is ignored. By setting this option, the real accelerometer can be used
@@ -101,7 +125,7 @@ Game controller options:
         that integrates both an accelerometer and a game controller, or if you
         do not want to disconnect your game controller.
 
-        Note that touchHLE does not currently support accelerometers contained
+        Note that HyperHLE does not currently support accelerometers contained
         within game controllers.
 
     --x-tilt-range=...
@@ -147,9 +171,15 @@ Game controller options:
         screen of the device. Pressing the button will behave like touching that
         part of the screen.
 
-        This is three parts separated by commas: the name of a button (DPadLeft,
-        DPadUp, DPadRight, DPadDown, Start, LeftShoulder or Xbox-like
-        A, B, X or Y), the X co-ordinate and the Y co-ordinate.
+        This is three parts separated by commas: the name of a button, the X
+        co-ordinate and the Y co-ordinate. The button names are DPadLeft,
+        DPadUp, DPadRight, DPadDown, Start, A, B, X, Y, LeftShoulder,
+        RightShoulder, LeftTrigger, RightTrigger, and the four directions of
+        each stick: LeftStickLeft, LeftStickRight, LeftStickUp, LeftStickDown
+        and the same four with RightStick. A trigger counts as pressed once it
+        is pulled past half-travel, and a stick direction counts while the
+        stick is past its deadzone on that side (so down-left is both
+        LeftStickLeft and LeftStickDown).
         The co-ordinates are floating-point (decimal) numbers. 0,0 is the
         top-left corner. The bottom-right corner is 320,480 if the app is in
         portrait, and 480,320 if the app is in landscape.
@@ -225,30 +255,55 @@ Game controller options:
 
 Graphics driver options:
     --gles2-compat
-        Enables touchHLE's experimental OpenGL ES 2.0 subset using the desktop
+        Enables HyperHLE's experimental OpenGL ES 2.0 subset using the desktop
         OpenGL 2.1 compatibility backend. This is an app-specific option and
         is not a complete implementation of OpenGL ES 2.0.
 
     --gles1=...
-        Force touchHLE to use a particular OpenGL ES 1.1 implementation.
+        Force HyperHLE to use a particular OpenGL ES 1.1 implementation.
         This may be useful for troubleshooting graphics driver issues.
 
-        --gles1=gles1_on_gl2 will use touchHLE's GLES1-on-GL2 layer.
+        --gles1=gles1_on_gl2 will use HyperHLE's GLES1-on-GL2 layer.
         --gles1=gles1_native will use native OpenGL ES 1.1.
 
-        When this option isn't in use, touchHLE will try each in order and use
+        When this option isn't in use, HyperHLE will try each in order and use
         the first one that works.
 
 Debugging options:
+    --zero-memory-on-alloc / --zero-memory-on-free
+        Zero heap bytes when allocating instead of when freeing them, for
+        legacy apps that read freed objects during cleanup. Freed allocations
+        are still reclaimed immediately and weak references are still cleared.
+        BackStab enables this through its bundled defaults. The second option
+        restores the usual zero-on-free policy for apps without older overrides.
+
+    --ignore-main-runloop-stop / --no-ignore-main-runloop-stop
+        Ignore CFRunLoopStop calls that would end the application's main run
+        loop. Launcher-era games bundle ad and analytics SDKs whose startup
+        path stops the main run loop when their (usually long-dead) server
+        cannot be reached; on iOS that returns from UIApplicationMain and the
+        app quits during launch, which is indistinguishable from a crash.
+        With this option the request simply times out and the game keeps
+        running. Enabled by default for Zombie Catchers.
+
+    --preserve-dyld-stubs / --no-preserve-dyld-stubs
+        Resolve lazy imports through their data pointers at startup, preserving
+        the executable's original linker instructions. This supports engines
+        that read their own code. Enabled by default for stubs with pointer slots.
+
+    --dladdr / --no-dladdr
+        Resolve addresses to their loaded image and nearest symbol (default).
+        Use --no-dladdr to select the legacy failure stub.
+
     --disable-direct-memory-access
         Force dynarmic to always access guest memory via the memory access
         callbacks, rather than using the fast direct access path (page tables).
 
     --gdb=...
-        Starts touchHLE in debugging mode, listening for GDB remote serial
+        Starts HyperHLE in debugging mode, listening for GDB remote serial
         protocol connections over TCP on the specified host and port.
 
-        You can then connect to touchHLE with GDB and make use of its features
+        You can then connect to HyperHLE with GDB and make use of its features
         to inspect memory and registers, set up software breakpoints, and
         continue or step execution.
 
@@ -270,6 +325,13 @@ Debugging options:
         file will get truncated (deleted) if it already exists!
 
 Other options:
+    --audio-unit-render-thread / --no-audio-unit-render-thread
+        Drive Audio Unit render callbacks on a guest audio thread so they keep
+        running while the main event loop is blocked. Enabled for Minecraft:
+        Story Mode, whose synchronous FMOD bank load needs audio processing
+        during startup. Disabled globally while the legacy audio path remains
+        in use for other apps.
+
     --preferred-languages=...
         Specifies a list of preferred languages to be reported to the app.
 
@@ -285,22 +347,59 @@ Other options:
         language is supported, is determined entirely by the app.
 
     --headless
-        Run in headless mode. touchHLE will not create a window, so there will
+        Run in headless mode. HyperHLE will not create a window, so there will
         be no graphical output and no input. Only useful for command-line apps.
         Implies --no-error-popup.
 
+    --skip-launch-image
+        Skip decoding and showing the game's launch image (splash screen) on
+        startup. Makes game launch noticeably faster, at the cost of not
+        seeing the app's launch artwork. Decoded images are cached in the
+        HyperHLE user data directory, so the first launch still pays the
+        decode cost but every later launch loads the raw pixels from disk.
+
+    --no-skip-launch-image
+        Show the launch image (the default).
+
     --args
         All arguments following this option will be passed to the app (via C's
-        argc/argv) rather than processed by touchHLE. This option can't be used
-        via touchHLE_options.txt or touchHLE_default_options.txt.
+        argc/argv) rather than processed by HyperHLE. This option can't be used
+        via HyperHLE_options.txt or touchHLE_default_options.txt.
+
+    --overlay=on|off
+        Start the performance display enabled or hidden. It is enabled by
+        default. The mode defaults to Title bar on desktop and Minimal on
+        mobile. The display is never drawn in the app picker or its settings;
+        its setting applies to games. F1 toggles it for the current game; F2
+        moves the on-screen panel clockwise through the four corners.
+        TOUCHHLE_OVERLAY=0 starts hidden, but F1 can still enable it.
+
+    --overlay-mode=full|minimal|titlebar
+        Show all counters and the frame-time graph, only FPS/CPU/GPU/time, or
+        the minimal summary in the desktop window title bar. On Android/iOS,
+        titlebar falls back to Minimal because the OS has no window title bar.
+        Metrics unavailable from the host remain N/A; MEM is the emulator
+        process's resident memory, VMEM is the guest's own heap (what the
+        emulated app has allocated with malloc; while --memory-limit= is in
+        effect it reads used/limit), and BUF/IMG are the memory used by GL
+        buffers and textures. Q DIRECT and GLALLOC describe
+        HyperHLE's GLES path, not Vulkan. CPU is the process's usage of one
+        core, like top's %CPU, so a value above 100% means more than one core
+        is busy. Android GPU load is read from vendor kernel counters when the
+        app can access them.
+
+    --overlay-corner=topleft|topright|bottomright|bottomleft
+        Choose the saved corner for the on-screen panel. F2 changes the corner
+        for the current run only.
 
     --print-fps
-        Logs the current framerate (FPS) to the console once per second.
+    --no-print-fps
+        Separately log FPS to the console once per second.
 
     --fps-limit=...
         Modify or disable the framerate (FPS) limit.
 
-        By default, touchHLE limits the framerate of an app to 60fps, because
+        By default, HyperHLE limits the framerate of an app to 60fps, because
         this is required for accurate emulation. Some apps can however run
         correctly at a higher framerate than normal.
 
@@ -311,12 +410,225 @@ Other options:
         they present frames; increasing the limit will not increase their
         framerate, but may make it less consistent.
 
+    --memory-limit=...
+        Limit the RAM available to the emulated app's heap, in MiB ("RAM
+        Limiter" in the graphical settings screen). This is a whole number of
+        mebibytes such as 32, 64, 128, 256, 512, 1024 or 2048, or 'off' (the
+        default) to let the Device model decide: the heap is then capped at
+        half of the model's RAM, which is roughly where iOS would kill the app
+        for using too much. That matters because the guest has a 4 GiB address
+        space regardless of the model, so without a ceiling a runtime that
+        keeps growing its heap (Mono's Boehm GC does) can take all of it and
+        take the host device down with it.
+
+        Two clamps keep that rule usable at the edges: the ceiling is never
+        less than 256 MiB, since half the RAM of the oldest profiles would
+        leave only 64-128 MiB and can be too restrictive for some apps. For
+        128 MiB models this floor is higher than the model's reported RAM. The
+        ceiling is never more than 2 GiB because the app's segments and stacks
+        share the same 4 GiB address space. A ceiling is permission, not a
+        reservation: memory-reporting APIs still report the model's RAM, and
+        an app may choose how much of the permitted heap to allocate.
+
+        When the cap is reached, the app's allocations fail and return NULL,
+        exactly like malloc() on a real device that has run out of memory
+        (vm_allocate() reports KERN_NO_SPACE, mmap() reports MAP_FAILED). The
+        performance overlay shows the cap as VMEM used/limit. Refusals are
+        logged, but only a handful for the whole run, with one line saying the
+        rest are silenced, because apps tend to retry in a loop. Most apps
+        handle that badly (they may crash or log errors), so this is mainly a
+        way to reproduce low-memory behaviour and to keep the emulator inside a
+        tight host memory budget.
+
+        The graphical RAM Limiter offers Default, 32, 64, 128, 256 and 512 MB,
+        1 GB, 2 GB and Custom… at the bottom of the list. Custom opens a
+        keypad where the size is typed in mebibytes, so 10 means 10 MB and
+        3000 means about 3 GB (1 to 3072 MB).
+
+        Mach-O segments, thread stacks and other reserved memory are not part
+        of the heap and do not count against the cap, and the cap does not
+        change how much RAM the app thinks the device has: that still comes
+        from the Device model.
+
+    --quick-menu
+        Show a pause button in the top-left corner of the screen while an app
+        runs ("Quick menu" in the graphical settings screen's Emulation
+        section). It opens a menu with device orientation, performance display,
+        FPS limiter, RAM limiter and Cheat Engine, plus an "Exit emulator"
+        button that returns to the app picker. Tapping a row changes it in the
+        menu; the batch takes effect on "Resume" or when the pause button is
+        tapped again. These changes apply to the current game session only.
+
+    --no-quick-menu
+        Hide the quick menu button (the default).
+
+    --bind-buttons
+        Show a BlueStacks-style "Bind buttons" overlay ("Bind buttons" in the
+        graphical settings screen's Display section): a button at the top
+        centre of the screen opens a menu where on-screen buttons can be
+        added. Drag an added button to move it, then tap it and press a
+        gamepad button to bind the two: pressing that gamepad button while
+        the game runs holds a finger down on that spot of the simulated
+        screen. A button that is waiting for a gamepad button shows the pad
+        button's name once bound; tapping it again removes it. "Clear all"
+        removes every button of the app.
+
+        The bindings are saved per app in HyperHLE_button_bindings.txt, so
+        they survive a restart.
+
+        Every face button, D-pad direction, shoulder and trigger can be
+        bound, and so can each of the eight stick directions: pushing the
+        left stick left lights up a marker bound to LeftStickLeft, and
+        pushing it down-left presses both LeftStickLeft and LeftStickDown.
+        A trigger counts as pressed once it is pulled past half-travel.
+
+        Two pads can be added from the same menu, and are off until they are.
+        "Circle: on/off" is a ring at the bottom left, driven by the left
+        stick. "Cross: on/off" is a cross at the bottom right, driven by the
+        console's D-pad buttons. Removing a pad releases any finger it was
+        holding.
+
+        The circle sends one finger, like a real analogue stick, not one finger
+        per direction. The finger goes down in the middle of the pad and is
+        dragged in whatever direction the stick points, as far as it is pushed:
+        a light push is a short drag, a full push reaches the rim. Because it is
+        one finger, the direction can change freely while it is held, so walking
+        forward and then turning to walk right, or reversing to walk back, is a
+        single uninterrupted drag that the game reads as a stick being moved --
+        no releasing and re-touching, which is what made walking feel like it
+        needed the stick let go before a direction was noticed.
+
+        The cross sends a swipe per direction: the finger goes down in the
+        middle of the pad and slides out along that direction, over about a
+        tenth of a second. That is what a weapon wheel and most other on-screen
+        four-way controls actually read -- the direction a finger travels from
+        the middle of the wheel -- so a press selects the weapon on that side,
+        up plus right together picks the diagonal, and rolling from one button
+        to the next keeps a single finger down, moving. A tap that goes down and
+        up within a single frame still plays out as a full swipe and is held
+        for a moment, so the game reads it as a tap rather than missing it.
+
+        The right stick drives neither pad. It belongs to camera mode, so
+        turning the camera cannot move a finger that is choosing a weapon, and
+        the wheel and the camera can be used at the same time.
+
+        A short moment at rest keeps a finger down, so sweeping through the
+        middle to reverse direction is not mistaken for letting go. When the
+        stick or button really is released, the finger lifts where it got to.
+        A pad steps aside while any marker is bound to one of its own controls,
+        so a stick or D-pad direction either walks or taps, never both.
+
+        Drag a pad to move it. Drag the small grip on its rim to change its
+        size. Pads and markers are saved together for the app in
+        HyperHLE_button_bindings.txt.
+
+        The "Reach" row under each pad shortens how far a full push drags the
+        finger (100%, 85%, 70%, 55%, 40%). Use it when a full push on the
+        gamepad makes the character stop: the finger ends up further from the
+        middle of the game's own stick than that stick's zone allows, so it
+        leaves the dead zone the game expects. Lowering the reach keeps the
+        finger inside, and the drag stays proportional, so a light push is
+        still slower than a hard one.
+
+        "Hide buttons" fades the markers and pads almost completely, so they
+        stop covering the game while still working. The overlay's own button
+        stays fully visible, so the setting can be undone.
+
+        The "Camera" row turns on camera mode: the right stick then drags a
+        finger for the game's look-around control. Neither pad is affected,
+        because neither reads the right stick, so a weapon wheel stays usable
+        while the camera turns. Pushing the stick further drags faster. The drag
+        stays inside a small box on the right-hand third of the screen, well
+        clear of the left-hand area where phone shooters put their own movement
+        joystick, so turning the camera cannot move the character. When the
+        finger reaches the edge of that box it is lifted and re-grabbed in the
+        middle, so holding the stick keeps the camera turning. The setting is
+        saved with the app, and walking with the left stick works at the same
+        time.
+
+    --no-bind-buttons
+        Hide the "Bind buttons" overlay (the default).
+
     --force-composition
         Forces presentation of renderbuffer as if no fullscreen EAGL layer is
         present, i.e. renderbuffer will go through the compositor.
 
         Enabling this option may solve some rendering issues, but implies
         a performance hit which is undesirable in most of the cases.
+
+    --no-force-composition
+        Disables forced composition, including when it was enabled by an
+        app-specific options file.
+
+    --present-mode=...
+        How a frame that an app rendered into a fullscreen EAGL layer is put
+        on the screen. One of:
+
+        'auto' (default): present on the GPU (the renderbuffer is copied to a
+        texture and drawn into the window). If the first frames come out
+        black while the renderbuffer clearly has content, HyperHLE assumes the
+        host driver mishandles this path and switches to 'readback' for the
+        rest of the session (a message is logged).
+
+        'direct': always present on the GPU, never fall back.
+
+        'readback': read the frame back to system RAM with glReadPixels()
+        and push it through the compositor, like older versions did on
+        Android. This is much slower (a full GPU pipeline stall and two
+        full-frame copies per frame), but it never touches the app's GL state,
+        which makes it a useful workaround for buggy vendor OpenGL ES 1.1
+        drivers.
+
+        The environment variable TOUCHHLE_PRESENT_MODE accepts the same
+        values; the option takes precedence over it.
+
+    --present-finish
+        Insert a glFinish() before the presented renderbuffer is copied to the
+        window. Only useful for host drivers that fail to order that copy after
+        the app's draws (symptom: stale or partially drawn frames). It costs a
+        GPU pipeline stall per frame, so it is off by default. Can also be
+        enabled with TOUCHHLE_PRESENT_FINISH=1; --no-present-finish turns it
+        off again.
+
+    --vsync=...
+        Whether presenting a frame waits for the display's vertical refresh.
+        One of:
+
+        'auto' (default): on Android, synchronize swaps to the display; on
+        Android 11 and newer, the surface also requests 60 Hz to match the
+        default --fps-limit. On other systems the driver's default is left
+        alone.
+
+        'on': every swap waits for the next refresh (swap interval 1).
+
+        'off': swaps never wait (swap interval 0).
+
+        The environment variable TOUCHHLE_VSYNC accepts the same values; the
+        option takes precedence over it. --vsync and --no-vsync are shorthands
+        for 'on' and 'off'.
+
+    --no-perf-hints
+        (Android only.) Don't raise the emulator thread's scheduling priority
+        and don't report its per-frame CPU time to the system's performance
+        hint manager (ADPF, Android 13+). By default both are done so that the
+        CPU governor keeps the core clocked for the emulated workload instead
+        of for the idle time between frames, which otherwise tends to make a
+        game that could run at 60 FPS settle at 30. Can also be disabled with
+        TOUCHHLE_PERF_HINTS=0; --perf-hints turns it back on.
+
+    --mach-semaphore-spurious-wake=MILLISECONDS
+        Make a blocking semaphore_wait() give up after MILLISECONDS and return
+        KERN_SUCCESS as if it had been signalled. 0 disables it (the default).
+
+        This is a last-resort workaround for an app whose worker thread parks
+        on a Mach semaphore that never gets signalled under HyperHLE's
+        cooperative scheduler, and whose wait loop re-checks its own state on
+        wake (FMOD's worker threads in Minecraft: Story Mode).
+
+        Do not enable it globally. The waiter is told a resource is ready when
+        it is not, so an engine that builds its synchronisation on Mach
+        semaphores (Mono/Unity worker threads) will read half-initialized
+        state and fail much later, typically as a managed NullReferenceException.
 
     --prefer-gles2-context
         Force EAGL initWithAPI: to create an OpenGL ES 2.0 context even when
@@ -334,8 +646,42 @@ Other options:
         should NOT enable this flag, because real ES 2.0 has no fixed-function
         pipeline.
 
+    --no-gles3 / --gles3
+        Pretend the GPU has no OpenGL ES 3.0 support, so apps that
+        feature-test for it fall back to their older GLES renderer. ON means
+        "no ES 3.0"; --gles3 restores the default (real driver support).
+        Also available as the "No GLES 3" switch in Settings > Graphics.
+
+        Apple only exposes ES 3.0 on A7-class GPUs and later (iPhone 5s,
+        iPad Air), so on every earlier device the call
+        [EAGLContext initWithAPI:kEAGLRenderingAPIOpenGLES3] returns nil and
+        glGetString(GL_VERSION) reports "OpenGL ES 2.0 …". With this option
+        HyperHLE answers the same way: an ES 3.0 context request fails, and
+        an ES 2.0 context keeps reporting a 2.0 version string. Engines that
+        ship both a 3.0 and an older renderer (Unity 4.x, many cocos2d-x and
+        Gameloft titles) then take the older path instead of the 3.0 one,
+        which is often what fixes black, garbled or missing frames.
+
+        The confirmed case is Unity: on its ES 3.0 path many titles render
+        their textures broken here (scrambled, stretched, or showing another
+        image entirely), and with this option they switch to ES 2.0 and draw
+        correctly. If a game looks fine on 3.0, leave the switch alone.
+
+        Apps that are ES 3.0-only keep failing to create a context, exactly
+        as they would on the real hardware this option emulates.
+
     --allow-network-access
-        Allow apps running in touchHLE to access the Internet and the local network.
+    --no-network-access
+        Allow apps running in HyperHLE to access the Internet and the local network,
+        including HTTP/HTTPS URL-loading APIs (NSURLConnection, NSURLSession, and NSData).
+        Disabled by default.
+
+    --game-center-authenticated
+    --no-game-center-authenticated
+        Report the local Game Center player as signed in. This can let games
+        that require authentication at startup enter their offline content.
+        Also available as "Local Game Center sign-in" in Settings > Emulation.
+        Disabled by default. Online Game Center services remain unavailable.
 
     --ignore-gl-errors
         Ignore host OpenGL errors as queried by glGetError function.
@@ -344,6 +690,7 @@ Other options:
         need this behaviour.
 
     --trace-gl-errors
+    --no-trace-gl-errors
         For diagnostic builds. After every guest GL call dispatched through
         the GLES wrapper, also log the host driver's glGetError() value when
         non-zero. The log line includes the name of the offending entry
@@ -351,7 +698,25 @@ Other options:
         (GL_INVALID_VALUE) noise can be traced back to a specific call.
         This option exists for debugging black-screen / wrong-render bugs
         and adds a glGetError() round-trip per call, so it should not be
-        left on for normal use.
+        left on for normal use. Diagnostic only: it is not exposed in the
+        app picker's Settings screen, so use the command line or an
+        app-specific options file. The picker no longer overrides it with
+        --no-trace-gl-errors.
+
+    --gles-native / --no-gles-native
+        Android only. OFF by default (and exposed as the "GLES Native" switch
+        in the app picker's Settings screen): use the bundled ANGLE libraries
+        for OpenGL ES. Pass --gles-native (or switch "GLES Native" on) to use
+        the vendor's native OpenGL ES driver (Adreno/Mali) instead. The
+        native driver behaves closest to real iPhone-era hardware and avoids
+        ANGLE's stricter shader validation, which breaks some apps (e.g.
+        Gangstar), but it differs a lot between devices, so it is opt-in.
+
+        ANGLE is never used on some known-bad configurations regardless of
+        this option: PowerVR BXM-8-256 (ANGLE startup crash) and Qualcomm
+        Adreno 610 (e.g. the Snapdragon 665-class parts). On those devices
+        the native OpenGL ES driver is used instead, and the "GLES Native"
+        switch is disabled in the picker.
 
     --fix-texture-min-filter
         Workaround for apps that rely on the default ES 1.1
@@ -365,6 +730,17 @@ Other options:
         still override this. Apps that legitimately upload mipmaps
         should NOT enable this flag.
 
+        On Android builds this workaround is enabled by default, because
+        Android hosts essentially always run Mali / Adreno / similar
+        strict drivers. On desktop hosts it stays off so pixel output is
+        unchanged for the common case.
+
+    --no-fix-texture-min-filter
+        Explicitly disable the fix_texture_min_filter workaround described
+        above. Useful on Android (where it is on by default) for the rare
+        iOS title that legitimately relies on mipmap minification and
+        would visibly lose quality under the forced GL_LINEAR.
+
     --zero-stack-after-guest-to-host-call=<bytes>
         After a guest-to-host call returns, zero out the given number of
         bytes immediately below the current stack pointer (i.e. the unused
@@ -375,3 +751,74 @@ Other options:
         stack and branch based on the stack's content. There is normally
         no reason to enable this option. The number of bytes must be
         chosen carefully on a per-app basis.
+
+    --fix-movie-player
+        Opt in to the newer MPMoviePlayerController lifecycle and fullscreen
+        view handling. This fixes GTA III's fullscreen movie rendering and
+        skip behavior, but can break other games that expect movie content to
+        preload immediately or unparented movie views to be presented
+        automatically. Disabled globally; the bundled default-options file
+        enables it for GTA III. To enable it manually for a run, pass this
+        flag after the app path. For example:
+        HyperHLE GTA3.app --fix-movie-player
+        Also available as "Movie player fix" in Settings > Graphics. The
+        switch is off on a fresh install: leaving it alone keeps the
+        app-specific defaults, flipping it (on or off) overrides them.
+
+    --no-fix-movie-player
+        Use the legacy MPMoviePlayerController behavior, even if the fix was
+        enabled by an app-specific options file. Turning the "Movie player
+        fix" Settings switch off passes this flag.
+
+    --fix-text
+        Use the newer Core Text/Core Graphics text handling: application fonts
+        registered with CTFontManagerRegisterGraphicsFont are found by name,
+        descriptors report the registered family/PostScript names, and glyph
+        metrics are measured in em units the way Core Text does. This is the
+        change that fixed the text in some Unity titles (Brawl Stars), but it
+        also made text disappear in many other Unity games, so it is off by
+        default. Also available as "Fix text" in Settings > Graphics. Leaving
+        the switch alone keeps the legacy behavior; turning it on is an
+        explicit per-app override.
+
+    --no-fix-text
+        Use the legacy text handling (bundled-font fallbacks and the original
+        1.125x font size metric), even if --fix-text was enabled by an
+        app-specific options file. Turning the "Fix text" Settings switch off
+        passes this flag.
+
+    --reverse-attrib-locations
+        When an OpenGL ES 2.0 app binds no attribute locations itself, give
+        the active attributes of a linked program the locations 0 to N-1, in
+        the reverse of the order the host driver chose. This is for games
+        that need locations below the attribute count and that send arrays to
+        location 0 for attributes a program does not have. Disabled globally;
+        the bundled default-options file enables it for Noblemen: 1896.
+
+    --no-reverse-attrib-locations
+        Use the usual attribute locations, even if --reverse-attrib-locations
+        was enabled by an app-specific options file.
+
+    --rotation-fix
+        Use UIKit's actual autorotation state to decide whether EAGL needs an
+        extra 180-degree presentation compensation. This fixes iPad games that
+        should only get the compensation when UIKit really rotated their root
+        view. Without this flag, HyperHLE keeps the legacy iPad/non-portrait
+        heuristic. Disabled globally; the bundled default-options file enables
+        this together with --fix-movie-player for GTA III. Also available as
+        "Rotation fix" in Settings > Graphics. The switch is off on a fresh
+        install: leaving it alone keeps the app-specific defaults, flipping
+        it (on or off) overrides them.
+
+    --no-rotation-fix
+        Explicitly use the legacy iPad/non-portrait rotation heuristic, even if
+        the fix was enabled by an app-specific options file. Turning the
+        "Rotation fix" Settings switch off passes this flag.
+
+    --manual-ui-rotation
+        Keep the root view in portrait coordinates for engines that rotate
+        their OpenGL drawing and touch coordinates themselves. The emulated
+        device and display still use the requested orientation.
+
+    --no-manual-ui-rotation
+        Restore UIKit root-view autorotation (the default).

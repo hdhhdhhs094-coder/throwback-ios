@@ -128,6 +128,17 @@ impl AudioStreamBasicDescription {
                     _reserved: 0,
                 }
             }
+            AudioFormat::MpegLayer3 => AudioStreamBasicDescription {
+                sample_rate,
+                format_id: kAudioFormatMPEGLayer3,
+                format_flags: 0,
+                bytes_per_packet,
+                frames_per_packet,
+                bytes_per_frame: 0,
+                channels_per_frame,
+                bits_per_channel,
+                _reserved: 0,
+            },
         }
     }
 }
@@ -175,3 +186,4 @@ pub const kAudioFormatFlagIsBigEndian: AudioFormatFlags = 1 << 1;
 pub const kAudioFormatFlagIsSignedInteger: AudioFormatFlags = 1 << 2;
 pub const kAudioFormatFlagIsPacked: AudioFormatFlags = 1 << 3;
 pub const kAudioFormatFlagIsAlignedHigh: AudioFormatFlags = 1 << 4;
+pub const kAudioFormatFlagIsNonInterleaved: AudioFormatFlags = 1 << 5;

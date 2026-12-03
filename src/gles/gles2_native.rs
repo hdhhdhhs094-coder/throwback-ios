@@ -11,7 +11,54 @@
 
 use super::gles11_raw as gles11;
 use super::gles11_raw::types::*;
+use super::gles2_glsl::patch_shadow_samplers_extension;
 use super::gles2_raw as gles2;
+use super::gles30_raw as gles30;
+use std::cell::Cell;
+use std::rc::Rc;
+
+#[derive(Clone, Copy, Debug, Default)]
+enum MultisampleApi {
+    Core,
+    Apple,
+    Angle,
+    #[default]
+    Unsupported,
+}
+
+unsafe fn detect_multisample_api(native_es3: bool) -> MultisampleApi {
+    if native_es3
+        && gles30::RenderbufferStorageMultisample::is_loaded()
+        && gles30::BlitFramebuffer::is_loaded()
+    {
+        return MultisampleApi::Core;
+    }
+    let extensions = gles2::GetString(gles11::EXTENSIONS);
+    if extensions.is_null() {
+        return MultisampleApi::Unsupported;
+    }
+    let extensions = CStr::from_ptr(extensions.cast()).to_string_lossy();
+    let has = |name| {
+        extensions
+            .split_whitespace()
+            .any(|extension| extension == name)
+    };
+    if has("GL_APPLE_framebuffer_multisample")
+        && gles2::RenderbufferStorageMultisampleAPPLE::is_loaded()
+        && gles2::ResolveMultisampleFramebufferAPPLE::is_loaded()
+    {
+        MultisampleApi::Apple
+    } else if has("GL_ANGLE_framebuffer_multisample")
+        && has("GL_ANGLE_framebuffer_blit")
+        && gles2::RenderbufferStorageMultisampleANGLE::is_loaded()
+        && gles2::BlitFramebufferANGLE::is_loaded()
+    {
+        MultisampleApi::Angle
+    } else {
+        MultisampleApi::Unsupported
+    }
+}
+
 use super::gles_generic::{GLchar, GLES};
 use super::util::{try_decode_pvrtc, PalettedTextureFormat};
 use super::GLESContext;
@@ -37,6 +84,15 @@ pub struct GLES2NativeContext {
     /// Whether the driver supports `GL_EXT_shader_texture_lod`. When it does
     /// not, we must patch shaders that use `texture2DLodEXT` and friends.
     texture_lod_ext_supported: bool,
+    /// Whether the host driver advertises `GL_EXT_shadow_samplers`.
+    shadow_samplers_ext_supported: bool,
+    /// Whether the host driver advertises `GL_OES_texture_3D`.
+    texture_3d_ext_supported: bool,
+    discard_ext: bool,
+    map_buffer_range_supported: bool,
+    native_es3: bool,
+    multisample_api: MultisampleApi,
+    multisample_error: Rc<Cell<GLenum>>,
 }
 
 impl GLESContext for GLES2NativeContext {
@@ -51,24 +107,43 @@ impl GLESContext for GLES2NativeContext {
             pvrtc_native: false,
             pvrtc_native_checked: false,
             texture_lod_ext_supported: false,
+            shadow_samplers_ext_supported: false,
+            texture_3d_ext_supported: false,
+            discard_ext: false,
+            map_buffer_range_supported: false,
+            native_es3: false,
+            multisample_api: MultisampleApi::Unsupported,
+            multisample_error: Rc::default(),
         })
     }
 
     fn make_current<'gl_ctx, 'win: 'gl_ctx>(
         &'gl_ctx mut self,
         window: &'win mut Window,
-    ) -> Box<dyn GLES + 'gl_ctx> {
+    ) -> crate::gles::CurrentGLES<'gl_ctx> {
         if self.gl_ctx.is_current() && self.is_loaded {
-            return Box::new(GLES2Native {
+            return crate::gles::CurrentGLES::NativeES2(GLES2Native {
                 _gl_lifetime: PhantomData,
                 pvrtc_native: self.pvrtc_native,
                 texture_lod_ext_supported: self.texture_lod_ext_supported,
+                shadow_samplers_ext_supported: self.shadow_samplers_ext_supported,
+                texture_3d_ext_supported: self.texture_3d_ext_supported,
+                discard_ext: self.discard_ext,
+                map_buffer_range_supported: self.map_buffer_range_supported,
+                native_es3: self.native_es3,
+                multisample_api: self.multisample_api,
+                multisample_error: self.multisample_error.clone(),
+                map_buffer_stagings: Vec::new(),
             });
         }
         unsafe {
             window.make_gl_context_current(&self.gl_ctx);
         }
         gles2::load_with(|s| window.gl_get_proc_address(s));
+        gles30::RenderbufferStorageMultisample::load_with(|s| window.gl_get_proc_address(s));
+        gles30::BlitFramebuffer::load_with(|s| window.gl_get_proc_address(s));
+        gles30::InvalidateFramebuffer::load_with(|s| window.gl_get_proc_address(s));
+        gles30::InvalidateSubFramebuffer::load_with(|s| window.gl_get_proc_address(s));
         // Some symbols (e.g. glGetString) are technically also part of ES 1.1
         // and are referenced via gles11:: in the surrounding code; load those
         // too so the existing helpers continue to work.
@@ -77,12 +152,27 @@ impl GLESContext for GLES2NativeContext {
         if !self.pvrtc_native_checked {
             self.pvrtc_native = unsafe { detect_pvrtc_support() };
             self.texture_lod_ext_supported = unsafe { detect_texture_lod_ext_support() };
+            self.shadow_samplers_ext_supported = unsafe { detect_shadow_samplers_ext_support() };
+            self.texture_3d_ext_supported = unsafe { has_extension("GL_OES_texture_3D") };
+            self.discard_ext = gles2::DiscardFramebufferEXT::is_loaded()
+                && unsafe { has_extension("GL_EXT_discard_framebuffer") };
+            self.map_buffer_range_supported = unsafe { detect_map_buffer_range_support() };
+            self.native_es3 = unsafe { detect_native_es3() };
+            self.multisample_api = unsafe { detect_multisample_api(self.native_es3) };
             self.pvrtc_native_checked = true;
         }
-        Box::new(GLES2Native {
+        crate::gles::CurrentGLES::NativeES2(GLES2Native {
             _gl_lifetime: PhantomData,
             pvrtc_native: self.pvrtc_native,
             texture_lod_ext_supported: self.texture_lod_ext_supported,
+            shadow_samplers_ext_supported: self.shadow_samplers_ext_supported,
+            texture_3d_ext_supported: self.texture_3d_ext_supported,
+            discard_ext: self.discard_ext,
+            map_buffer_range_supported: self.map_buffer_range_supported,
+            native_es3: self.native_es3,
+            multisample_api: self.multisample_api,
+            multisample_error: self.multisample_error.clone(),
+            map_buffer_stagings: Vec::new(),
         })
     }
 
@@ -90,27 +180,54 @@ impl GLESContext for GLES2NativeContext {
         &'gl_ctx mut self,
         make_current_fn: &mut dyn FnMut(&GLContext),
         loader_fn: &mut dyn FnMut(&'static str) -> *const std::ffi::c_void,
-    ) -> Box<dyn GLES + 'gl_ctx> {
+    ) -> crate::gles::CurrentGLES<'gl_ctx> {
         if self.gl_ctx.is_current() && self.is_loaded {
-            return Box::new(GLES2Native {
+            return crate::gles::CurrentGLES::NativeES2(GLES2Native {
                 _gl_lifetime: PhantomData,
                 pvrtc_native: self.pvrtc_native,
                 texture_lod_ext_supported: self.texture_lod_ext_supported,
+                shadow_samplers_ext_supported: self.shadow_samplers_ext_supported,
+                texture_3d_ext_supported: self.texture_3d_ext_supported,
+                discard_ext: self.discard_ext,
+                map_buffer_range_supported: self.map_buffer_range_supported,
+                native_es3: self.native_es3,
+                multisample_api: self.multisample_api,
+                multisample_error: self.multisample_error.clone(),
+                map_buffer_stagings: Vec::new(),
             });
         }
         make_current_fn(&self.gl_ctx);
         gles2::load_with(&mut *loader_fn);
+        gles30::RenderbufferStorageMultisample::load_with(&mut *loader_fn);
+        gles30::BlitFramebuffer::load_with(&mut *loader_fn);
+        gles30::InvalidateFramebuffer::load_with(&mut *loader_fn);
+        gles30::InvalidateSubFramebuffer::load_with(&mut *loader_fn);
         gles11::load_with(&mut *loader_fn);
         self.is_loaded = true;
         if !self.pvrtc_native_checked {
             self.pvrtc_native = detect_pvrtc_support();
             self.texture_lod_ext_supported = detect_texture_lod_ext_support();
+            self.shadow_samplers_ext_supported = detect_shadow_samplers_ext_support();
+            self.texture_3d_ext_supported = has_extension("GL_OES_texture_3D");
+            self.discard_ext = gles2::DiscardFramebufferEXT::is_loaded()
+                && has_extension("GL_EXT_discard_framebuffer");
+            self.map_buffer_range_supported = detect_map_buffer_range_support();
+            self.native_es3 = detect_native_es3();
+            self.multisample_api = detect_multisample_api(self.native_es3);
             self.pvrtc_native_checked = true;
         }
-        Box::new(GLES2Native {
+        crate::gles::CurrentGLES::NativeES2(GLES2Native {
             _gl_lifetime: PhantomData,
             pvrtc_native: self.pvrtc_native,
             texture_lod_ext_supported: self.texture_lod_ext_supported,
+            shadow_samplers_ext_supported: self.shadow_samplers_ext_supported,
+            texture_3d_ext_supported: self.texture_3d_ext_supported,
+            discard_ext: self.discard_ext,
+            map_buffer_range_supported: self.map_buffer_range_supported,
+            native_es3: self.native_es3,
+            multisample_api: self.multisample_api,
+            multisample_error: self.multisample_error.clone(),
+            map_buffer_stagings: Vec::new(),
         })
     }
 }
@@ -158,8 +275,35 @@ unsafe fn detect_texture_lod_ext_support() -> bool {
     if s.is_empty() {
         return false;
     }
-    s.split(' ')
-        .any(|ext| ext == "GL_EXT_shader_texture_lod")
+    s.split(' ').any(|ext| ext == "GL_EXT_shader_texture_lod")
+}
+
+/// Query `GL_EXTENSIONS` and return whether the current OpenGL ES 2.0 driver
+/// advertises `GL_EXT_shadow_samplers`. Must be called with a current GL context.
+unsafe fn detect_shadow_samplers_ext_support() -> bool {
+    let legacy = gles2::GetString(gles11::EXTENSIONS);
+    if legacy.is_null() {
+        return false;
+    }
+    let Ok(extensions) = CStr::from_ptr(legacy as *const _).to_str() else {
+        return false;
+    };
+    extensions
+        .split_whitespace()
+        .any(|extension| extension == "GL_EXT_shadow_samplers")
+}
+
+unsafe fn has_extension(name: &str) -> bool {
+    let legacy = gles2::GetString(gles11::EXTENSIONS);
+    if legacy.is_null() {
+        return false;
+    }
+    let Ok(extensions) = CStr::from_ptr(legacy as *const _).to_str() else {
+        return false;
+    };
+    extensions
+        .split_whitespace()
+        .any(|extension| extension == name)
 }
 
 /// Returns `true` if the shader source contains a top-level default float
@@ -189,23 +333,33 @@ fn shader_has_default_float_precision(source: &str) -> bool {
 /// 1. Hoisting `#extension` directives to the top (right after `#version`),
 ///    because some drivers (notably Mali) reject them if they appear after
 ///    non-preprocessor tokens.
-/// 2. When the driver lacks `GL_EXT_shader_texture_lod`, stripping the
+/// 2. Removing `GL_EXT_shadow_samplers` from vertex shaders and making the
+///    fragment-shader requirement optional. The extension only provides
+///    fragment-stage shadow samplers; some apps require it in both stages.
+/// 3. When the driver lacks `GL_EXT_shader_texture_lod`, stripping the
 ///    corresponding `#extension` line and replacing `texture2DLodEXT(s, c, l)`
 ///    with `texture2D(s, c)` (dropping the LOD parameter). This loses mipmap
 ///    control but lets the shader compile and produce visually acceptable
 ///    results.
-/// 3. Injecting a default `precision mediump float;` declaration when the
+/// 4. Injecting a default `precision mediump float;` declaration when the
 ///    shader source does not define one and the caller requests it (fragment
 ///    shaders only — GLSL ES gives fragment shaders no default float
 ///    precision, so drivers reject such shaders outright; vertex shaders
 ///    default to `highp` and must not be downgraded).
-/// 4. Fixing variable redeclaration errors by deduplicating identical
+/// 5. Fixing variable redeclaration errors by deduplicating identical
 ///    variable declarations in function scope.
+/// 6. Enabling `GL_OES_texture_3D` for shaders that use 3D samplers when the
+///    host driver advertises support.
 fn patch_shader_for_native_es2(
     source: &str,
     texture_lod_ext_supported: bool,
+    texture_3d_ext_supported: bool,
+    shadow_samplers_ext_supported: bool,
     inject_default_float_precision: bool,
+    is_vertex_shader: bool,
 ) -> String {
+    let source =
+        patch_shadow_samplers_extension(source, is_vertex_shader, shadow_samplers_ext_supported);
     let lines: Vec<&str> = source.lines().collect();
 
     // Separate lines into categories for hoisting.
@@ -240,6 +394,15 @@ fn patch_shader_for_native_es2(
         }
     }
 
+    if texture_3d_ext_supported
+        && (source.contains("sampler3D") || source.contains("texture3D"))
+        && !extension_lines
+            .iter()
+            .any(|line| line.contains("GL_OES_texture_3D"))
+    {
+        extension_lines.push("#extension GL_OES_texture_3D : enable".to_owned());
+    }
+
     let mut out = String::with_capacity(source.len() + 64);
     if let Some(v) = &version_line {
         out.push_str(v);
@@ -249,7 +412,7 @@ fn patch_shader_for_native_es2(
         out.push_str(ext);
         out.push('\n');
     }
-    if inject_default_float_precision && !has_default_float_precision {
+    if inject_default_float_precision && !is_vertex_shader && !has_default_float_precision {
         out.push_str("precision mediump float;\n");
     }
     for line in &body_lines {
@@ -345,12 +508,7 @@ fn replace_texture_lod_ext_calls(source: &str) -> String {
                 );
             } else {
                 // No comma found — just rename the function
-                result = format!(
-                    "{}{}{}",
-                    &result[..start],
-                    new_name,
-                    &result[end_of_name..]
-                );
+                result = format!("{}{}{}", &result[..start], new_name, &result[end_of_name..]);
             }
         }
     }
@@ -365,7 +523,7 @@ mod tests {
     fn injects_default_float_precision_when_missing() {
         let src = "#version 100\nvoid main() { gl_FragColor = vec4(1.0); }\n";
         assert!(!shader_has_default_float_precision(src));
-        let out = patch_shader_for_native_es2(src, true, true);
+        let out = patch_shader_for_native_es2(src, true, false, true, true, false);
         assert!(out.contains("precision mediump float;"));
         assert!(out.contains("void main()"));
     }
@@ -375,7 +533,7 @@ mod tests {
         let src =
             "#version 100\nprecision highp float;\nvoid main() { gl_FragColor = vec4(1.0); }\n";
         assert!(shader_has_default_float_precision(src));
-        let out = patch_shader_for_native_es2(src, true, true);
+        let out = patch_shader_for_native_es2(src, true, false, true, true, false);
         assert!(out.contains("precision highp float;"));
         assert_eq!(out.matches("precision").count(), 1);
     }
@@ -383,19 +541,82 @@ mod tests {
     #[test]
     fn does_not_inject_when_not_requested() {
         let src = "#version 100\nvoid main() { gl_Position = vec4(1.0); }\n";
-        let out = patch_shader_for_native_es2(src, true, false);
+        let out = patch_shader_for_native_es2(src, true, false, false, true, true);
         assert!(!out.contains("precision"));
     }
 
     #[test]
     fn hoists_extension_directives_before_body_code() {
         let src = "#version 100\nvoid helper() {}\n#extension GL_OES_texture_3D : enable\nvoid main() { gl_FragColor = vec4(1.0); }\n";
-        let out = patch_shader_for_native_es2(src, true, false);
+        let out = patch_shader_for_native_es2(src, true, false, false, true, false);
         let ext_pos = out.find("#extension GL_OES_texture_3D : enable").unwrap();
         let helper_pos = out.find("void helper()").unwrap();
         assert!(ext_pos < helper_pos);
         assert!(out.starts_with("#version 100\n#extension GL_OES_texture_3D : enable\n"));
     }
+
+    #[test]
+    fn injects_texture_3d_extension_when_supported() {
+        let src = "#version 100\nprecision highp float;\nuniform highp sampler3D _DitherMaskLOD;\nvoid main() { gl_FragColor = texture3D(_DitherMaskLOD, vec3(0.5)); }\n";
+        let out = patch_shader_for_native_es2(src, true, true, true, true, false);
+        assert!(out.starts_with("#version 100\n#extension GL_OES_texture_3D : enable\n"));
+        assert_eq!(out.matches("GL_OES_texture_3D").count(), 1);
+    }
+
+    #[test]
+    fn does_not_inject_texture_3d_extension_when_unsupported() {
+        let src = "#version 100\nprecision highp float;\nuniform highp sampler3D _DitherMaskLOD;\nvoid main() { gl_FragColor = texture3D(_DitherMaskLOD, vec3(0.5)); }\n";
+        let out = patch_shader_for_native_es2(src, true, false, true, true, false);
+        assert!(!out.contains("GL_OES_texture_3D"));
+    }
+
+    #[test]
+    fn does_not_duplicate_existing_texture_3d_extension() {
+        let src = "#version 100\n#extension GL_OES_texture_3D : enable\nprecision highp float;\nuniform highp sampler3D _DitherMaskLOD;\nvoid main() { gl_FragColor = texture3D(_DitherMaskLOD, vec3(0.5)); }\n";
+        let out = patch_shader_for_native_es2(src, true, true, true, true, false);
+        assert_eq!(out.matches("GL_OES_texture_3D").count(), 1);
+        assert!(out.starts_with("#version 100\n#extension GL_OES_texture_3D : enable\n"));
+    }
+
+    #[test]
+    fn patches_shadow_sampler_extension_by_shader_stage() {
+        let src = "#version 100\n#extension GL_EXT_shadow_samplers : require\nvoid main() {}\n";
+        let vertex = patch_shader_for_native_es2(src, true, false, false, true, true);
+        let unsupported_fragment =
+            patch_shader_for_native_es2(src, true, false, false, true, false);
+        let supported_fragment = patch_shader_for_native_es2(src, true, false, true, true, false);
+        assert!(!vertex.contains("GL_EXT_shadow_samplers"));
+        assert!(!unsupported_fragment.contains("GL_EXT_shadow_samplers"));
+        assert!(supported_fragment.contains("#extension GL_EXT_shadow_samplers : require"));
+    }
+}
+
+/// A loader can return a dispatch stub even for an unsupported API. Require
+/// the current context's version/extension as well as the entry points.
+unsafe fn detect_map_buffer_range_support() -> bool {
+    if !gles2::MapBufferRangeEXT::is_loaded()
+        || !gles2::FlushMappedBufferRangeEXT::is_loaded()
+        || !gles2::UnmapBufferOES::is_loaded()
+    {
+        return false;
+    }
+    if detect_native_es3() {
+        return true;
+    }
+    let extensions = gles2::GetString(gles2::EXTENSIONS);
+    !extensions.is_null()
+        && CStr::from_ptr(extensions.cast())
+            .to_bytes()
+            .split(|b| b.is_ascii_whitespace())
+            .any(|e| e == b"GL_EXT_map_buffer_range")
+}
+
+unsafe fn detect_native_es3() -> bool {
+    let version = gles2::GetString(gles2::VERSION);
+    !version.is_null()
+        && CStr::from_ptr(version.cast())
+            .to_bytes()
+            .starts_with(b"OpenGL ES 3.")
 }
 
 pub struct GLES2Native<'gl_ctx> {
@@ -403,6 +624,20 @@ pub struct GLES2Native<'gl_ctx> {
     pvrtc_native: bool,
     /// Whether `GL_EXT_shader_texture_lod` is advertised by the host driver.
     texture_lod_ext_supported: bool,
+    shadow_samplers_ext_supported: bool,
+    texture_3d_ext_supported: bool,
+    discard_ext: bool,
+    map_buffer_range_supported: bool,
+    native_es3: bool,
+    multisample_api: MultisampleApi,
+    multisample_error: Rc<Cell<GLenum>>,
+    /// CPU staging buffers for the `glMapBufferOES` fallback (see below).
+    ///
+    /// Games can legitimately have more than one buffer mapped at a time
+    /// (e.g. Asphalt 8's Jet engine maps the vertex and the index buffer
+    /// simultaneously), so this is keyed by buffer target instead of being
+    /// a single slot that would silently drop the first mapping.
+    map_buffer_stagings: Vec<(GLenum, Vec<u8>)>,
 }
 
 /// Returns `true` if `cap` is an ES 1.1 fixed-function capability that has
@@ -458,7 +693,51 @@ impl GLES for GLES2Native<'_> {
     fn is_es2(&self) -> bool {
         true
     }
+    fn pvrtc_native(&self) -> bool {
+        self.pvrtc_native
+    }
 
+    fn supports_separate_framebuffer_bindings(&self) -> bool {
+        self.native_es3 || !matches!(self.multisample_api, MultisampleApi::Unsupported)
+    }
+
+    fn supports_framebuffer_invalidation(&self) -> bool {
+        self.native_es3
+            && gles30::InvalidateFramebuffer::is_loaded()
+            && gles30::InvalidateSubFramebuffer::is_loaded()
+    }
+    fn discard_ext_supported(&self) -> bool {
+        self.discard_ext
+    }
+    unsafe fn DiscardFramebufferEXT(
+        &mut self,
+        target: GLenum,
+        count: GLsizei,
+        attachments: *const GLenum,
+    ) -> bool {
+        gles2::DiscardFramebufferEXT(target, count, attachments);
+        true
+    }
+    unsafe fn InvalidateFramebuffer(
+        &mut self,
+        target: GLenum,
+        count: GLsizei,
+        attachments: *const GLenum,
+    ) {
+        gles30::InvalidateFramebuffer(target, count, attachments)
+    }
+    unsafe fn InvalidateSubFramebuffer(
+        &mut self,
+        target: GLenum,
+        count: GLsizei,
+        attachments: *const GLenum,
+        x: GLint,
+        y: GLint,
+        width: GLsizei,
+        height: GLsizei,
+    ) {
+        gles30::InvalidateSubFramebuffer(target, count, attachments, x, y, width, height)
+    }
     unsafe fn driver_description(&self) -> String {
         let version = CStr::from_ptr(gles2::GetString(gles2::VERSION) as *const _);
         let vendor = CStr::from_ptr(gles2::GetString(gles2::VENDOR) as *const _);
@@ -473,7 +752,12 @@ impl GLES for GLES2Native<'_> {
 
     // Generic state manipulation
     unsafe fn GetError(&mut self) -> GLenum {
-        gles2::GetError()
+        let error = self.multisample_error.replace(0);
+        if error != 0 {
+            error
+        } else {
+            gles2::GetError()
+        }
     }
     unsafe fn Enable(&mut self, cap: GLenum) {
         if is_es1_only_capability(cap) {
@@ -677,6 +961,9 @@ impl GLES for GLES2Native<'_> {
             }
             return;
         }
+        if !self.shadow_samplers_ext_supported && matches!(pname, 0x884C | 0x884D) {
+            return;
+        }
         gles2::TexParameteri(target, pname, param)
     }
     unsafe fn TexParameterf(&mut self, target: GLenum, pname: GLenum, param: GLfloat) {
@@ -684,6 +971,9 @@ impl GLES for GLES2Native<'_> {
             if param != 0.0 {
                 gles2::GenerateMipmap(target);
             }
+            return;
+        }
+        if !self.shadow_samplers_ext_supported && matches!(pname, 0x884C | 0x884D) {
             return;
         }
         gles2::TexParameterf(target, pname, param)
@@ -695,6 +985,9 @@ impl GLES for GLES2Native<'_> {
             }
             return;
         }
+        if !self.shadow_samplers_ext_supported && matches!(pname, 0x884C | 0x884D) {
+            return;
+        }
         gles2::TexParameteriv(target, pname, params)
     }
     unsafe fn TexParameterfv(&mut self, target: GLenum, pname: GLenum, params: *const GLfloat) {
@@ -704,14 +997,23 @@ impl GLES for GLES2Native<'_> {
             }
             return;
         }
+        if !self.shadow_samplers_ext_supported && matches!(pname, 0x884C | 0x884D) {
+            return;
+        }
         gles2::TexParameterfv(target, pname, params)
+    }
+    unsafe fn GetTexParameteriv(&mut self, target: GLenum, pname: GLenum, params: *mut GLint) {
+        gles2::GetTexParameteriv(target, pname, params)
+    }
+    unsafe fn GetTexParameterfv(&mut self, target: GLenum, pname: GLenum, params: *mut GLfloat) {
+        gles2::GetTexParameterfv(target, pname, params)
     }
     #[allow(clippy::too_many_arguments)]
     unsafe fn TexImage2D(
         &mut self,
         target: GLenum,
         level: GLint,
-        internalformat: GLint,
+        mut internalformat: GLint,
         width: GLsizei,
         height: GLsizei,
         border: GLint,
@@ -719,6 +1021,9 @@ impl GLES for GLES2Native<'_> {
         type_: GLenum,
         pixels: *const GLvoid,
     ) {
+        if format == gles11::BGRA_EXT {
+            internalformat = gles11::BGRA_EXT as GLint;
+        }
         gles2::TexImage2D(
             target,
             level,
@@ -873,6 +1178,22 @@ impl GLES for GLES2Native<'_> {
             data,
         )
     }
+    unsafe fn CompressedTexSubImage2D(
+        &mut self,
+        target: GLenum,
+        level: GLint,
+        xoffset: GLint,
+        yoffset: GLint,
+        width: GLsizei,
+        height: GLsizei,
+        format: GLenum,
+        image_size: GLsizei,
+        data: *const GLvoid,
+    ) {
+        gles2::CompressedTexSubImage2D(
+            target, level, xoffset, yoffset, width, height, format, image_size, data,
+        )
+    }
     unsafe fn CopyTexImage2D(
         &mut self,
         target: GLenum,
@@ -933,18 +1254,9 @@ impl GLES for GLES2Native<'_> {
     ) {
         gles2::RenderbufferStorage(target, internalformat, width, height)
     }
-    // GL_APPLE_framebuffer_multisample
-    //
-    // The canonical iOS EAGLView MSAA pattern allocates a multisample
-    // "sample" renderbuffer, renders into it, then resolves it into the
-    // single-sample "resolve" renderbuffer whose color storage is the
-    // CAEAGLLayer drawable, and finally calls `-presentRenderbuffer:`.
-    // Real iPhone OS ES 2.0 drivers expose this extension natively, and so
-    // do many Android GPUs (e.g. Adreno advertises
-    // GL_APPLE_framebuffer_multisample). When the host driver exports the
-    // native entry points we forward to them directly; otherwise we degrade
-    // gracefully so the app keeps running (see the generic-backend fallback
-    // in `gles_generic`).
+    // Apple MSAA maps directly to ES 3 core or the equivalent ANGLE
+    // extensions. A no-op resolve loses every frame in the resolve buffer.
+    // https://registry.khronos.org/OpenGL/extensions/APPLE/APPLE_framebuffer_multisample.txt
     unsafe fn RenderbufferStorageMultisampleAPPLE(
         &mut self,
         target: GLenum,
@@ -953,34 +1265,103 @@ impl GLES for GLES2Native<'_> {
         width: GLsizei,
         height: GLsizei,
     ) {
-        if gles2::RenderbufferStorageMultisampleAPPLE::is_loaded() {
-            gles2::RenderbufferStorageMultisampleAPPLE(
+        match self.multisample_api {
+            MultisampleApi::Core => gles30::RenderbufferStorageMultisample(
                 target,
                 samples,
                 internalformat,
                 width,
                 height,
-            )
-        } else {
-            log_once!(
-                "RenderbufferStorageMultisampleAPPLE: host ES 2.0 driver lacks \
-                 GL_APPLE_framebuffer_multisample; using single-sample storage"
-            );
-            gles2::RenderbufferStorage(target, internalformat, width, height)
+            ),
+            MultisampleApi::Apple => gles2::RenderbufferStorageMultisampleAPPLE(
+                target,
+                samples,
+                internalformat,
+                width,
+                height,
+            ),
+            MultisampleApi::Angle => gles2::RenderbufferStorageMultisampleANGLE(
+                target,
+                samples,
+                internalformat,
+                width,
+                height,
+            ),
+            MultisampleApi::Unsupported if samples == 0 => {
+                gles2::RenderbufferStorage(target, internalformat, width, height)
+            }
+            MultisampleApi::Unsupported => {
+                // The host supports zero multisamples. Report the specified
+                // samples > MAX_SAMPLES error instead of inventing storage.
+                if self.multisample_error.get() == 0 {
+                    self.multisample_error.set(gles11::INVALID_VALUE);
+                }
+            }
         }
     }
     unsafe fn ResolveMultisampleFramebufferAPPLE(&mut self) {
-        if gles2::ResolveMultisampleFramebufferAPPLE::is_loaded() {
-            // The app has already bound the sample framebuffer to
-            // GL_READ_FRAMEBUFFER_APPLE and the resolve framebuffer to
-            // GL_DRAW_FRAMEBUFFER_APPLE; the driver does the resolve.
-            gles2::ResolveMultisampleFramebufferAPPLE()
-        } else {
-            log_once!(
-                "ResolveMultisampleFramebufferAPPLE: host ES 2.0 driver lacks \
-                 GL_APPLE_framebuffer_multisample; relying on the single-sample \
-                 fallback from RenderbufferStorageMultisampleAPPLE"
-            );
+        match self.multisample_api {
+            MultisampleApi::Apple => {
+                gles2::ResolveMultisampleFramebufferAPPLE();
+                return;
+            }
+            MultisampleApi::Unsupported => {
+                if self.multisample_error.get() == 0 {
+                    self.multisample_error.set(gles11::INVALID_OPERATION);
+                }
+                return;
+            }
+            _ => {}
+        }
+        let mut color = 0;
+        let mut previous = 0;
+        let mut width = 0;
+        let mut height = 0;
+        gles2::GetFramebufferAttachmentParameteriv(
+            0x8ca8,
+            gles2::COLOR_ATTACHMENT0,
+            gles2::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,
+            &mut color,
+        );
+        gles2::GetIntegerv(gles2::RENDERBUFFER_BINDING, &mut previous);
+        gles2::BindRenderbuffer(gles2::RENDERBUFFER, color as GLuint);
+        gles2::GetRenderbufferParameteriv(
+            gles2::RENDERBUFFER,
+            gles2::RENDERBUFFER_WIDTH,
+            &mut width,
+        );
+        gles2::GetRenderbufferParameteriv(
+            gles2::RENDERBUFFER,
+            gles2::RENDERBUFFER_HEIGHT,
+            &mut height,
+        );
+        gles2::BindRenderbuffer(gles2::RENDERBUFFER, previous as GLuint);
+        match self.multisample_api {
+            MultisampleApi::Core => gles30::BlitFramebuffer(
+                0,
+                0,
+                width,
+                height,
+                0,
+                0,
+                width,
+                height,
+                gles2::COLOR_BUFFER_BIT,
+                gles2::NEAREST,
+            ),
+            MultisampleApi::Angle => gles2::BlitFramebufferANGLE(
+                0,
+                0,
+                width,
+                height,
+                0,
+                0,
+                width,
+                height,
+                gles2::COLOR_BUFFER_BIT,
+                gles2::NEAREST,
+            ),
+            _ => unreachable!(),
         }
     }
     unsafe fn FramebufferRenderbuffer(
@@ -1039,18 +1420,77 @@ impl GLES for GLES2Native<'_> {
     // games (e.g. LEGO Ninjago Spinjitzu Scavenger Hunt) call these even when
     // they asked EAGL for an ES 1.1 context — combined with
     // `--prefer-gles2-context`, they end up here.
+    fn supports_map_buffer_range(&self) -> bool {
+        self.map_buffer_range_supported
+    }
+    unsafe fn MapBufferRange(
+        &mut self,
+        target: GLenum,
+        offset: GLintptr,
+        length: GLsizeiptr,
+        access: GLbitfield,
+    ) -> *mut GLvoid {
+        gles2::MapBufferRangeEXT(target, offset, length, access)
+    }
+    unsafe fn FlushMappedBufferRange(
+        &mut self,
+        target: GLenum,
+        offset: GLintptr,
+        length: GLsizeiptr,
+    ) {
+        gles2::FlushMappedBufferRangeEXT(target, offset, length)
+    }
+    unsafe fn UnmapBuffer(&mut self, target: GLenum) -> GLboolean {
+        gles2::UnmapBufferOES(target)
+    }
     unsafe fn MapBufferOES(&mut self, target: GLenum, access: GLenum) -> *mut GLvoid {
         if gles2::MapBufferOES::is_loaded() {
-            gles2::MapBufferOES(target, access)
-        } else {
-            log!(
-                "Warning: glMapBufferOES called but GL_OES_mapbuffer is not \
-                 available on this ES 2.0 driver; returning NULL"
-            );
-            std::ptr::null_mut()
+            let mapped = gles2::MapBufferOES(target, access);
+            if !mapped.is_null() {
+                return mapped;
+            }
+            // Driver exports the entry point but refuses the map (common on
+            // Adreno): fall through to the staging-buffer path below.
         }
+        // Fallback for drivers without `GL_OES_mapbuffer` (e.g. Asphalt 8's
+        // Jet engine maps vertex/index buffers with GL_WRITE_ONLY_OES to
+        // upload geometry). ES 2.0 core has no buffer readback, but games
+        // only ever map for writing, so hand out a CPU staging buffer sized
+        // to the current buffer store and upload it in `UnmapBufferOES`.
+        let mut size: GLint = 0;
+        gles2::GetBufferParameteriv(target, gles2::BUFFER_SIZE, &mut size);
+        if size <= 0 {
+            return std::ptr::null_mut();
+        }
+        let staging = vec![0u8; size as usize];
+        let ptr = staging.as_ptr();
+        // Replace any stale staging entry for this target (an unbalanced
+        // earlier map without unmap); keep other targets' entries intact.
+        match self
+            .map_buffer_stagings
+            .iter_mut()
+            .find(|(t, _)| *t == target)
+        {
+            Some(entry) => *entry = (target, staging),
+            None => self.map_buffer_stagings.push((target, staging)),
+        }
+        ptr as *mut GLvoid
     }
     unsafe fn UnmapBufferOES(&mut self, target: GLenum) -> GLboolean {
+        if let Some(pos) = self
+            .map_buffer_stagings
+            .iter()
+            .position(|(mapped_target, _)| *mapped_target == target)
+        {
+            let (_, staging) = self.map_buffer_stagings.swap_remove(pos);
+            gles2::BufferSubData(
+                target,
+                0,
+                staging.len() as GLsizeiptr,
+                staging.as_ptr() as *const GLvoid,
+            );
+            return gles2::TRUE;
+        }
         if gles2::UnmapBufferOES::is_loaded() {
             gles2::UnmapBufferOES(target)
         } else {
@@ -1154,6 +1594,8 @@ impl GLES for GLES2Native<'_> {
         // - When GL_EXT_shader_texture_lod is not supported, strip the
         //   #extension directive and replace texture2DLodEXT and friends
         //   with texture2D (dropping the LOD bias parameter).
+        // - Enable GL_OES_texture_3D for shaders that use 3D samplers when
+        //   the host driver exposes it.
         // - Fix variable redeclarations in some Unity shaders.
         use std::ffi::CString;
 
@@ -1167,8 +1609,7 @@ impl GLES for GLES2Native<'_> {
             let s = if !length.is_null() {
                 let len = *length.add(i);
                 if len >= 0 {
-                    let slice =
-                        std::slice::from_raw_parts(raw_ptr as *const u8, len as usize);
+                    let slice = std::slice::from_raw_parts(raw_ptr as *const u8, len as usize);
                     std::str::from_utf8(slice).unwrap_or("").to_owned()
                 } else {
                     CStr::from_ptr(raw_ptr).to_string_lossy().into_owned()
@@ -1202,8 +1643,13 @@ impl GLES for GLES2Native<'_> {
             && (joined.contains("texture2DLodEXT")
                 || joined.contains("texture2DProjLodEXT")
                 || joined.contains("textureCubeLodEXT"));
-        let needs_patch =
-            joined.contains("#extension") || needs_lod_patch || needs_precision_inject;
+        let needs_texture_3d_patch = self.texture_3d_ext_supported
+            && (joined.contains("sampler3D") || joined.contains("texture3D"));
+
+        let needs_patch = joined.contains("#extension")
+            || needs_lod_patch
+            || needs_texture_3d_patch
+            || needs_precision_inject;
 
         if !needs_patch {
             // No patching needed — pass through directly.
@@ -1214,7 +1660,10 @@ impl GLES for GLES2Native<'_> {
         let patched = patch_shader_for_native_es2(
             &joined,
             self.texture_lod_ext_supported,
+            self.texture_3d_ext_supported,
+            self.shadow_samplers_ext_supported,
             needs_precision_inject,
+            shader_type as GLenum == gles2::VERTEX_SHADER,
         );
         let c = match CString::new(patched) {
             Ok(c) => c,
@@ -1325,6 +1774,12 @@ impl GLES for GLES2Native<'_> {
     unsafe fn GetUniformLocation(&mut self, program: GLuint, name: *const GLchar) -> GLint {
         gles2::GetUniformLocation(program, name)
     }
+    unsafe fn GetUniformiv(&mut self, program: GLuint, location: GLint, params: *mut GLint) {
+        gles2::GetUniformiv(program, location, params)
+    }
+    unsafe fn GetUniformfv(&mut self, program: GLuint, location: GLint, params: *mut GLfloat) {
+        gles2::GetUniformfv(program, location, params)
+    }
     #[allow(clippy::too_many_arguments)]
     unsafe fn GetActiveAttrib(
         &mut self,
@@ -1368,21 +1823,11 @@ impl GLES for GLES2Native<'_> {
         stride: GLsizei,
         pointer: *const GLvoid,
     ) {
-        // GL_HALF_FLOAT_OES (0x8D61) is the ES 2.0 OES-extension token for
-        // 16-bit floats in vertex attributes (GL_OES_vertex_half_float).
-        // In ES 3.0+ and desktop OpenGL the core token is GL_HALF_FLOAT
-        // (0x140B) — a different numeric value.  AMD's native GLES 3.x
-        // driver on Windows only accepts the core token, so passing 0x8D61
-        // yields GL_INVALID_ENUM every frame, breaking the stage render.
-        // We translate here so that apps using GLES 2.0 half-float vertex
-        // data (e.g. the Supercell SC3D engine used by Brawl Stars) work
-        // correctly on any host driver.
-        //
-        // Reference: https://registry.khronos.org/OpenGL/extensions/OES/OES_vertex_half_float.txt
-        const GL_HALF_FLOAT_OES: GLenum = 0x8D61;
-        const GL_HALF_FLOAT: GLenum = 0x140B;
-        let type_ = if type_ == GL_HALF_FLOAT_OES {
-            GL_HALF_FLOAT
+        // A real ES 2.0 driver requires HALF_FLOAT_OES; ES 3.x hosts
+        // (including an ES 3.x driver serving this ES 2.0 backend) use the
+        // core token. Query the host version, not the guest context API.
+        let type_ = if self.native_es3 {
+            super::util::core_vertex_attrib_type(type_)
         } else {
             type_
         };
@@ -1451,6 +1896,53 @@ impl GLES for GLES2Native<'_> {
     }
     unsafe fn IsVertexArrayOES(&mut self, array: GLuint) -> GLboolean {
         gles2::IsVertexArrayOES(array)
+    }
+
+    // Boolean occlusion queries (GL_EXT_occlusion_query_boolean). ES 2.0 has no
+    // core query objects, so we forward to the driver's `*EXT` entry points.
+    // These are the exact functions iPhone OS games (e.g. Rush Rally 2) call
+    // through the `glGenQueriesEXT` family of symbols.
+    // Reference: https://registry.khronos.org/OpenGL/extensions/EXT/EXT_occlusion_query_boolean.txt
+    unsafe fn GenQueries(&mut self, n: GLsizei, ids: *mut GLuint) {
+        if gles2::GenQueriesEXT::is_loaded() {
+            gles2::GenQueriesEXT(n, ids)
+        } else {
+            log_once!(
+                "GenQueries: driver does not expose GL_EXT_occlusion_query_boolean [stubbed]"
+            );
+        }
+    }
+    unsafe fn DeleteQueries(&mut self, n: GLsizei, ids: *const GLuint) {
+        if gles2::DeleteQueriesEXT::is_loaded() {
+            gles2::DeleteQueriesEXT(n, ids)
+        }
+    }
+    unsafe fn IsQuery(&mut self, id: GLuint) -> GLboolean {
+        if gles2::IsQueryEXT::is_loaded() {
+            gles2::IsQueryEXT(id)
+        } else {
+            gles2::FALSE
+        }
+    }
+    unsafe fn BeginQuery(&mut self, target: GLenum, id: GLuint) {
+        if gles2::BeginQueryEXT::is_loaded() {
+            gles2::BeginQueryEXT(target, id)
+        }
+    }
+    unsafe fn EndQuery(&mut self, target: GLenum) {
+        if gles2::EndQueryEXT::is_loaded() {
+            gles2::EndQueryEXT(target)
+        }
+    }
+    unsafe fn GetQueryiv(&mut self, target: GLenum, pname: GLenum, params: *mut GLint) {
+        if gles2::GetQueryivEXT::is_loaded() {
+            gles2::GetQueryivEXT(target, pname, params)
+        }
+    }
+    unsafe fn GetQueryObjectuiv(&mut self, id: GLuint, pname: GLenum, params: *mut GLuint) {
+        if gles2::GetQueryObjectuivEXT::is_loaded() {
+            gles2::GetQueryObjectuivEXT(id, pname, params)
+        }
     }
 
     // Uniforms
@@ -1592,105 +2084,5 @@ impl GLES for GLES2Native<'_> {
         gles2::StencilMaskSeparate(face, mask)
     }
 
-    // Fixed-function methods (ES 1.x) – no-ops on a real ES 2.0 driver. This
-    // keeps the existing `present_renderbuffer` save/restore code paths quiet
-    // without crashing. Real apps that rely on a true ES 2.0 driver will not
-    // call these.
-    unsafe fn ClientActiveTexture(&mut self, _texture: GLenum) {}
-    unsafe fn EnableClientState(&mut self, _array: GLenum) {}
-    unsafe fn DisableClientState(&mut self, _array: GLenum) {}
-    unsafe fn GetTexEnviv(&mut self, _target: GLenum, _pname: GLenum, _params: *mut GLint) {}
-    unsafe fn GetTexEnvfv(&mut self, _target: GLenum, _pname: GLenum, _params: *mut GLfloat) {}
-    unsafe fn GetPointerv(&mut self, _pname: GLenum, _params: *mut *const GLvoid) {}
-    unsafe fn AlphaFunc(&mut self, _func: GLenum, _ref_: GLclampf) {}
-    unsafe fn AlphaFuncx(&mut self, _func: GLenum, _ref_: GLclampx) {}
-    unsafe fn Color4f(&mut self, _r: GLfloat, _g: GLfloat, _b: GLfloat, _a: GLfloat) {}
-    unsafe fn Color4x(&mut self, _r: GLfixed, _g: GLfixed, _b: GLfixed, _a: GLfixed) {}
-    unsafe fn Color4ub(&mut self, _r: GLubyte, _g: GLubyte, _b: GLubyte, _a: GLubyte) {}
-    unsafe fn ShadeModel(&mut self, _mode: GLenum) {}
-    unsafe fn LoadIdentity(&mut self) {}
-    unsafe fn LoadMatrixf(&mut self, _m: *const GLfloat) {}
-    unsafe fn LoadMatrixx(&mut self, _m: *const GLfixed) {}
-    unsafe fn MultMatrixf(&mut self, _m: *const GLfloat) {}
-    unsafe fn MultMatrixx(&mut self, _m: *const GLfixed) {}
-    unsafe fn PushMatrix(&mut self) {}
-    unsafe fn PopMatrix(&mut self) {}
-    unsafe fn MatrixMode(&mut self, _mode: GLenum) {}
-    unsafe fn Frustumf(
-        &mut self,
-        _left: GLfloat,
-        _right: GLfloat,
-        _bottom: GLfloat,
-        _top: GLfloat,
-        _near: GLfloat,
-        _far: GLfloat,
-    ) {
-    }
-    unsafe fn Frustumx(
-        &mut self,
-        _left: GLfixed,
-        _right: GLfixed,
-        _bottom: GLfixed,
-        _top: GLfixed,
-        _near: GLfixed,
-        _far: GLfixed,
-    ) {
-    }
-    unsafe fn Orthof(
-        &mut self,
-        _left: GLfloat,
-        _right: GLfloat,
-        _bottom: GLfloat,
-        _top: GLfloat,
-        _near: GLfloat,
-        _far: GLfloat,
-    ) {
-    }
-    unsafe fn Orthox(
-        &mut self,
-        _left: GLfixed,
-        _right: GLfixed,
-        _bottom: GLfixed,
-        _top: GLfixed,
-        _near: GLfixed,
-        _far: GLfixed,
-    ) {
-    }
-    unsafe fn Rotatef(&mut self, _a: GLfloat, _x: GLfloat, _y: GLfloat, _z: GLfloat) {}
-    unsafe fn Rotatex(&mut self, _a: GLfixed, _x: GLfixed, _y: GLfixed, _z: GLfixed) {}
-    unsafe fn Scalef(&mut self, _x: GLfloat, _y: GLfloat, _z: GLfloat) {}
-    unsafe fn Scalex(&mut self, _x: GLfixed, _y: GLfixed, _z: GLfixed) {}
-    unsafe fn Translatef(&mut self, _x: GLfloat, _y: GLfloat, _z: GLfloat) {}
-    unsafe fn Translatex(&mut self, _x: GLfixed, _y: GLfixed, _z: GLfixed) {}
-    unsafe fn TexEnvf(&mut self, _target: GLenum, _pname: GLenum, _param: GLfloat) {}
-    unsafe fn TexEnvx(&mut self, _target: GLenum, _pname: GLenum, _param: GLfixed) {}
-    unsafe fn TexEnvi(&mut self, _target: GLenum, _pname: GLenum, _param: GLint) {}
-    unsafe fn TexEnvfv(&mut self, _target: GLenum, _pname: GLenum, _params: *const GLfloat) {}
-    unsafe fn TexEnvxv(&mut self, _target: GLenum, _pname: GLenum, _params: *const GLfixed) {}
-    unsafe fn TexEnviv(&mut self, _target: GLenum, _pname: GLenum, _params: *const GLint) {}
-    unsafe fn VertexPointer(
-        &mut self,
-        _size: GLint,
-        _type_: GLenum,
-        _stride: GLsizei,
-        _pointer: *const GLvoid,
-    ) {
-    }
-    unsafe fn ColorPointer(
-        &mut self,
-        _size: GLint,
-        _type_: GLenum,
-        _stride: GLsizei,
-        _pointer: *const GLvoid,
-    ) {
-    }
-    unsafe fn NormalPointer(&mut self, _type_: GLenum, _stride: GLsizei, _pointer: *const GLvoid) {}
-    unsafe fn TexCoordPointer(
-        &mut self,
-        _size: GLint,
-        _type_: GLenum,
-        _stride: GLsizei,
-        _pointer: *const GLvoid,
-    ) {
-    }
+    crate::impl_unsupported_gles1_methods!();
 }

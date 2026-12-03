@@ -5,11 +5,13 @@
  */
 //! `UITextField`.
 
+use super::{send_actions, UIControlEventEditingChanged};
 use crate::dyld::{ConstantExports, HostConstant};
 use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::ns_string::get_static_str;
 use crate::frameworks::foundation::{ns_string, NSInteger, NSRange, NSUInteger};
 use crate::frameworks::uikit::ui_font::{UITextAlignment, UITextAlignmentLeft};
+use crate::frameworks::uikit::ui_view::ui_alert_view;
 use crate::frameworks::uikit::ui_view::ui_window::{
     UIKeyboardDidHideNotification, UIKeyboardDidShowNotification, UIKeyboardWillHideNotification,
     UIKeyboardWillShowNotification,
@@ -121,11 +123,23 @@ impl Default for UITextFieldHostObject {
     }
 }
 
+fn layout_text_label(env: &mut Environment, text_field: id) {
+    let label = env
+        .objc
+        .borrow::<UITextFieldHostObject>(text_field)
+        .text_label;
+    if label != nil {
+        let bounds: CGRect = msg![env; text_field bounds];
+        () = msg![env; label setFrame:bounds];
+    }
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
 
 @implementation UITextField: UIControl
+
 
 + (id)allocWithZone:(NSZonePtr)_zone {
     let host_object = Box::<UITextFieldHostObject>::default();
@@ -148,9 +162,16 @@ pub const CLASSES: ClassExports = objc_classes! {
     let _: () = msg![env; text_label setTextAlignment:UITextAlignmentLeft];
     let text_color: id = msg_class![env; UIColor blackColor];
     let _: () = msg![env; text_label setTextColor:text_color];
+    // UIKit's default text field font is the 17-point system font. It has to
+    // be set eagerly: `UILabel` draws nothing at all without a font, so a
+    // field whose app never sets one showed an empty box with the typed text
+    // invisible inside it.
+    let default_font: id = msg_class![env; UIFont systemFontOfSize:17.0];
+    let _: () = msg![env; text_label setFont:default_font];
 
     env.objc.borrow_mut::<UITextFieldHostObject>(this).text_label = text_label;
     let _: () = msg![env; this addSubview:text_label];
+    layout_text_label(env, this);
 
     this
 }
@@ -163,6 +184,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     // ВЫНЕСЕННАЯ ПЕРЕМЕННАЯ ДЛЯ ИЗБЕЖАНИЯ ОШИБОК КОМПИЛЯЦИИ E0283
     let clear_color: id = msg_class![env; UIColor clearColor];
     let _: () = msg![env; text_label setBackgroundColor:clear_color];
+    let text_color: id = msg_class![env; UIColor blackColor];
+    let _: () = msg![env; text_label setTextColor:text_color];
+    let default_font: id = msg_class![env; UIFont systemFontOfSize:17.0];
+    let _: () = msg![env; text_label setFont:default_font];
 
     env.objc.borrow_mut::<UITextFieldHostObject>(this).text_label = text_label;
     let _: () = msg![env; this addSubview:text_label];
@@ -195,6 +220,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         () = msg![env; this setTextAlignment:align];
     }
 
+    layout_text_label(env, this);
     this
 }
 
@@ -219,9 +245,17 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())layoutSubviews {
-    let text_label = env.objc.borrow::<UITextFieldHostObject>(this).text_label;
-    let bounds: CGRect = msg![env; this bounds];
-    let _: () = msg![env; text_label setFrame:bounds];
+    layout_text_label(env, this);
+}
+
+- (())setFrame:(CGRect)frame {
+    () = msg_super![env; this setFrame:frame];
+    layout_text_label(env, this);
+}
+
+- (())setBounds:(CGRect)bounds {
+    () = msg_super![env; this setBounds:bounds];
+    layout_text_label(env, this);
 }
 
 - (id)text {
@@ -400,12 +434,27 @@ pub const CLASSES: ClassExports = objc_classes! {
     len > 0
 }
 
+// UIKeyInput methods use the same delegate checks and control events as the
+// host keyboard. Programmatic setText: does not send EditingChanged actions.
+// https://developer.apple.com/documentation/uikit/uikeyinput
+- (())insertText:(id)text {
+    let text = ns_string::to_rust_string(env, text).into_owned();
+    insert_text(env, this, text);
+}
+
+- (())deleteBackward {
+    handle_backspace(env, this);
+}
+
 - (())touchesBegan:(id)_touches withEvent:(id)_event { let _: bool = msg![env; this becomeFirstResponder]; }
 - (bool)canBecomeFirstResponder { true }
 - (bool)canResignFirstResponder { true }
 
 - (bool)becomeFirstResponder {
-    if env.objc.borrow::<UITextFieldHostObject>(this).editing { return true; }
+    if env.objc.borrow::<UITextFieldHostObject>(this).editing {
+        crate::frameworks::uikit::ui_keyboard::start_text_input(env);
+        return true;
+    }
 
     let delegate: id = env.objc.borrow::<UITextFieldHostObject>(this).delegate;
     let mut delegate_alive = false;
@@ -436,7 +485,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let _: () = msg![env; center postNotificationName:name object:this userInfo:nil];
 
     env.framework_state.uikit.ui_responder.first_responder = this;
-    env.on_parent_stack_in_coroutine(|window, _| window.start_text_input());
+    crate::frameworks::uikit::ui_keyboard::start_text_input(env);
 
     let name = ns_string::get_static_str(env, UIKeyboardDidShowNotification);
     let _: () = msg![env; center postNotificationName:name object:this userInfo:nil];
@@ -473,7 +522,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let _: () = msg![env; center postNotificationName:name object:this userInfo:nil];
 
     env.framework_state.uikit.ui_responder.first_responder = nil;
-    env.on_parent_stack_in_coroutine(|window, _| window.stop_text_input());
+    crate::frameworks::uikit::ui_keyboard::stop_text_input(env);
 
     let name = ns_string::get_static_str(env, UIKeyboardDidHideNotification);
     let _: () = msg![env; center postNotificationName:name object:this userInfo:nil];
@@ -519,11 +568,44 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())setPosition:(CGPoint)position { todo_objc_setter!(this, position); }
 
+// MARK: - Smart typography (iOS 11+)
+
+// RetroArch's iOS build calls these on its text fields at startup. They only
+// configure how the on-screen keyboard would substitute characters, which the
+// emulator does not model, so accepting and ignoring them matches the effect
+// on a real device that has the feature switched off, and keeps the app from
+// taking the "does not respond to selector" path.
+- (())setSmartQuotesType:(NSInteger)_type {}
+- (())setSmartDashesType:(NSInteger)_type {}
+- (())setSmartInsertDeleteType:(NSInteger)_type {}
+- (NSInteger)smartQuotesType { 0 }
+- (NSInteger)smartDashesType { 0 }
+- (NSInteger)smartInsertDeleteType { 0 }
+
 @end
 
 };
 
 pub fn handle_text(env: &mut Environment, text_field: id, text: String) {
+    // Android's IME sends the "done"/return action as text ending in a newline
+    // rather than as a separate return event. For an alert that is waiting for
+    // input, that means "the user finished typing": insert whatever came
+    // before the newline and confirm the alert.
+    let (text, confirm) = match text.split_once('\n') {
+        Some((head, _)) if ui_alert_view::is_active_text_field(env, text_field) => {
+            (head.to_string(), true)
+        }
+        _ => (text, false),
+    };
+    if !text.is_empty() {
+        insert_text(env, text_field, text);
+    }
+    if confirm {
+        let _ = ui_alert_view::handle_return(env, text_field);
+    }
+}
+
+fn insert_text(env: &mut Environment, text_field: id, text: String) {
     let txt = ns_string::from_rust_string(env, text);
     let text_label = env
         .objc
@@ -568,6 +650,10 @@ pub fn handle_text(env: &mut Environment, text_field: id, text: String) {
         // appear to do nothing.
         let _: () = msg![env; text_field setText:new_text];
         let _: () = msg![env; text_field setNeedsDisplay];
+        // UIKit sends this after a user edit. IASK saves the field's value
+        // through its target-action handler, rather than a notification.
+        // https://developer.apple.com/documentation/uikit/uicontrol/event/editingchanged
+        send_actions(env, text_field, nil, UIControlEventEditingChanged);
         release(env, new_text);
     }
     release(env, txt);
@@ -614,10 +700,17 @@ pub fn handle_backspace(env: &mut Environment, text_field: id) {
         // `UITextFieldTextDidChangeNotification` observer is notified.
         let _: () = msg![env; text_field setText:new_text];
         let _: () = msg![env; text_field setNeedsDisplay];
+        send_actions(env, text_field, nil, UIControlEventEditingChanged);
     }
 }
 
 pub fn handle_return(env: &mut Environment, text_field: id) {
+    // An alert that is waiting for text has no buttons to tap: its return key
+    // stands in for the default button. See ui_alert_view::handle_return.
+    if crate::frameworks::uikit::ui_view::ui_alert_view::handle_return(env, text_field) {
+        return;
+    }
+
     let delegate: id = env
         .objc
         .borrow::<UITextFieldHostObject>(text_field)

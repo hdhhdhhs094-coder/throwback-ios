@@ -12,18 +12,21 @@ use crate::frameworks::core_graphics::cg_bitmap_context::CGBitmapContextDrawer;
 use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::ns_string::{from_rust_string, get_static_str, to_rust_string};
 use crate::frameworks::foundation::NSInteger;
-use crate::objc::{autorelease, id, msg, msg_class, nil, objc_classes, ClassExports, HostObject, NSZonePtr};
+use crate::objc::{
+    autorelease, id, msg, msg_class, nil, objc_classes, ClassExports, HostObject, NSZonePtr,
+};
 use crate::Environment;
 use std::collections::HashMap;
 use std::ops::Range;
 
 #[derive(Default)]
 pub(super) struct State {
+    registered_fonts: HashMap<String, Font>,
     fonts: HashMap<FontKind, Font>,
     sans_regular_ja: Option<Font>,
-sans_bold_ja: Option<Font>,
-sans_regular_zh: Option<Font>,
-sans_bold_zh: Option<Font>,
+    sans_bold_ja: Option<Font>,
+    sans_regular_zh: Option<Font>,
+    sans_bold_zh: Option<Font>,
     sans_regular_ar: Option<Font>,
     sans_bold_ar: Option<Font>,
 }
@@ -69,8 +72,70 @@ enum FontKind {
 struct UIFontHostObject {
     size: CGFloat,
     kind: FontKind,
+    /// A resolved font face that is not represented by `kind`, such as a
+    /// Core Graphics font or a legacy system-font alias.
+    custom: Option<Font>,
 }
 impl HostObject for UIFontHostObject {}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum FontFace {
+    BuiltIn(FontKind),
+    SimplifiedChinese,
+}
+
+/// Resolve legacy iOS font names used by the Chinese-text compatibility fix.
+/// These CJK/Unicode aliases are routed to touchHLE's Simplified Chinese
+/// fallback; other names keep the existing built-in font substitutions. This
+/// shared mapping keeps UIKit, Core Text, and Core Graphics on the same font
+/// data and Unicode cmap.
+fn resolve_legacy_chinese_font_face(name: &str) -> FontFace {
+    match name {
+        "ArialUnicodeMS" | "Arial Unicode MS" | "STHeitiSC-Light" | "STHeitiSC-Medium"
+        | "STHeitiSC-Regular" | "STHeitiTC-Light" | "STHeitiTC-Medium" | "STHeiti-Light"
+        | "STHeiti-Medium" => FontFace::SimplifiedChinese,
+        _ => FontFace::BuiltIn(get_equivalent_font(name).unwrap_or(FontKind::SansRegular)),
+    }
+}
+
+fn resolve_font_name(env: &mut Environment, name: &str) -> (FontKind, Option<Font>) {
+    let registered = &env.framework_state.uikit.ui_font.registered_fonts;
+    if let Some(font) = registered.get(name).cloned().or_else(|| {
+        registered
+            .values()
+            .find(|font| {
+                font.name(1).as_deref() == Some(name) || font.name(4).as_deref() == Some(name)
+            })
+            .cloned()
+    }) {
+        return (FontKind::SansRegular, Some(font));
+    }
+    match resolve_legacy_chinese_font_face(name) {
+        FontFace::BuiltIn(kind) => (kind, None),
+        FontFace::SimplifiedChinese => {
+            let font = env
+                .framework_state
+                .uikit
+                .ui_font
+                .sans_regular_zh
+                .get_or_insert_with(Font::sans_regular_zh)
+                .clone();
+            (FontKind::SansRegular, Some(font))
+        }
+    }
+}
+
+/// Create a UIFont using the shared resolver used by the Core Text and
+/// Core Graphics font-name entry points.
+pub fn new_uifont_with_name(env: &mut Environment, name: &str, size: CGFloat) -> id {
+    let (kind, custom) = resolve_font_name(env, name);
+    let host_object = UIFontHostObject { size, kind, custom };
+    let class = env.objc.get_known_class("UIFont", &mut env.mem);
+    let new = env
+        .objc
+        .alloc_object(class, Box::new(host_object), &mut env.mem);
+    autorelease(env, new)
+}
 
 pub type UILineBreakMode = NSInteger;
 pub const UILineBreakModeWordWrap: UILineBreakMode = 0;
@@ -97,6 +162,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let host_object = UIFontHostObject {
         size: 17.0,
         kind: FontKind::SansRegular,
+        custom: None,
     };
     env.objc.alloc_object(this, Box::new(host_object), &mut env.mem)
 }
@@ -121,15 +187,22 @@ pub const CLASSES: ClassExports = objc_classes! {
     let host_object = UIFontHostObject {
         size,
         kind: FontKind::SansRegular,
+        custom: None,
     };
     let new = env.objc.alloc_object(this, Box::new(host_object), &mut env.mem);
     autorelease(env, new)
 }
 
 + (id)boldSystemFontOfSize:(CGFloat)size {
+    let size = if size.is_finite() && size > 0.0 {
+        size
+    } else {
+        14.0
+    };
     let host_object = UIFontHostObject {
         size,
         kind: FontKind::SansBold,
+        custom: None,
     };
     let new = env.objc.alloc_object(this, Box::new(host_object), &mut env.mem);
     autorelease(env, new)
@@ -171,11 +244,15 @@ pub const CLASSES: ClassExports = objc_classes! {
 // iPhone OS 2.x default set (Helvetica, Times New Roman, Courier New) which
 // is what touchHLE actually has fallback glyph tables for.
 + (id)familyNames {
-    let names = ["Courier New", "Helvetica", "Times New Roman"];
+    let mut names: Vec<String> = ["Courier New", "Helvetica", "Times New Roman"].into_iter().map(str::to_owned).collect();
+    names.extend(env.framework_state.uikit.ui_font.registered_fonts.values().filter_map(|font| font.name(1)));
+    names.sort();
+    names.dedup();
     let arr: id = msg_class![env; NSMutableArray new];
     for name in names {
-        let ns = get_static_str(env, name);
+        let ns = from_rust_string(env, name);
         let _: () = msg![env; arr addObject:ns];
+        crate::objc::release(env, ns);
     }
     autorelease(env, arr)
 }
@@ -210,6 +287,16 @@ pub const CLASSES: ClassExports = objc_classes! {
         let ns = get_static_str(env, name);
         let _: () = msg![env; arr addObject:ns];
     }
+    let mut registered: Vec<String> = env.framework_state.uikit.ui_font.registered_fonts.values()
+        .filter(|font| font.name(1).as_deref() == Some(s.as_str()))
+        .filter_map(|font| font.name(6)).collect();
+    registered.sort();
+    registered.dedup();
+    for name in registered {
+        let ns = from_rust_string(env, name);
+        () = msg![env; arr addObject:ns];
+        crate::objc::release(env, ns);
+    }
     autorelease(env, arr)
 }
 
@@ -217,6 +304,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let host_object = UIFontHostObject {
         size,
         kind: FontKind::SansItalic,
+        custom: None,
     };
     let new = env.objc.alloc_object(this, Box::new(host_object), &mut env.mem);
     autorelease(env, new)
@@ -224,22 +312,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 + (id)fontWithName:(id)fontName size:(CGFloat)fontSize {
     if fontName == nil {
-        let host_object = UIFontHostObject {
-            kind: FontKind::SansRegular,
-            size: fontSize,
-        };
-        let new = env.objc.alloc_object(this, Box::new(host_object), &mut env.mem);
-        return autorelease(env, new);
+        return new_uifont_with_name(env, "Helvetica", fontSize);
     }
     let font_name = to_rust_string(env, fontName).to_string();
-    let host_object = UIFontHostObject {
-        kind: get_equivalent_font(&font_name).unwrap_or({
-            FontKind::SansRegular
-        }),
-        size: fontSize,
-    };
-    let new = env.objc.alloc_object(this, Box::new(host_object), &mut env.mem);
-    autorelease(env, new)
+    new_uifont_with_name(env, &font_name, fontSize)
 }
 
 - (id)initWithCoder:(id)coder {
@@ -255,14 +331,16 @@ pub const CLASSES: ClassExports = objc_classes! {
         font_size = msg![env; coder decodeFloatForKey:key_size];
     }
 
-    let kind = if font_name != nil {
-        let name_str = to_rust_string(env, font_name).to_string();
-        get_equivalent_font(&name_str).unwrap_or(FontKind::SansRegular)
+    let (kind, custom) = if font_name != nil {
+        let name = to_rust_string(env, font_name).to_string();
+        resolve_font_name(env, &name)
     } else {
-        FontKind::SansRegular
+        (FontKind::SansRegular, None)
     };
-    env.objc.borrow_mut::<UIFontHostObject>(this).size = font_size as CGFloat;
-    env.objc.borrow_mut::<UIFontHostObject>(this).kind = kind;
+    let host = env.objc.borrow_mut::<UIFontHostObject>(this);
+    host.size = font_size as CGFloat;
+    host.kind = kind;
+    host.custom = custom;
 
     this
 }
@@ -275,21 +353,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 // than measured values.
 
 - (CGFloat)capHeight {
-    let (size, kind) = {
-        let host_object = env.objc.borrow::<UIFontHostObject>(this);
-        (host_object.size, host_object.kind)
-    };
-    let font = env.framework_state.uikit.ui_font.get_font_by_kind(kind);
+    let (font, size) = host_font(env, this);
     // Cap height is typically ~73% of the ascent for Helvetica-family fonts.
     (font.ascent(size) * 0.73).round()
 }
 
 - (CGFloat)xHeight {
-    let (size, kind) = {
-        let host_object = env.objc.borrow::<UIFontHostObject>(this);
-        (host_object.size, host_object.kind)
-    };
-    let font = env.framework_state.uikit.ui_font.get_font_by_kind(kind);
+    let (font, size) = host_font(env, this);
     // X-height is typically ~54% of the ascent for Helvetica-family fonts.
     (font.ascent(size) * 0.54).round()
 }
@@ -351,15 +421,26 @@ pub const CLASSES: ClassExports = objc_classes! {
     let other_class: id = msg![env; other class];
     let is_font: bool = msg![env; other_class isSubclassOfClass:ui_font_class];
     if !is_font { return false; }
-    let (a_kind, a_size) = {
+    let (a_kind, a_size, a_custom) = {
         let a = env.objc.borrow::<UIFontHostObject>(this);
-        (a.kind, a.size)
+        (a.kind, a.size, a.custom.clone())
     };
-    let (b_kind, b_size) = {
+    let (b_kind, b_size, b_custom) = {
         let b = env.objc.borrow::<UIFontHostObject>(other);
-        (b.kind, b.size)
+        (b.kind, b.size, b.custom.clone())
     };
-    a_kind == b_kind && (a_size - b_size).abs() < 0.001
+    if !env.options.fix_text {
+        // Legacy behavior: fonts were compared by their built-in kind and an
+        // approximate point size, so custom faces of the same kind compared
+        // equal.
+        return a_kind == b_kind && (a_size - b_size).abs() < 0.001;
+    }
+    let same_face = match (a_custom, b_custom) {
+        (Some(a), Some(b)) => a.raw_data() == b.raw_data(),
+        (None, None) => a_kind == b_kind,
+        _ => false,
+    };
+    same_face && a_size == b_size
 }
 
 - (CGFloat)pointSize {
@@ -368,20 +449,17 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (CGFloat)ascender {
-    let host_object = env.objc.borrow::<UIFontHostObject>(this);
-    let font = env.framework_state.uikit.ui_font.get_font_by_kind(host_object.kind);
-    font.ascent(host_object.size)
+    let (font, size) = host_font(env, this);
+    font.ascent(size)
 }
 
 - (CGFloat)descender {
-    let host_object = env.objc.borrow::<UIFontHostObject>(this);
-    let font = env.framework_state.uikit.ui_font.get_font_by_kind(host_object.kind);
-    font.descent(host_object.size)
+    let (font, size) = host_font(env, this);
+    font.descent(size)
 }
 
 - (CGFloat)leading {
-    let host_object = env.objc.borrow::<UIFontHostObject>(this);
-    let font = env.framework_state.uikit.ui_font.get_font_by_kind(host_object.kind);
+    let (font, size) = host_font(env, this);
     // This _mostly_ lines up with what is reported on actual devices. It
     // seems there's variance between what apple and rusttype report for
     // leading/descent values, which is probably to be expected.
@@ -389,7 +467,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     // As for what the 1.575 is doing here, I don't know. It's probably not
     // the right value, it's just (close) to a linear regression of size/leading
     // for Liberation Sans, and it mostly makes it work.
-    (font.ascent(host_object.size) - font.descent(host_object.size) + font.line_gap(host_object.size) + 1.575).round()
+    (font.ascent(size) - font.descent(size) + font.line_gap(size) + 1.575).round()
 }
 
 - (CGFloat)lineHeight {
@@ -400,24 +478,46 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)fontWithSize:(CGFloat)size {
-    let kind = env.objc.borrow::<UIFontHostObject>(this).kind;
-    let host_object = UIFontHostObject { size, kind };
+    let (kind, custom) = {
+        let host_object = env.objc.borrow::<UIFontHostObject>(this);
+        (host_object.kind, host_object.custom.clone())
+    };
+    let host_object = UIFontHostObject { size, kind, custom };
     let class_ptr = env.objc.get_known_class("UIFont", &mut env.mem);
     let new_font = env.objc.alloc_object(class_ptr, Box::new(host_object), &mut env.mem);
     autorelease(env, new_font)
 }
 
 - (id)fontName {
-    let kind = env.objc.borrow::<UIFontHostObject>(this).kind;
-    let name = font_kind_to_name(kind);
-    let ns = from_rust_string(env, name.to_string());
+    let fix_text = env.options.fix_text;
+    let host = env.objc.borrow::<UIFontHostObject>(this);
+    // Exposing the real PostScript name of an application font is part of
+    // the `--fix-text` behavior; the legacy path answered with the name of
+    // the built-in face it was substituting.
+    let name = if fix_text {
+        host.custom
+            .as_ref()
+            .and_then(|font| font.name(6))
+            .unwrap_or_else(|| font_kind_to_name(host.kind).to_string())
+    } else {
+        font_kind_to_name(host.kind).to_string()
+    };
+    let ns = from_rust_string(env, name);
     autorelease(env, ns)
 }
 
 - (id)familyName {
-    let kind = env.objc.borrow::<UIFontHostObject>(this).kind;
-    let family = font_kind_to_family(kind);
-    let ns = from_rust_string(env, family.to_string());
+    let fix_text = env.options.fix_text;
+    let host = env.objc.borrow::<UIFontHostObject>(this);
+    let family = if fix_text {
+        host.custom
+            .as_ref()
+            .and_then(|font| font.name(1))
+            .unwrap_or_else(|| font_kind_to_family(host.kind).to_string())
+    } else {
+        font_kind_to_family(host.kind).to_string()
+    };
+    let ns = from_rust_string(env, family);
     autorelease(env, ns)
 }
 
@@ -435,27 +535,77 @@ pub fn is_uifont(env: &mut Environment, obj: crate::objc::id) -> bool {
     obj_class == class || env.objc.class_is_subclass_of(obj_class, class)
 }
 
-/// Returns the [Font] backing a UIFont object by re-loading it from its kind.
+/// The font a UIFont draws with and its point size: the app's own font if it
+/// has one, otherwise the built-in font of its kind.
+fn host_font(env: &mut Environment, this: id) -> (Font, CGFloat) {
+    let host_object = env.objc.borrow::<UIFontHostObject>(this);
+    let font = match &host_object.custom {
+        Some(font) => font.clone(),
+        None => env
+            .framework_state
+            .uikit
+            .ui_font
+            .get_font_by_kind(host_object.kind)
+            .clone(),
+    };
+    (font, host_object.size)
+}
+
+/// Returns the [Font] backing a UIFont object.
 /// Returns `None` if `obj` is not a UIFont.
 pub fn font_from_uifont(env: &mut Environment, obj: crate::objc::id) -> Option<Font> {
     if !is_uifont(env, obj) {
         return None;
     }
-    let kind = env.objc.borrow::<UIFontHostObject>(obj).kind;
-    // Re-construct the Font from its kind (Font doesn't implement Clone).
-    Some(match kind {
-        FontKind::MonoRegular => Font::mono_regular(),
-        FontKind::MonoBold => Font::mono_bold(),
-        FontKind::MonoBoldItalic => Font::mono_bold_italic(),
-        FontKind::MonoItalic => Font::mono_italic(),
-        FontKind::SansRegular => Font::sans_regular(),
-        FontKind::SansBold => Font::sans_bold(),
-        FontKind::SansBoldItalic => Font::sans_bold_italic(),
-        FontKind::SansItalic => Font::sans_italic(),
-        FontKind::SerifRegular => Font::serif_regular(),
-        FontKind::SerifBold => Font::serif_bold(),
-        FontKind::SerifBoldItalic => Font::serif_bold_italic(),
-        FontKind::SerifItalic => Font::serif_italic(),
+    Some(host_font(env, obj).0)
+}
+
+/// The app-supplied font backing a UIFont, if it has one (see
+/// [new_uifont_with_custom_font]).
+pub fn custom_font_of_uifont(env: &mut Environment, obj: crate::objc::id) -> Option<Font> {
+    if !is_uifont(env, obj) {
+        return None;
+    }
+    env.objc.borrow::<UIFontHostObject>(obj).custom.clone()
+}
+
+/// Create an (autoreleased) UIFont that draws with `font`, a font the app
+/// supplied itself rather than one of touchHLE's built-in fonts.
+pub fn new_uifont_with_custom_font(env: &mut Environment, font: Font, size: CGFloat) -> id {
+    let host_object = UIFontHostObject {
+        size,
+        kind: FontKind::SansRegular,
+        custom: Some(font),
+    };
+    let class = env.objc.get_known_class("UIFont", &mut env.mem);
+    let new = env
+        .objc
+        .alloc_object(class, Box::new(host_object), &mut env.mem);
+    autorelease(env, new)
+}
+
+/// Process-scoped registration retains the font data independently of its
+/// CGFont reference, matching CTFontManagerRegisterGraphicsFont.
+pub(crate) fn register_graphics_font(env: &mut Environment, font: Font) -> bool {
+    let Some(name) = font.name(6) else {
+        return false;
+    };
+    let fonts = &mut env.framework_state.uikit.ui_font.registered_fonts;
+    if fonts.contains_key(&name) {
+        return false;
+    }
+    fonts.insert(name, font);
+    true
+}
+
+pub(crate) fn unregister_graphics_font(env: &mut Environment, font: &Font) -> bool {
+    font.name(6).is_some_and(|name| {
+        env.framework_state
+            .uikit
+            .ui_font
+            .registered_fonts
+            .remove(&name)
+            .is_some()
     })
 }
 
@@ -472,8 +622,22 @@ fn convert_line_break_mode(ui_mode: UILineBreakMode) -> WrapMode {
 /// Japanese, Korean) Unicode blocks that the bundled Latin/serif fonts can't
 /// render and which require the Noto Sans CJK fallback.
 fn is_cjk_char(c: u32) -> bool {
-    (0x3000..=0x30FF).contains(&c) || (0xFF00..=0xFFEF).contains(&c) ||
-    (0x4e00..=0x9FA0).contains(&c) || (0x3400..=0x4DBF).contains(&c)
+    (0x2E80..=0x2FFF).contains(&c)
+        || (0x3000..=0x30FF).contains(&c)
+        || (0x3100..=0x312F).contains(&c)
+        || (0x3130..=0x318F).contains(&c)
+        || (0x3190..=0x31FF).contains(&c)
+        || (0x3200..=0x33FF).contains(&c)
+        || (0xFF00..=0xFFEF).contains(&c)
+        || (0x4E00..=0x9FFF).contains(&c)
+        || (0x3400..=0x4DBF).contains(&c)
+        || (0xA000..=0xA4CF).contains(&c)
+        || (0xAC00..=0xD7AF).contains(&c)
+        || (0xF900..=0xFAFF).contains(&c)
+        || (0xFE30..=0xFE4F).contains(&c)
+        || (0x1B000..=0x1B16F).contains(&c)
+        || (0x20000..=0x2FA1F).contains(&c)
+        || (0x30000..=0x323AF).contains(&c)
 }
 
 /// Returns `true` if the codepoint belongs to one of the Arabic Unicode blocks.
@@ -484,11 +648,17 @@ fn is_arabic_char(c: u32) -> bool {
     (0x0750..=0x077F).contains(&c) || // Arabic Supplement
     (0x08A0..=0x08FF).contains(&c) || // Arabic Extended-A
     (0xFB50..=0xFDFF).contains(&c) || // Arabic Presentation Forms-A
-    (0xFE70..=0xFEFF).contains(&c)    // Arabic Presentation Forms-B
+    (0xFE70..=0xFEFF).contains(&c) // Arabic Presentation Forms-B
 }
 
+fn font_maps_text(font: &Font, text: &str) -> bool {
+    text.chars()
+        .all(|c| c.is_control() || font.glyph_id_for_unicode(c).0 != 0)
+}
+
+/// Select a touchHLE font with coverage for the supplied Unicode text.
 #[rustfmt::skip]
-fn get_font<'a>(state: &'a mut State, kind: FontKind, text: &str) -> &'a Font {
+fn get_font(env: &mut Environment, kind: FontKind, text: &str) -> Font {
     let mut needs_cjk = false;
     let mut needs_arabic = false;
     for c in text.chars() {
@@ -510,20 +680,40 @@ fn get_font<'a>(state: &'a mut State, kind: FontKind, text: &str) -> &'a Font {
         FontKind::SerifBold | FontKind::SerifBoldItalic
     );
 
-   if needs_cjk {
-    if is_bold {
-        return state.sans_bold_zh.get_or_insert_with(Font::sans_bold_zh);
-    }
-    return state.sans_regular_zh.get_or_insert_with(Font::sans_regular_zh);
-}
-    if needs_arabic {
+    if needs_cjk {
+        let state = &mut env.framework_state.uikit.ui_font;
         if is_bold {
-            return state.sans_bold_ar.get_or_insert_with(Font::sans_bold_ar);
+            return state.sans_bold_zh.get_or_insert_with(Font::sans_bold_zh).clone();
         }
-        return state.sans_regular_ar.get_or_insert_with(Font::sans_regular_ar);
+        return state.sans_regular_zh.get_or_insert_with(Font::sans_regular_zh).clone();
+    }
+    if needs_arabic {
+        let state = &mut env.framework_state.uikit.ui_font;
+        if is_bold {
+            return state.sans_bold_ar.get_or_insert_with(Font::sans_bold_ar).clone();
+        }
+        return state.sans_regular_ar.get_or_insert_with(Font::sans_regular_ar).clone();
     }
 
-    state.get_font_by_kind(kind)
+    env.framework_state.uikit.ui_font.get_font_by_kind(kind).clone()
+}
+
+/// Select the font used for a particular string, applying touchHLE's built-in
+/// Unicode fallbacks when the requested font cannot map the text.
+pub fn font_for_text(env: &mut Environment, obj: id, text: &str) -> Option<Font> {
+    if !is_uifont(env, obj) {
+        return None;
+    }
+    let (kind, custom) = {
+        let host = env.objc.borrow::<UIFontHostObject>(obj);
+        (host.kind, host.custom.clone())
+    };
+    if let Some(font) = custom {
+        if font_maps_text(&font, text) {
+            return Some(font);
+        }
+    }
+    Some(get_font(env, kind, text))
 }
 
 pub fn size_with_font(
@@ -532,15 +722,14 @@ pub fn size_with_font(
     text: &str,
     constrained: Option<(CGSize, UILineBreakMode)>,
 ) -> CGSize {
-    let host_object = env.objc.borrow::<UIFontHostObject>(font);
-    let font = get_font(
-        &mut env.framework_state.uikit.ui_font,
-        host_object.kind,
-        text,
-    );
+    let size = {
+        let host_object = env.objc.borrow::<UIFontHostObject>(font);
+        host_object.size
+    };
+    let font = font_for_text(env, font, text).unwrap_or_else(Font::sans_regular);
     let wrap = constrained.map(|(size, ui_mode)| (size.width, convert_line_break_mode(ui_mode)));
 
-    let (width, height) = font.calculate_text_size(host_object.size, text, wrap);
+    let (width, height) = font.calculate_text_size(size, text, wrap);
     CGSize { width, height }
 }
 
@@ -550,15 +739,23 @@ pub fn break_lines_with_font<'a>(
     text: &'a str,
     constrained: Option<(CGSize, UILineBreakMode)>,
 ) -> Vec<(f32, &'a str)> {
-    let host_object = env.objc.borrow::<UIFontHostObject>(font);
-    let font = get_font(
-        &mut env.framework_state.uikit.ui_font,
-        host_object.kind,
-        text,
-    );
+    let size = {
+        let host_object = env.objc.borrow::<UIFontHostObject>(font);
+        host_object.size
+    };
+    let font = font_for_text(env, font, text).unwrap_or_else(Font::sans_regular);
     let wrap = constrained.map(|(size, ui_mode)| (size.width, convert_line_break_mode(ui_mode)));
 
-    font.break_lines(host_object.size, text, wrap)
+    font.break_lines(size, text, wrap)
+}
+
+/// Rasterisation resolution for text drawn through `drawer`.
+///
+/// touchHLE renders each layer into a bitmap that is `ui_scale` times its
+/// point size, so glyphs must be rasterised at that scale to stay sharp.
+/// Rotated or skewed text is clamped to the range the rasteriser handles well.
+fn text_raster_scale(drawer: &CGBitmapContextDrawer) -> f32 {
+    drawer.transform_scale().clamp(1.0, 4.0)
 }
 
 #[inline(always)]
@@ -569,14 +766,18 @@ pub fn draw_font_glyph(
     clip_x: Option<Range<f32>>,
     clip_y: Option<Range<f32>>,
 ) {
+    // The glyph bitmap may be rasterised at a higher resolution than one
+    // pixel per point (see `Font::draw_with_scale` and `ui_scale`), so the
+    // quad it covers is in user-space units, not bitmap pixels.
+    let raster_scale = raster_glyph.raster_scale().max(f32::EPSILON);
+    let (glyph_pixels_w, glyph_pixels_h) = raster_glyph.dimensions();
     let mut glyph_rect = {
         let (x, y) = raster_glyph.origin();
-        let (width, height) = raster_glyph.dimensions();
         CGRect {
             origin: CGPoint { x, y },
             size: CGSize {
-                width: width as f32,
-                height: height as f32,
+                width: glyph_pixels_w as f32 / raster_scale,
+                height: glyph_pixels_h as f32 / raster_scale,
             },
         }
     };
@@ -598,9 +799,11 @@ pub fn draw_font_glyph(
     }
 
     for ((x, y), (tex_x, tex_y)) in drawer.iter_transformed_pixels(glyph_rect) {
+        // `glyph_rect.size` is in user-space units and may have been clipped,
+        // so multiply back by the raster scale to index the bitmap.
         let coverage = raster_glyph.pixel_at((
-            (tex_x * glyph_rect.size.width - 0.5).round() as i32,
-            (tex_y * glyph_rect.size.height - 0.5).round() as i32,
+            (tex_x * glyph_rect.size.width * raster_scale - 0.5).round() as i32,
+            (tex_y * glyph_rect.size.height * raster_scale - 0.5).round() as i32,
         ));
         let (r, g, b, a) = fill_color;
         let (r, g, b, a) = (r * coverage, g * coverage, b * coverage, a * coverage);
@@ -616,26 +819,25 @@ pub fn draw_at_point(
     width_and_line_break_mode: Option<(CGFloat, UILineBreakMode)>,
 ) -> CGSize {
     let context = UIGraphicsGetCurrentContext(env);
-    let host_object = env.objc.borrow::<UIFontHostObject>(font);
-
-    let font = get_font(
-        &mut env.framework_state.uikit.ui_font,
-        host_object.kind,
-        text,
-    );
+    let size = {
+        let host_object = env.objc.borrow::<UIFontHostObject>(font);
+        host_object.size
+    };
+    let font = font_for_text(env, font, text).unwrap_or_else(Font::sans_regular);
     let width_and_line_break_mode =
         width_and_line_break_mode.map(|(width, ui_mode)| (width, convert_line_break_mode(ui_mode)));
     let clip_x = width_and_line_break_mode.map(|(width, _)| point.x..(point.x + width));
-    let (width, height) =
-        font.calculate_text_size(host_object.size, text, width_and_line_break_mode);
+    let (width, height) = font.calculate_text_size(size, text, width_and_line_break_mode);
     let mut drawer = CGBitmapContextDrawer::new(&env.objc, &mut env.mem, context);
     let fill_color = drawer.rgb_fill_color();
-    font.draw(
-        host_object.size,
+    let raster_scale = text_raster_scale(&drawer);
+    font.draw_with_scale(
+        size,
         text,
         (point.x, point.y),
         width_and_line_break_mode,
         TextAlignment::Left,
+        raster_scale,
         |raster_glyph| draw_font_glyph(&mut drawer, raster_glyph, fill_color, clip_x.clone(), None),
     );
     CGSize { width, height }
@@ -652,12 +854,11 @@ pub fn draw_in_rect(
     let context = UIGraphicsGetCurrentContext(env);
     let text_size = size_with_font(env, font, text, Some((rect.size, line_break_mode)));
 
-    let host_object = env.objc.borrow::<UIFontHostObject>(font);
-    let font = get_font(
-        &mut env.framework_state.uikit.ui_font,
-        host_object.kind,
-        text,
-    );
+    let size = {
+        let host_object = env.objc.borrow::<UIFontHostObject>(font);
+        host_object.size
+    };
+    let font = font_for_text(env, font, text).unwrap_or_else(Font::sans_regular);
     let mut drawer = CGBitmapContextDrawer::new(&env.objc, &mut env.mem, context);
     let fill_color = drawer.rgb_fill_color();
     let (origin_x_offset, alignment) = match alignment {
@@ -666,12 +867,14 @@ pub fn draw_in_rect(
         UITextAlignmentRight => (rect.size.width, TextAlignment::Right),
         _ => (0.0, TextAlignment::Left),
     };
-    font.draw(
-        host_object.size,
+    let raster_scale = text_raster_scale(&drawer);
+    font.draw_with_scale(
+        size,
         text,
         (rect.origin.x + origin_x_offset, rect.origin.y),
         Some((rect.size.width, convert_line_break_mode(line_break_mode))),
         alignment,
+        raster_scale,
         |raster_glyph| {
             draw_font_glyph(
                 &mut drawer,
@@ -701,7 +904,6 @@ fn get_equivalent_font(system_font: &str) -> Option<FontKind> {
         "Arial-ItalicMT"                   => Some(FontKind::SansItalic),
         "Arial-BoldItalicMT"               => Some(FontKind::SansBoldItalic),
         "ArialRoundedMTBold"               => Some(FontKind::SansBold),
-        "ArialUnicodeMS"                   => None,
         "Helvetica"                        => Some(FontKind::SansRegular),
         "Helvetica-Bold"                   => Some(FontKind::SansBold),
         "Helvetica-Oblique"                => Some(FontKind::SansItalic),

@@ -9,8 +9,13 @@
 //! surface. See [crate::gles] for other uses and a discussion of the broader
 //! topic.
 
+mod buffer_mapping;
 mod eagl;
 mod gles_guest;
+mod software_vao;
+
+pub(crate) use gles_guest::{glBindFramebuffer, glViewport, with_ctx_and_mem};
+pub(crate) use eagl::forget_renderbuffer_drawables;
 
 use touchHLE_gl_bindings::gles11::types::{GLenum, GLint, GLsizei, GLuint};
 
@@ -33,7 +38,16 @@ pub struct State {
     /// string (Bad Piggies / Unity 3.5 checks the version string to decide
     /// which renderer code path to use — mismatching the API leaves Unity in
     /// a half-initialised ES 2.0 path that emits torn / overlapping frames).
-    strings_cache: std::collections::HashMap<(bool, GLenum), ConstPtr<u8>>,
+    strings_cache: std::collections::HashMap<(u32, GLenum), ConstPtr<u8>>,
+    indexed_strings_cache: std::collections::HashMap<(u32, GLuint), ConstPtr<u8>>,
+    /// Guest `GLsync` handles (`glFenceSync` / `glFenceSyncAPPLE`). Host
+    /// `GLsync` values are pointers and don't fit in a 32-bit guest value,
+    /// so the guest gets an opaque handle into this table instead.
+    sync_objects: std::collections::HashMap<GLuint, gles_guest::GuestSyncObject>,
+    /// Next candidate guest `GLsync` handle (0 is never handed out).
+    next_sync_handle: GLuint,
+    /// See [gles_guest]'s `bioshock_framebuffer`.
+    bioshock_view_framebuffer: GLuint,
     /// The framebuffer object the guest currently has bound, per thread.
     bound_framebuffers: std::collections::HashMap<crate::ThreadId, GLuint>,
     /// Framebuffer objects whose colour attachment is a *texture*.
@@ -57,8 +71,8 @@ pub struct State {
 }
 impl State {
     fn current_ctx_for_thread(&mut self, thread: crate::ThreadId) -> &mut Option<crate::objc::id> {
-        self.current_ctxs.entry(thread).or_insert(None);
-        self.current_ctxs.get_mut(&thread).unwrap()
+        // PERF: this runs on every guest GL call; one hash lookup, not two.
+        self.current_ctxs.entry(thread).or_insert(None)
     }
 
     pub fn set_bound_framebuffer(&mut self, thread: crate::ThreadId, framebuffer: GLuint) {
@@ -135,8 +149,9 @@ fn sync_context<'objc, 'win: 'objc>(
     objc: &'objc mut crate::objc::ObjC,
     window: &'win mut crate::window::Window,
     current_thread: crate::ThreadId,
-) -> Option<Box<dyn crate::gles::GLES + 'objc>> {
+) -> Option<crate::gles::CurrentGLES<'objc>> {
     let gles_ctx = get_thread_context(state, objc, current_thread)?;
+    let _profile = crate::runtime_profile::scope(current_thread, "gles.context-current");
     Some(gles_ctx.make_current(window))
 }
 

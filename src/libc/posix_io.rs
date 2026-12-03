@@ -12,8 +12,11 @@ pub mod statvfs;
 use crate::abi::DotDotDot;
 use crate::dyld::{export_c_func, FunctionExports};
 use crate::fs::{GuestFile, GuestOpenOptions, GuestPath};
-use crate::libc::errno::{set_errno, EBADF, EINTR, EINVAL, EIO, EISDIR, EMFILE, EOVERFLOW, ESPIPE};
-use crate::libc::sys::socket::close_socket;
+use crate::libc::errno::{
+    set_errno, EAGAIN, EBADF, EFAULT, EINTR, EINVAL, EIO, EISDIR, EMFILE, EOVERFLOW, EPIPE,
+    ESPIPE,
+};
+use crate::libc::sys::socket::{close_socket, duplicate_socket, read_socket, write_socket};
 use crate::libc::unistd::pid_t;
 use crate::mem::{
     ConstPtr, ConstVoidPtr, GuestISize, GuestUSize, MutPtr, MutVoidPtr, Ptr, SafeRead,
@@ -45,6 +48,19 @@ impl State {
         self.files
             .get(fd_to_file_idx(fd))
             .is_some_and(|file_or_none| file_or_none.is_some())
+    }
+
+    /// Открытый файл как `GuestFile` — нужно для poll(2), чтобы
+    /// различать обычные файлы, pipe-концы и сокеты. None для stdio
+    /// (fd < [NORMAL_FILENO_BASE]) и закрытых/несуществующих дескрипторов.
+    pub fn guest_file(&self, fd: FileDescriptor) -> Option<&GuestFile> {
+        if fd < NORMAL_FILENO_BASE {
+            return None;
+        }
+        self.files
+            .get(fd_to_file_idx(fd))
+            .and_then(|file_or_none| file_or_none.as_ref())
+            .map(|file_obj| &file_obj.file)
     }
 }
 
@@ -102,6 +118,26 @@ pub type FileDescriptor = i32;
 pub const STDIN_FILENO: FileDescriptor = 0;
 pub const STDOUT_FILENO: FileDescriptor = 1;
 pub const STDERR_FILENO: FileDescriptor = 2;
+/// Значения `events`/`revents` для poll(2) (sys/poll.h, Darwin).
+pub(crate) const POLLIN: i16 = 0x0001;
+pub(crate) const POLLPRI: i16 = 0x0002;
+pub(crate) const POLLOUT: i16 = 0x0004;
+pub(crate) const POLLERR: i16 = 0x0008;
+pub(crate) const POLLHUP: i16 = 0x0010;
+pub(crate) const POLLNVAL: i16 = 0x0020;
+pub(crate) const POLLRDNORM: i16 = 0x0040;
+pub(crate) const POLLWRNORM: i16 = 0x0100;
+
+/// `struct pollfd { int fd; short events; short revents; }` (32-битный гость).
+#[repr(C, packed)]
+#[derive(Copy, Clone)]
+struct PollFd {
+    fd: FileDescriptor,
+    events: i16,
+    revents: i16,
+}
+unsafe impl SafeRead for PollFd {}
+
 const NORMAL_FILENO_BASE: FileDescriptor = STDERR_FILENO + 1;
 
 /// Flags bitfield for `open`.
@@ -193,9 +229,186 @@ struct iovec {
 }
 unsafe impl SafeRead for iovec {}
 
+/// Implementation shared by `dup()`, `dup2()` and `fcntl(F_DUPFD)`.
+///
+/// The new descriptor shares the underlying file description (seek position,
+/// status flags) with `fd`, but gets its own descriptor flags. Sockets need
+/// special handling: their `GuestFile` is only a placeholder and the host
+/// socket is registered per-descriptor in `sys::socket`, so it is duplicated
+/// there once the new descriptor number is known (see `duplicate_socket`).
+/// Clone the file description behind `fd` into a fresh descriptor entry.
+///
+/// Returns the new [PosixFileHostObject] and whether the source descriptor is
+/// a socket (whose host side has to be re-registered under the new number by
+/// the caller). Returns [None] and sets `errno` on failure.
+fn clone_file_object(
+    env: &mut Environment,
+    fd: FileDescriptor,
+    cloexec: bool,
+) -> Option<(PosixFileHostObject, bool)> {
+    let src_is_socket = is_socket(env, fd);
+    let Some(src_file) = env.libc_state.posix_io.file_for_fd(fd) else {
+        set_errno(env, EBADF);
+        return None;
+    };
+    let cloned = if src_is_socket {
+        GuestFile::Socket
+    } else {
+        match src_file.file.try_clone() {
+            Ok(f) => f,
+            Err(_e) => {
+                log!("dup({}) — try_clone failed: {}", fd, _e);
+                set_errno(env, EMFILE);
+                return None;
+            }
+        }
+    };
+    let src_status_flags = src_file.status_flags;
+    let src_path = src_file.path.clone();
+    let new_flags = if cloexec { FD_CLOEXEC } else { 0 };
+    Some((
+        PosixFileHostObject {
+            file: cloned,
+            needs_flush: false,
+            reached_eof: false,
+            flags: new_flags,
+            status_flags: src_status_flags,
+            path: src_path,
+            locks: Vec::new(),
+            flock_state: None,
+        },
+        src_is_socket,
+    ))
+}
+
+fn duplicate_fd(
+    env: &mut Environment,
+    fd: FileDescriptor,
+    min_fd: FileDescriptor,
+    cloexec: bool,
+) -> FileDescriptor {
+    let Some((host_object, src_is_socket)) = clone_file_object(env, fd, cloexec) else {
+        return -1;
+    };
+    // Find the lowest free fd >= min_fd
+    let min_idx = if min_fd >= NORMAL_FILENO_BASE {
+        fd_to_file_idx(min_fd)
+    } else {
+        0
+    };
+    let files = &mut env.libc_state.posix_io.files;
+    let new_idx = files
+        .iter()
+        .enumerate()
+        .skip(min_idx)
+        .find(|(_, slot)| slot.is_none())
+        .map(|(idx, _)| idx);
+    let idx = match new_idx {
+        Some(idx) => {
+            files[idx] = Some(host_object);
+            idx
+        }
+        None => {
+            let idx = files.len();
+            if idx < min_idx {
+                // Extend with None slots up to min_idx
+                files.resize_with(min_idx, || None);
+                files.push(Some(host_object));
+                min_idx
+            } else {
+                files.push(Some(host_object));
+                idx
+            }
+        }
+    };
+    let new_fd = file_idx_to_fd(idx);
+    if src_is_socket {
+        duplicate_socket(env, fd, new_fd);
+    }
+    new_fd
+}
+
+/// `int dup(int fd)`: lowest-numbered free descriptor sharing `fd`'s file
+/// description (seek position and status flags stay shared with the guest's
+/// copy of POSIX semantics, since the host file handle is cloned).
+fn dup(env: &mut Environment, fd: FileDescriptor) -> FileDescriptor {
+    set_errno(env, 0);
+    if fd >= 0 && fd < NORMAL_FILENO_BASE {
+        // The guest's stdio descriptors are modelled on the host side rather
+        // than in `posix_io.files`, so there is no file description to clone.
+        log!(
+            "Warning: dup({}) on a stdio descriptor, returning -1 (not modelled)",
+            fd
+        );
+        set_errno(env, EBADF);
+        return -1;
+    }
+    let new_fd = duplicate_fd(env, fd, 0, false);
+    log_dbg!("dup({}) => {}", fd, new_fd);
+    new_fd
+}
+
+/// `int dup2(int fd, int fd2)`: make `fd2` refer to `fd`'s file description,
+/// closing `fd2` first if it is open.
+fn dup2(env: &mut Environment, fd: FileDescriptor, new_fd: FileDescriptor) -> FileDescriptor {
+    set_errno(env, 0);
+    if fd == new_fd {
+        if env.libc_state.posix_io.file_for_fd(fd).is_none() {
+            set_errno(env, EBADF);
+            return -1;
+        }
+        return new_fd;
+    }
+    if fd < 0 || new_fd < 0 || new_fd < NORMAL_FILENO_BASE {
+        log!(
+            "Warning: dup2({}, {}) — stdio descriptors are not modelled, returning -1",
+            fd,
+            new_fd
+        );
+        set_errno(env, EBADF);
+        return -1;
+    }
+    let Some((host_object, src_is_socket)) = clone_file_object(env, fd, false) else {
+        return -1;
+    };
+    let idx = fd_to_file_idx(new_fd);
+    let old = {
+        let files = &mut env.libc_state.posix_io.files;
+        if files.len() <= idx {
+            files.resize_with(idx + 1, || None);
+        }
+        files[idx].take()
+    };
+    if let Some(mut old) = old {
+        old.file.close_pipe_endpoint();
+        if matches!(old.file, GuestFile::Socket) {
+            close_socket(env, new_fd);
+        } else if old.needs_flush {
+            let _ = old.file.sync_all();
+        }
+    }
+    env.libc_state.posix_io.files[idx] = Some(host_object);
+    if src_is_socket {
+        duplicate_socket(env, fd, new_fd);
+    }
+    log_dbg!("dup2({}, {}) => {}", fd, new_fd, new_fd);
+    new_fd
+}
+
 fn open(env: &mut Environment, path: ConstPtr<u8>, flags: i32, _args: DotDotDot) -> FileDescriptor {
     set_errno(env, 0);
     self::open_direct(env, path, flags)
+}
+
+fn open_dprotected_np(
+    env: &mut Environment,
+    path: ConstPtr<u8>,
+    flags: i32,
+    _class: i32,
+    _dpflags: i32,
+    args: DotDotDot,
+) -> FileDescriptor {
+    open(env, path, flags, args)
 }
 
 fn creat(env: &mut Environment, path: ConstPtr<u8>, _mode: u32) -> i32 {
@@ -203,6 +416,98 @@ fn creat(env: &mut Environment, path: ConstPtr<u8>, _mode: u32) -> i32 {
     // O_WRONLY=0x0001, O_CREAT=0x0200, O_TRUNC=0x0400
     let flags = 0x0001 | 0x0200 | 0x0400;
     open_direct(env, path, flags)
+}
+
+/// Return the part of an absolute path after its first `.app` component.
+///
+/// The component comparison deliberately follows the app-volume's
+/// case-insensitive semantics.  This lets a player preserve a stale bundle name
+/// (or spelling such as `GRANNY.APP`) without accidentally treating a filename
+/// like `something.app.backup` as an app bundle.
+fn path_after_app_bundle_component(path: &str) -> Option<&str> {
+    let mut component_start = 0;
+    for component in path.split('/') {
+        let component_end = component_start + component.len();
+        if component
+            .get(component.len().saturating_sub(".app".len())..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".app"))
+        {
+            return path
+                .get(component_end..)
+                .map(|relative| relative.trim_start_matches('/'));
+        }
+        // `split('/')` advances past exactly one slash between components.
+        component_start = component_end + 1;
+    }
+    None
+}
+
+/// Unreal's IPhoneTOC records cooked assets under `../UDKGame/`,
+/// while iOS mounts them at the app bundle root.
+fn strip_udk_game_bundle_prefix(path: &str) -> Option<String> {
+    let normalized = path.replace('\\', "/");
+    let path = normalized.strip_prefix("./").unwrap_or(&normalized);
+    let relative = path.strip_prefix("../")?;
+    let (root, contents) = relative.split_once('/').unwrap_or((relative, ""));
+    root.eq_ignore_ascii_case("UDKGame")
+        .then(|| contents.to_string())
+}
+
+/// Resolve an existing file path as iPhone OS would see it.
+///
+/// Bundle files live on a case-insensitive volume on the devices this emulator
+/// targets.  In addition, several Unity players use a stale absolute bundle
+/// path or omit the `Data/` prefix when probing their player archive.  Keep the
+/// compatibility search in one place so `open`, `stat`, and `access` agree
+/// about whether a resource is mounted.
+pub(crate) fn resolve_existing_guest_path(env: &Environment, path: &str) -> Option<String> {
+    let resolve = |candidate: &str| {
+        env.fs
+            .resolve_case_insensitive_path(GuestPath::new(candidate))
+            .map(Into::<String>::into)
+    };
+
+    if let Some(resolved) = resolve(path) {
+        return Some(resolved);
+    }
+
+    let bundle_root = env.bundle.bundle_path().as_str().trim_end_matches('/');
+    let relative_path = if path == bundle_root {
+        Some("")
+    } else if let Some(relative) = path
+        .strip_prefix(bundle_root)
+        .filter(|relative| relative.starts_with('/'))
+    {
+        Some(relative.trim_start_matches('/'))
+    } else if path.starts_with('/') {
+        // A few engines preserve the original `.app` directory in a saved
+        // path, even though the VFS names the mounted bundle from
+        // CFBundleName. Only remap a complete app-bundle component; never
+        // redirect arbitrary absolute filesystem paths.
+        path_after_app_bundle_component(path)
+    } else {
+        Some(path.trim_start_matches("./"))
+    }?;
+    let relative_path =
+        strip_udk_game_bundle_prefix(relative_path).unwrap_or_else(|| relative_path.to_string());
+
+    let data_relative_path = relative_path
+        .split_once('/')
+        .and_then(|(component, remainder)| {
+            component.eq_ignore_ascii_case("Data").then_some(remainder)
+        })
+        .unwrap_or(relative_path.as_str());
+    let mut candidates = vec![
+        format!("{bundle_root}/{relative_path}"),
+        format!("{bundle_root}/Data/{data_relative_path}"),
+    ];
+    // A few repackaged Unity players place the archive at the bundle root
+    // while their executable still probes Data/data.unity3d. Prefer the real
+    // Data path above, then accept that layout as a last resource-only alias.
+    if data_relative_path != relative_path {
+        candidates.push(format!("{bundle_root}/{data_relative_path}"));
+    }
+    candidates.iter().find_map(|candidate| resolve(candidate))
 }
 
 pub fn open_direct(env: &mut Environment, path: ConstPtr<u8>, flags: i32) -> FileDescriptor {
@@ -265,81 +570,37 @@ pub fn open_direct(env: &mut Environment, path: ConstPtr<u8>, flags: i32) -> Fil
     if (flags & O_CREAT) != 0 {
         options.create();
     }
+    if (flags & O_EXCL) != 0 {
+        options.create_new();
+    }
     if (flags & O_TRUNC) != 0 {
         options.truncate();
     }
 
-    let path_string = match env.mem.cstr_at_utf8(path) {
-        Ok(path_str) => path_str.to_owned(),
-        Err(err) => {
-            log!(
-                "open() error, unable to treat {:?} as utf8 str: {:?}",
-                path,
-                err
-            );
-            return -1;
-        }
-    };
+    // POSIX paths are byte strings: neither the kernel nor libc rejects a name
+    // because it is not valid UTF-8, so open() must not fail here either.
+    // Unity's shader cache appends an uninitialised tail to a cache path, and
+    // treating that as "invalid UTF-8" made every such open() fail with a log
+    // line. The emulated filesystem is keyed by strings, so the name is
+    // carried with replacement characters; the same bytes always map to the
+    // same name, which keeps repeated opens of one cache entry consistent.
+    let path_string = env.mem.cstr_at_utf8_lossy(path).into_owned();
 
     if flags & O_NOFOLLOW != 0 {
         log!("Ignoring O_NOFOLLOW when opening {:?}", path_string);
     }
 
-    fn case_insensitive_path(env: &Environment, path: &str) -> Option<String> {
-        if env.fs.exists(GuestPath::new(path)) {
-            return Some(path.to_string());
-        }
-
-        let is_absolute = path.starts_with('/');
-        let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-        let mut current_path = if is_absolute {
-            String::from("/")
-        } else {
-            String::new()
-        };
-
-        for part in parts {
-            let parent_to_search = if current_path.is_empty() {
-                ".".to_string()
-            } else {
-                current_path.clone()
-            };
-            let target_lower = part.to_lowercase();
-            let found = {
-                let mut entries = env.fs.enumerate(GuestPath::new(&parent_to_search)).ok()?;
-                entries
-                    .find(|entry| entry.to_lowercase() == target_lower)
-                    .map(str::to_string)?
-            };
-
-            if !current_path.is_empty() && !current_path.ends_with('/') {
-                current_path.push('/');
-            }
-            current_path.push_str(&found);
-        }
-
-        if env.fs.exists(GuestPath::new(&current_path)) {
-            Some(current_path)
-        } else {
-            None
-        }
+    let actual_path_string = if (flags & O_CREAT) == 0 {
+        resolve_existing_guest_path(env, &path_string)
+    } else {
+        // O_CREAT still needs case-insensitive matching for an existing file
+        // (notably O_CREAT|O_EXCL), but must not redirect a new file into the
+        // app bundle's read-only resource tree.
+        env.fs
+            .resolve_case_insensitive_path(GuestPath::new(&path_string))
+            .map(Into::<String>::into)
     }
-
-    let actual_path_string = case_insensitive_path(env, &path_string)
-        .or_else(|| {
-            if (flags & O_CREAT) != 0 {
-                return None;
-            }
-
-            let bundle_root = env.bundle.bundle_path().as_str().trim_end_matches('/');
-            let relative_path = path_string.trim_start_matches("./");
-            let data_relative_path = relative_path.strip_prefix("Data/").unwrap_or(relative_path);
-            let bundle_relative_path = format!("{bundle_root}/{relative_path}");
-            let bundle_data_path = format!("{bundle_root}/Data/{data_relative_path}");
-            case_insensitive_path(env, &bundle_relative_path)
-                .or_else(|| case_insensitive_path(env, &bundle_data_path))
-        })
-        .unwrap_or_else(|| path_string.clone());
+    .unwrap_or_else(|| path_string.clone());
 
     // ИСПРАВЛЕНИЕ 2: корректная реализация O_EXCL.
     // O_CREAT|O_EXCL означает «создать файл, но вернуть ошибку, если он уже
@@ -347,17 +608,19 @@ pub fn open_direct(env: &mut Environment, path: ConstPtr<u8>, flags: i32) -> Fil
     // Без этой проверки приложения, использующие O_EXCL как lock-файл,
     // получали паник вместо штатного EEXIST.
     use crate::libc::errno::EEXIST;
-    if (flags & O_EXCL) != 0 && (flags & O_CREAT) != 0
-        && env.fs.exists(GuestPath::new(&actual_path_string)) {
-            set_errno(env, EEXIST);
-            log_dbg!(
-                "open({:?} {:?}, {:#x}) => -1 (O_EXCL: file exists)",
-                path,
-                actual_path_string,
-                flags
-            );
-            return -1;
-        }
+    if (flags & O_EXCL) != 0
+        && (flags & O_CREAT) != 0
+        && env.fs.exists(GuestPath::new(&actual_path_string))
+    {
+        set_errno(env, EEXIST);
+        log_dbg!(
+            "open({:?} {:?}, {:#x}) => -1 (O_EXCL: file exists)",
+            path,
+            actual_path_string,
+            flags
+        );
+        return -1;
+    }
 
     let res = match env
         .fs
@@ -376,8 +639,30 @@ pub fn open_direct(env: &mut Environment, path: ConstPtr<u8>, flags: i32) -> Fil
             };
             find_or_create_fd(env, host_object)
         }
-        Err(()) => -1,
+        Err(()) => {
+            if (flags & O_ACCMODE != O_RDONLY || flags & O_TRUNC != 0)
+                && env.fs.is_dir(GuestPath::new(&actual_path_string))
+            {
+                set_errno(env, EISDIR);
+            }
+            -1
+        }
     };
+    if res == -1 && (flags & O_CREAT) == 0 {
+        env.note_missing_unity_player_archive(&path_string);
+    }
+    // DIAG (TOUCHHLE_TRACE_OPEN=1): trace every file open with its result, so a
+    // guest stuck waiting on data can be traced back to the file it wanted.
+    if crate::env_flag_cached!("TOUCHHLE_TRACE_OPEN") {
+        log!(
+            "OPEN-DIAG t={} req={:?} resolved={:?} flags={:#x} => fd={}",
+            env.current_thread,
+            path_string,
+            actual_path_string,
+            flags,
+            res
+        );
+    }
     if res != -1 && (flags & O_SHLOCK) != 0 {
         flock(env, res, LOCK_SH);
     }
@@ -388,6 +673,27 @@ pub fn open_direct(env: &mut Environment, path: ConstPtr<u8>, flags: i32) -> Fil
         flags,
         res
     );
+    let lower_path = path_string.to_ascii_lowercase();
+    if lower_path.ends_with(".fnt")
+        || lower_path.ends_with(".png")
+        || lower_path.ends_with(".plist")
+        || lower_path.ends_with(".jpg")
+        || lower_path.ends_with(".jpeg")
+    {
+        static RESOURCE_TRACE_COUNT: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        if crate::env_flag_cached!("TOUCHHLE_TRACE_RESOURCES")
+            && RESOURCE_TRACE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 300
+        {
+            log!(
+                "[RESOURCE-TRACE] requested={:?} resolved={:?} flags={:#x} fd={}",
+                path_string,
+                actual_path_string,
+                flags,
+                res
+            );
+        }
+    }
     res
 }
 
@@ -402,34 +708,74 @@ pub fn read(
         return -1;
     }
 
-    let Some(file) = env.libc_state.posix_io.file_for_fd(fd) else {
-        log!(
-            "Warning: read({:?}, {:?}, {:#x}) called with unknown fd, returning -1",
-            fd,
-            buffer,
-            size
-        );
-        set_errno(env, EBADF);
-        return -1;
-    };
-
-    let buffer_slice = env.mem.bytes_at_mut(buffer.cast(), size);
-    match file.file.read(buffer_slice) {
-        Ok(bytes_read) => {
-            if bytes_read == 0 && size != 0 {
+    // Sockets are not backed by a real `GuestFile` (see
+    // `GuestFile::Socket`): the host socket lives in `sys::socket`, so
+    // generic reads (`read(2)`, `fread()`, `NSFileHandle`) are served there.
+    // Before this dispatch every one of them failed with "read not supported
+    // on socket via GuestFile".
+    if is_socket(env, fd) {
+        let bytes_read = read_socket(env, fd, buffer, size);
+        if bytes_read == 0 && size != 0 {
+            // The peer shut the connection down: that is EOF for the guest.
+            if let Some(file) = env.libc_state.posix_io.file_for_fd(fd) {
                 file.reached_eof = true;
             }
-            // ИСПРАВЛЕНИЕ 3: не выдавать Warning при нормальном EOF (bytes_read
-            // == 0).
-            // Многие приложения читают файлы побайтово до конца — это штатное
-            // поведение, не ошибка. Warning остаётся только для частичного
-            // чтения
-            // (когда прочитано больше 0 байт, но меньше запрошенного).
+        }
+        return bytes_read;
+    }
+
+    // Keep the descriptor borrow inside this block: after an unreadable Unity
+    // archive is detected, we need the whole Environment to record it before
+    // the guest can reach its fatal exit path.
+    let (read_result, unusable_player_archive) = {
+        let Some(file) = env.libc_state.posix_io.file_for_fd(fd) else {
+            log!(
+                "Warning: read({:?}, {:?}, {:#x}) called with unknown fd, returning -1",
+                fd,
+                buffer,
+                size
+            );
+            set_errno(env, EBADF);
+            return -1;
+        };
+
+        // A zero-length first read of Unity's mandatory archive means that a
+        // ZIP entry was registered but could not be decompressed. Do not treat
+        // a normal EOF after valid data as a mount failure.
+        let starts_at_beginning = file.file.stream_position().ok() == Some(0);
+        let archive_path = file.path.clone();
+        let read_result = {
+            let buffer_slice = env.mem.bytes_at_mut_for_io(buffer.cast(), size);
+            file.file.read(buffer_slice)
+        };
+        if let Ok(bytes_read) = &read_result {
+            if *bytes_read == 0 && size != 0 {
+                file.reached_eof = true;
+            }
+        }
+        let unusable_player_archive = match &read_result {
+            Ok(bytes_read) if *bytes_read == 0 && size != 0 && starts_at_beginning => archive_path,
+            // An I/O error at any offset makes this required archive unusable;
+            // note it even when the caller has already read its header.
+            Err(_) => archive_path,
+            _ => None,
+        };
+        (read_result, unusable_player_archive)
+    };
+
+    if let Some(path) = unusable_player_archive {
+        env.note_missing_unity_player_archive(&path);
+    }
+
+    match read_result {
+        Ok(bytes_read) => {
+            // Do not emit a warning for normal EOF. Many apps read files one
+            // byte at a time until the end; that is routine POSIX behavior.
             if bytes_read == 0 {
                 log_dbg!("read({:?}, {:?}, {:#x}) => 0 (EOF)", fd, buffer, size);
-            } else if bytes_read < buffer_slice.len() {
+            } else if bytes_read < size as usize {
                 // POSIX read(2) returning fewer bytes than requested is normal
-                // (e.g., near EOF or for non-regular files). Demote to debug log.
+                // (e.g. near EOF or for non-regular files). Demote to debug log.
                 log_dbg!(
                     "read({:?}, {:?}, {:#x}) read only {:#x} bytes",
                     fd,
@@ -454,7 +800,18 @@ pub fn read(
                     set_errno(env, EISDIR);
                     0
                 }
-                _ => -1,
+                std::io::ErrorKind::WouldBlock => {
+                    set_errno(env, EAGAIN);
+                    -1
+                }
+                std::io::ErrorKind::BrokenPipe => {
+                    set_errno(env, EPIPE);
+                    -1
+                }
+                _ => {
+                    set_errno(env, if e.raw_os_error() == Some(::libc::EBADF) { EBADF } else { EIO });
+                    -1
+                }
             };
             log!(
                 "Warning: read({:?}, {:?}, {:#x}) encountered error {:?}, \
@@ -512,6 +869,12 @@ pub(super) fn clearerr(env: &mut Environment, fd: FileDescriptor) {
 
 pub(super) fn fflush(env: &mut Environment, fd: FileDescriptor) -> i32 {
     set_errno(env, 0);
+    // Socket writes are unbuffered (they go straight to the host socket in
+    // `sys::socket`), so there is never anything to flush and flushing must
+    // not fail — `fclose()` and `fflush()` on a socket stream report success.
+    if is_socket(env, fd) {
+        return 0;
+    }
     let Some(file) = env.libc_state.posix_io.file_for_fd(fd) else {
         return -1;
     };
@@ -533,7 +896,27 @@ pub fn write(
         let buffer_slice = env.mem.bytes_at(buffer.cast(), size);
         let msg = String::from_utf8_lossy(buffer_slice);
         print!("{}", msg);
+        if fd == STDERR_FILENO {
+            // A guest's C library and assertion machinery report failures
+            // straight to fd 2: dlmalloc prints "free(): invalid pointer" and
+            // friends, and libc prints uncaught-abort reasons. The host
+            // process's stdout is not captured into HyperHLE_log.txt, so a
+            // crash report would lose the one line that explains it. Mirror
+            // stderr into the file log; stdout is left alone because games
+            // print there constantly.
+            let text = msg.trim_end_matches('\n');
+            if !text.is_empty() {
+                log_file_only!("[guest stderr] {}", text);
+            }
+        }
         return size as GuestISize;
+    }
+
+    // See the note in `read()`: a socket has no `GuestFile` backing, so the
+    // guest's `write(2)`/`fwrite()`/`NSFileHandle` writes go to `sys::socket`
+    // instead of failing with "write not supported on socket via GuestFile".
+    if is_socket(env, fd) {
+        return write_socket(env, fd, buffer, size);
     }
 
     let Some(file) = env.libc_state.posix_io.file_for_fd(fd) else {
@@ -541,7 +924,7 @@ pub fn write(
         return -1;
     };
 
-    let buffer_slice = env.mem.bytes_at(buffer.cast(), size);
+    let buffer_slice = env.mem.bytes_at_for_io(buffer.cast(), size);
     match file.file.write(buffer_slice) {
         Ok(bytes_written) => {
             if bytes_written < buffer_slice.len() {
@@ -564,6 +947,12 @@ pub fn write(
             bytes_written.try_into().unwrap_or(-1)
         }
         Err(e) => {
+            match e.kind() {
+                std::io::ErrorKind::WouldBlock => set_errno(env, EAGAIN),
+                std::io::ErrorKind::BrokenPipe => set_errno(env, EPIPE),
+                _ if e.raw_os_error() == Some(::libc::EBADF) => set_errno(env, EBADF),
+                _ => {}
+            }
             log!(
                 "Warning: write({:?}, {:?}, {:#x}) encountered error {:?}, \
                  returning -1",
@@ -753,7 +1142,8 @@ pub fn close(env: &mut Environment, fd: FileDescriptor) -> i32 {
     if let Some(file_obj_slot) = env.libc_state.posix_io.files.get_mut(fd_to_file_idx(fd)) {
         // Честно извлекаем объект (take заменяет его на None в массиве,
         // освобождая FD)
-        if let Some(file_obj) = file_obj_slot.take() {
+        if let Some(mut file_obj) = file_obj_slot.take() {
+            file_obj.file.close_pipe_endpoint();
             // Если это был сокет, ОБЯЗАТЕЛЬНО удаляем его из таблицы в
             // socket.rs
             if matches!(file_obj.file, GuestFile::Socket) {
@@ -850,7 +1240,8 @@ fn chdir(env: &mut Environment, path_ptr: ConstPtr<u8>) -> i32 {
         log!("Warning: chdir(\"\") rejected, returning -1 (ENOENT)");
         return -1;
     }
-    let path = GuestPath::new(&path_str);
+    let resolved_path = resolve_existing_guest_path(env, &path_str);
+    let path = GuestPath::new(resolved_path.as_deref().unwrap_or(&path_str));
     match env.fs.change_working_directory(path) {
         Ok(new) => {
             log_dbg!(
@@ -1027,69 +1418,13 @@ fn fcntl(
             // Per Apple `man 2 fcntl`: F_DUPFD returns a new file descriptor
             // that is the lowest numbered available descriptor >= min_fd.
             // F_DUPFD_CLOEXEC does the same but sets FD_CLOEXEC on the new fd.
-            // The new descriptor shares the same underlying file description
-            // (seek position, status flags) but has its own fd flags.
-            let Some(src_file) = env.libc_state.posix_io.file_for_fd(fd) else {
-                set_errno(env, EBADF);
-                return -1;
-            };
-            let cloned = match src_file.file.try_clone() {
-                Ok(f) => f,
-                Err(_e) => {
-                    log!(
-                        "fcntl({}, F_DUPFD, {}) — try_clone failed: {}",
-                        fd, min_fd, _e
-                    );
-                    set_errno(env, EMFILE);
-                    return -1;
-                }
-            };
-            let src_status_flags = src_file.status_flags;
-            let src_path = src_file.path.clone();
-            let new_flags = if cmd == F_DUPFD_CLOEXEC { FD_CLOEXEC } else { 0 };
-            let host_object = PosixFileHostObject {
-                file: cloned,
-                needs_flush: false,
-                reached_eof: false,
-                flags: new_flags,
-                status_flags: src_status_flags,
-                path: src_path,
-                locks: Vec::new(),
-                flock_state: None,
-            };
-            // Find the lowest free fd >= min_fd
-            let min_idx = if min_fd >= NORMAL_FILENO_BASE {
-                fd_to_file_idx(min_fd)
-            } else {
-                0
-            };
-            let files = &mut env.libc_state.posix_io.files;
-            let new_idx = files.iter().enumerate()
-                .skip(min_idx)
-                .find(|(_, slot)| slot.is_none())
-                .map(|(idx, _)| idx);
-            let idx = match new_idx {
-                Some(idx) => {
-                    files[idx] = Some(host_object);
-                    idx
-                }
-                None => {
-                    let idx = files.len();
-                    if idx < min_idx {
-                        // Extend with None slots up to min_idx
-                        files.resize_with(min_idx, || None);
-                        files.push(Some(host_object));
-                        min_idx
-                    } else {
-                        files.push(Some(host_object));
-                        idx
-                    }
-                }
-            };
-            let new_fd = file_idx_to_fd(idx);
+            let new_fd = duplicate_fd(env, fd, min_fd, cmd == F_DUPFD_CLOEXEC);
             log_dbg!(
                 "fcntl({}, {}, {}) => {} (duplicated fd)",
-                fd, cmd, min_fd, new_fd
+                fd,
+                cmd,
+                min_fd,
+                new_fd
             );
             return new_fd;
         }
@@ -1252,6 +1587,13 @@ pub fn fsync(env: &mut Environment, fd: FileDescriptor) -> i32 {
 
 pub fn ftruncate(env: &mut Environment, fd: FileDescriptor, len: off_t) -> i32 {
     set_errno(env, 0);
+    // POSIX: ftruncate(2) is only meaningful for regular files; on a socket it
+    // fails with EINVAL.
+    if is_socket(env, fd) {
+        log_dbg!("ftruncate({}, {}) on socket => -1 (EINVAL)", fd, len);
+        set_errno(env, EINVAL);
+        return -1;
+    }
     let Some(file) = env.libc_state.posix_io.file_for_fd(fd) else {
         set_errno(env, EBADF);
         return -1;
@@ -1307,8 +1649,137 @@ fn truncate(env: &mut Environment, path_ptr: ConstPtr<u8>, len: off_t) -> i32 {
     res
 }
 
+/// Оценить readiness одного fd для poll(2): возвращает `revents`.
+/// Нормальные биты (POLLIN/POLLOUT/…) отдаются только если запросили их в
+/// `events`; POLLERR/POLLHUP/POLLNVAL — всегда (POSIX).
+fn evaluate_poll_fd(env: &mut Environment, fd: FileDescriptor, events: i16) -> i16 {
+    if fd < 0 {
+        // Отрицательные fd игнорируются: revents=0, в счёт не идут.
+        return 0;
+    }
+    if fd < NORMAL_FILENO_BASE {
+        // stdin/stdout/stderr: запись всегда возможна; данных для чтения
+        // в HLE нет, поэтому POLLIN не сообщается.
+        let mut revents = 0;
+        if fd == STDOUT_FILENO || fd == STDERR_FILENO {
+            revents |= POLLOUT | POLLWRNORM;
+        }
+        return revents & events;
+    }
+    if is_socket(env, fd) {
+        return crate::libc::sys::socket::socket_poll_events(env, fd, events);
+    }
+    let Some(file_obj) = env.libc_state.posix_io.guest_file(fd) else {
+        // Файл не открыт → POLLNVAL (не ошибка, а готовый fd, как в POSIX).
+        return POLLNVAL;
+    };
+    // file_obj: &GuestFile (из guest_file).
+    match file_obj {
+        GuestFile::PipeRead(pipe) => {
+            let pipe = pipe.borrow();
+            let mut revents = 0;
+            if pipe.poll_has_data() {
+                revents |= POLLIN | POLLRDNORM;
+            }
+            if !pipe.poll_has_writers() {
+                // Писателей нет → EOF на читающем конце (HUP не зависит
+                // от events, но POLLIN сообщаем только если запросили).
+                return (revents & events) | POLLHUP;
+            }
+            revents & events
+        }
+        GuestFile::PipeWrite(pipe) => {
+            let pipe = pipe.borrow();
+            if !pipe.poll_has_readers() {
+                // Читателей нет → запись невозможна → POLLERR.
+                return POLLERR;
+            }
+            (POLLOUT | POLLWRNORM) & events
+        }
+        // Обычные файлы/каталоги/случайные числа: POSIX гарантирует —
+        // никогда не блокируются, всегда готовы и на чтение, и на запись.
+        _ => (POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM) & events,
+    }
+}
+
+/// `int poll(struct pollfd *fds, nfds_t nfds, int timeout)` — полная
+/// реализация: готовность сокетов (через socket_poll_events), обычных
+/// файлов и pipe-концов; блокировка с yield'ом гостевого ранлайна
+/// (env.sleep, как в select); записи `revents` всегда по возврату.
+fn poll(env: &mut Environment, fds: MutPtr<PollFd>, nfds: u32, timeout: i32) -> i32 {
+    set_errno(env, 0);
+    if nfds > 0 && fds.is_null() {
+        set_errno(env, EFAULT);
+        return -1;
+    }
+    // POSIX: EINVAL, если nfds больше {OPEN_MAX} (на iOS = 10240).
+    if nfds > 10240 {
+        set_errno(env, EINVAL);
+        return -1;
+    }
+
+    // timeout < 0 — ждать бессрочно; 0 — ровно один опрос.
+    let deadline = if timeout < 0 {
+        None
+    } else {
+        Some(
+            std::time::Instant::now() + std::time::Duration::from_millis(timeout as u64),
+        )
+    };
+    const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
+    let mut revents = vec![0i16; nfds as usize];
+    // count читается после цикла — инициализируем сразу, т.к. присваиваем
+    // на каждой итерации (mut-переменная, ей же и управляется break).
+    let mut count = 0i32;
+    loop {
+        let mut ready = 0i32;
+        for i in 0..nfds {
+            let pfd: PollFd = env.mem.read(fds + i);
+            let re = evaluate_poll_fd(env, pfd.fd, pfd.events);
+            revents[i as usize] = re;
+            if re != 0 {
+                ready += 1;
+            }
+        }
+        count = ready;
+        if ready > 0 || timeout == 0 {
+            break;
+        }
+        // env.sleep() уступает гостевому ранлайну — остальные потоки идут.
+        match deadline {
+            Some(deadline) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                env.sleep(POLL_INTERVAL.min(deadline - now));
+            }
+            None => env.sleep(POLL_INTERVAL),
+        }
+    }
+
+    // revents пишутся всегда (в том числе по таймауту — там нули).
+    for i in 0..nfds {
+        let p = fds + i;
+        let pfd: PollFd = env.mem.read(p);
+        // Собираем структуру заново: запись в поля упакованного struct
+        // через place-выражение здесь не используется нарочно.
+        env.mem.write(
+            p,
+            PollFd {
+                fd: pfd.fd,
+                events: pfd.events,
+                revents: revents[i as usize],
+            },
+        );
+    }
+    count
+}
+
 pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(open(_, _, _)),
+    export_c_func!(open_dprotected_np(_, _, _, _, _)),
     export_c_func!(creat(_, _)),
     export_c_func!(truncate(_, _)),
     export_c_func!(read(_, _, _)),
@@ -1317,10 +1788,13 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(pwrite(_, _, _, _)),
     export_c_func!(lseek(_, _, _)),
     export_c_func!(close(_)),
+    export_c_func!(dup(_)),
+    export_c_func!(dup2(_, _)),
     export_c_func!(rename(_, _)),
     export_c_func!(getcwd(_, _)),
     export_c_func!(chdir(_)),
     export_c_func!(fcntl(_, _, _)),
+    export_c_func!(poll(_, _, _)),
     export_c_func!(flock(_, _)),
     export_c_func!(fsync(_)),
     export_c_func!(ftruncate(_, _)),
@@ -1343,6 +1817,44 @@ fn find_or_create_fd(env: &mut Environment, host_object: PosixFileHostObject) ->
         idx
     };
     file_idx_to_fd(idx)
+}
+
+pub fn find_or_create_pipe_read_fd(
+    env: &mut Environment,
+    buffer: std::rc::Rc<std::cell::RefCell<crate::fs::PipeBuffer>>,
+) -> FileDescriptor {
+    find_or_create_fd(
+        env,
+        PosixFileHostObject {
+            file: GuestFile::PipeRead(buffer),
+            needs_flush: false,
+            reached_eof: false,
+            flags: 0,
+            status_flags: O_RDONLY,
+            path: None,
+            locks: Vec::new(),
+            flock_state: None,
+        },
+    )
+}
+
+pub fn find_or_create_pipe_write_fd(
+    env: &mut Environment,
+    buffer: std::rc::Rc<std::cell::RefCell<crate::fs::PipeBuffer>>,
+) -> FileDescriptor {
+    find_or_create_fd(
+        env,
+        PosixFileHostObject {
+            file: GuestFile::PipeWrite(buffer),
+            needs_flush: false,
+            reached_eof: false,
+            flags: 0,
+            status_flags: O_WRONLY,
+            path: None,
+            locks: Vec::new(),
+            flock_state: None,
+        },
+    )
 }
 
 pub fn find_or_create_socket(env: &mut Environment) -> FileDescriptor {
@@ -1368,6 +1880,45 @@ pub fn is_socket(env: &mut Environment, fd: FileDescriptor) -> bool {
     } else {
         false
     }
+}
+
+/// Set or clear `O_NONBLOCK` on `fd`, like `fcntl(F_SETFL)` and
+/// `ioctl(FIONBIO)` do.
+///
+/// The socket implementation honours this when deciding whether `read(2)`,
+/// `write(2)` and `recvfrom(2)` may wait for the peer, so a socket switched to
+/// non-blocking mode with `ioctl()` behaves the same as one switched with
+/// `fcntl()`.
+pub fn set_nonblocking(env: &mut Environment, fd: FileDescriptor, nonblocking: bool) {
+    if fd < NORMAL_FILENO_BASE {
+        return;
+    }
+    if let Some(Some(file_obj)) = env.libc_state.posix_io.files.get_mut(fd_to_file_idx(fd)) {
+        if nonblocking {
+            file_obj.status_flags |= O_NONBLOCK;
+        } else {
+            file_obj.status_flags &= !O_NONBLOCK;
+        }
+    }
+}
+
+/// Whether `fd` is open with `O_NONBLOCK` (set via `open()` or
+/// `fcntl(F_SETFL)`).
+///
+/// The socket implementation uses this to decide whether `read(2)`, `write(2)`
+/// or `recvfrom(2)` may wait for the peer or must report `EAGAIN` immediately
+/// (see [crate::libc::sys::socket::read_socket]). Unknown and closed
+/// descriptors are reported as blocking, which is the guest's default.
+pub fn is_nonblocking(env: &Environment, fd: FileDescriptor) -> bool {
+    if fd < NORMAL_FILENO_BASE {
+        return false;
+    }
+    env.libc_state
+        .posix_io
+        .files
+        .get(fd_to_file_idx(fd))
+        .and_then(|file_or_none| file_or_none.as_ref())
+        .is_some_and(|file_obj| file_obj.status_flags & O_NONBLOCK != 0)
 }
 
 /// Resolve an `flock` request to an absolute byte range
@@ -1463,4 +2014,45 @@ fn release_range_from_locks(locks: &mut Vec<LockRange>, release: &LockRange) {
         }
     }
     *locks = new_locks;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{path_after_app_bundle_component, strip_udk_game_bundle_prefix};
+
+    #[test]
+    fn finds_case_insensitive_complete_app_bundle_components() {
+        assert_eq!(
+            path_after_app_bundle_component(
+                "/var/mobile/Applications/old-id/GRANNY.APP/Data/data.unity3d"
+            ),
+            Some("Data/data.unity3d")
+        );
+        assert_eq!(
+            path_after_app_bundle_component("/var/mobile/Applications/old-id/Granny.app"),
+            Some("")
+        );
+        assert_eq!(
+            path_after_app_bundle_component(
+                "/var/mobile/Applications/old-id/Granny.app.backup/Data/data.unity3d"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn maps_unreal_cooked_paths_from_project_root_to_bundle_root() {
+        assert_eq!(
+            strip_udk_game_bundle_prefix("../UDKGame/CookedIPhone/Core.xxx").as_deref(),
+            Some("CookedIPhone/Core.xxx")
+        );
+        assert_eq!(
+            strip_udk_game_bundle_prefix(r"..\udkgame\CookedIPhone\Core.xxx").as_deref(),
+            Some("CookedIPhone/Core.xxx")
+        );
+        assert_eq!(
+            strip_udk_game_bundle_prefix("../OtherGame/CookedIPhone/Core.xxx"),
+            None
+        );
+    }
 }

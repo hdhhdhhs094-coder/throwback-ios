@@ -19,9 +19,11 @@ use crate::frameworks::core_foundation::cf_run_loop::{
     kCFRunLoopCommonModes, kCFRunLoopDefaultMode, CFRunLoopRef,
 };
 use crate::frameworks::{core_animation, media_player, uikit};
-use crate::objc::{id, msg, nil, objc_classes, release, retain, Class, ClassExports, HostObject};
+use crate::objc::{
+    id, msg, nil, objc_classes, release, retain, Class, ClassExports, HostObject, SEL,
+};
 use crate::Environment;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// `NSString*`
 pub type NSRunLoopMode = id;
@@ -58,6 +60,9 @@ pub(crate) struct NSRunLoopHostObject {
     /// via `_touchHLE_CFRunLoopSource`) currently registered in this run
     /// loop, per Apple's CFRunLoopAddSource semantics.
     pub(crate) sources: Vec<id>,
+    /// Strong references to `CFRunLoopObserverRef` objects registered with
+    /// this run loop (per CFRunLoopAddObserver semantics).
+    pub(crate) observers: Vec<id>,
     /// Strong references to `NSPort*` objects registered via
     /// `-[NSRunLoop addPort:forMode:]`. The run loop owns its scheduled ports
     /// (per Apple's docs), so we retain them here and release on removal.
@@ -67,6 +72,10 @@ pub(crate) struct NSRunLoopHostObject {
     ports: Vec<id>,
     /// Set by CFRunLoopStop; cleared at the start of the next run.
     pub(crate) stopped: bool,
+    pub(crate) owner_thread: ThreadId,
+    pub(crate) current_mode: Option<String>,
+    pub(crate) common_modes: std::collections::HashSet<String>,
+    pub(crate) blocks: Vec<(Vec<String>, crate::mem::MutVoidPtr)>,
 }
 impl HostObject for NSRunLoopHostObject {}
 
@@ -90,7 +99,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (()) release {}
 - (id) autorelease { this }
 
-- (bool)runMode:(id)_mode beforeDate:(id)limit_date {
+- (bool)runMode:(id)mode beforeDate:(id)limit_date {
     // Run the run loop for one iteration, honouring the caller's time limit.
     // Apps frequently call this in a synchronous spin like:
     //
@@ -118,7 +127,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         limit_date,
         time_limit
     );
+    let mode = ns_string::to_rust_string(env, mode).into_owned();
+    let previous = env.objc.borrow_mut::<NSRunLoopHostObject>(this).current_mode.replace(mode);
     run_run_loop(env, this, /* single_iteration: */ true, time_limit);
+    env.objc.borrow_mut::<NSRunLoopHostObject>(this).current_mode = previous;
     true
 }
 
@@ -208,6 +220,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     ns_timer::set_run_loop(env, timer, this);
 }
 
+// `-cancelPerformSelector:target:argument:` removes one request queued by
+// `-performSelector:target:argument:order:modes:`. touchHLE does not queue
+// such requests (they are dispatched immediately via NSTimer based scheduling
+// in NSObject), so there is nothing to cancel here.
+- (())cancelPerformSelector:(SEL)_selector target:(id)_target argument:(id)_argument {}
+
 - (())cancelPerformSelectorsWithTarget:(id)target {
         if target == nil {
             return;
@@ -283,10 +301,13 @@ pub fn remove_audio_unit(env: &mut Environment, run_loop: id, unit: AudioUnit) -
 /// mechanism?
 /// TODO: Handle run loop modes. Currently assumes the common modes.
 pub fn add_audio_queue(env: &mut Environment, run_loop: id, queue: AudioQueueRef) {
-    env.objc
+    let queues = &mut env
+        .objc
         .borrow_mut::<NSRunLoopHostObject>(run_loop)
-        .audio_queues
-        .push(queue);
+        .audio_queues;
+    if !queues.contains(&queue) {
+        queues.push(queue);
+    }
 }
 
 /// For use by Audio Toolbox.
@@ -295,12 +316,28 @@ pub fn remove_audio_queue(env: &mut Environment, run_loop: id, queue: AudioQueue
         .objc
         .borrow_mut::<NSRunLoopHostObject>(run_loop)
         .audio_queues;
-    let queue_idx = queues.iter().position(|&item| item == queue).unwrap();
-    queues.remove(queue_idx);
+    if let Some(queue_idx) = queues.iter().position(|&item| item == queue) {
+        queues.remove(queue_idx);
+    }
+}
+
+/// For use by Core Foundation: is `timer` currently scheduled in `run_loop`?
+///
+/// touchHLE's run loop keeps a single timer list and ignores modes, exactly
+/// like `-[NSRunLoop addTimer:forMode:]` above, so callers that pass a mode
+/// (e.g. `CFRunLoopContainsTimer`) don't need to match it.
+pub(crate) fn contains_timer(env: &Environment, run_loop: id, timer: id) -> bool {
+    if run_loop == nil || timer == nil {
+        return false;
+    }
+    env.objc
+        .borrow::<NSRunLoopHostObject>(run_loop)
+        .timers
+        .contains(&timer)
 }
 
 /// For use by NSTimer so it can remove itself once it's invalidated.
-pub(super) fn remove_timer(env: &mut Environment, run_loop: id, timer: id) {
+pub(crate) fn remove_timer(env: &mut Environment, run_loop: id, timer: id) {
     log_dbg!("Removing timer {:?} from run loop {:?}", timer, run_loop);
 
     // Честная логика Objective-C: если run_loop равен nil, нам не откуда
@@ -332,6 +369,32 @@ pub(super) fn remove_timer(env: &mut Environment, run_loop: id, timer: id) {
 
 /// Run the run loop for just a single iteration. Used by the app picker and
 /// by `-[NSRunLoop runMode:beforeDate:]`.
+pub(crate) fn drain_blocks(env: &mut Environment, run_loop: id) {
+    let state = env.objc.borrow_mut::<NSRunLoopHostObject>(run_loop);
+    let mode = state
+        .current_mode
+        .as_deref()
+        .unwrap_or(kCFRunLoopDefaultMode);
+    let common = mode == kCFRunLoopDefaultMode || state.common_modes.contains(mode);
+    let mut pending = Vec::new();
+    let mut ready = Vec::new();
+    for (modes, block) in std::mem::take(&mut state.blocks) {
+        if modes
+            .iter()
+            .any(|candidate| candidate == mode || (common && candidate == kCFRunLoopCommonModes))
+        {
+            ready.push(block);
+        } else {
+            pending.push((modes, block));
+        }
+    }
+    state.blocks = pending;
+    for block in ready {
+        crate::libc::dispatch::call_void_block(env, block);
+        crate::libc::blocks::_Block_release(env, block.cast_const());
+    }
+}
+
 pub fn run_run_loop_single_iteration(env: &mut Environment, run_loop: id) {
     run_run_loop(env, run_loop, /* single_iteration: */ true, None)
 }
@@ -342,20 +405,16 @@ pub fn run_run_loop(
     single_iteration: bool,
     unix_time_limit: Option<f64>,
 ) {
-    if single_iteration {
-        log_dbg!(
-            "Entering run loop {:?} (single iteration), limit {:?}",
-            run_loop,
-            unix_time_limit
-        );
-    } else {
-        log_dbg!(
-            "Entering run loop {:?} (indefinitely), limit {:?}",
-            run_loop,
-            unix_time_limit
-        );
+    let inserted_default_mode = env
+        .objc
+        .borrow::<NSRunLoopHostObject>(run_loop)
+        .current_mode
+        .is_none();
+    if inserted_default_mode {
+        env.objc
+            .borrow_mut::<NSRunLoopHostObject>(run_loop)
+            .current_mode = Some(kCFRunLoopDefaultMode.to_owned());
     }
-
     // Temporary vectors used to track things without needing a reference to the
     // environment or to lock the object. Re-used each iteration for efficiency.
     let mut timers_tmp = Vec::new();
@@ -370,16 +429,31 @@ pub fn run_run_loop(
 
     let is_main_run_loop = env.current_thread == 0;
 
-    if is_main_run_loop {
-        // Important breadcrumb for diagnosing "app freezes after splash"
-        // reports: this only fires once, when the main run loop actually
-        // starts iterating, which means UIApplicationMain has finished
-        // applicationDidFinishLaunching: + applicationDidBecomeActive:.
-        log_once!("Main NSRunLoop reached its first iteration (app finished launching)");
+    if is_main_run_loop && !single_iteration {
+        // Diagnostic: everything the app's UI does — event delivery,
+        // composition, timers — is dispatched from this loop. If this line
+        // never appears in the log, the app hung before its run loop ever
+        // started (e.g. somewhere inside applicationDidFinishLaunching).
+        log_once!("Main run loop: now dispatching events, timers and composition");
     }
 
+    let mut first_iteration = true;
     loop {
         let mut sleep_until = None;
+
+        if first_iteration {
+            crate::frameworks::core_foundation::cf_run_loop::fire_observers(
+                env,
+                run_loop,
+                crate::frameworks::core_foundation::cf_run_loop::kCFRunLoopEntry,
+            );
+            first_iteration = false;
+        }
+        crate::frameworks::core_foundation::cf_run_loop::fire_observers(
+            env,
+            run_loop,
+            crate::frameworks::core_foundation::cf_run_loop::kCFRunLoopBeforeTimers,
+        );
 
         // Commit implicit CATransactions
         // From the CATransaction docs:
@@ -389,10 +463,17 @@ pub fn run_run_loop(
         ca_transaction::State::commit_implicit_transaction(env);
 
         // We want to process those only on the main run loop
+        drain_blocks(env, run_loop);
         if is_main_run_loop {
+            crate::libc::dispatch::drain_main_queue(env);
+
             let next_due = uikit::handle_events(env);
             limit_sleep_time(&mut sleep_until, next_due);
 
+            // Apply decoded movie frames before drawing the layer tree. An
+            // active video already disables the fullscreen EAGL fast path;
+            // it must still respect the compositor's 60 Hz deadline.
+            media_player::handle_players(env);
             let next_due = core_animation::recomposite_if_necessary(env, false);
             limit_sleep_time(&mut sleep_until, next_due);
         }
@@ -407,7 +488,9 @@ pub fn run_run_loop(
 
         for timer in timers_tmp.drain(..) {
             let next_due = ns_timer::handle_timer(env, timer);
-            limit_sleep_time(&mut sleep_until, next_due);
+            // Timer deadlines are virtual; audio/UI deadlines remain real.
+            let host_due = next_due.map(|due| env.guest_clock.host_deadline(due));
+            limit_sleep_time(&mut sleep_until, host_due);
             release(env, timer);
         }
 
@@ -432,7 +515,9 @@ pub fn run_run_loop(
             .extend_from_slice(&env.objc.borrow::<NSRunLoopHostObject>(run_loop).audio_units);
 
         for audio_unit in audio_units_tmp.drain(..) {
-            render_audio_unit(env, audio_unit);
+            if !env.options.audio_unit_render_thread {
+                render_audio_unit(env, audio_unit);
+            }
         }
 
         // Process Audio Services completion callbacks. Apple's
@@ -441,10 +526,6 @@ pub fn run_run_loop(
         // single run loop, so we poll OpenAL source state once per tick
         // and dispatch finished completions here.
         tick_system_sound_completions(env);
-
-        if is_main_run_loop {
-            media_player::handle_players(env);
-        }
 
         // Unfortunately, touchHLE has to poll for certain things repeatedly;
         // it can't just wait until the next event appears.
@@ -462,14 +543,29 @@ pub fn run_run_loop(
         // apps can't do more than 60fps so this should be fine.
         let limit = Duration::from_millis(1000 / 60);
         env.sleep(sleep_until.map_or(limit, |i| i.duration_since(Instant::now()).min(limit)));
+        crate::frameworks::core_foundation::cf_run_loop::fire_observers(
+            env,
+            run_loop,
+            crate::frameworks::core_foundation::cf_run_loop::kCFRunLoopAfterWaiting,
+        );
 
         if single_iteration {
+            crate::frameworks::core_foundation::cf_run_loop::fire_observers(
+                env,
+                run_loop,
+                crate::frameworks::core_foundation::cf_run_loop::kCFRunLoopExit,
+            );
             break;
         }
 
         // CFRunLoopStop sets this flag to break out of the loop.
         if env.objc.borrow::<NSRunLoopHostObject>(run_loop).stopped {
             env.objc.borrow_mut::<NSRunLoopHostObject>(run_loop).stopped = false;
+            crate::frameworks::core_foundation::cf_run_loop::fire_observers(
+                env,
+                run_loop,
+                crate::frameworks::core_foundation::cf_run_loop::kCFRunLoopExit,
+            );
             break;
         }
 
@@ -478,20 +574,33 @@ pub fn run_run_loop(
             // (Apple's epoch is less convenient in Rust. And "pure"
             // Rust approach with Duration/Instant is just too troublesome
             // and not worthy to convert back and forth)
-            if SystemTime::now()
+            // The host clock could be set before the Unix epoch (or skew
+            // backwards); never panic on that, just treat it as "not yet".
+            let now_secs = env
+                .guest_clock
+                .system_time()
                 .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs_f64()
-                >= limit
-            {
+                .unwrap_or_default()
+                .as_secs_f64();
+            if now_secs >= limit {
+                crate::frameworks::core_foundation::cf_run_loop::fire_observers(
+                    env,
+                    run_loop,
+                    crate::frameworks::core_foundation::cf_run_loop::kCFRunLoopExit,
+                );
                 break;
             }
         }
     }
+    if inserted_default_mode {
+        env.objc
+            .borrow_mut::<NSRunLoopHostObject>(run_loop)
+            .current_mode = None;
+    }
 }
 
 /// Helper method for `mainRunLoop` and `currentRunLoop` NSThread class methods
-fn run_loop_for_thread(env: &mut Environment, this: Class, thread_id: ThreadId) -> id {
+pub(crate) fn run_loop_for_thread(env: &mut Environment, this: Class, thread_id: ThreadId) -> id {
     if env.threads[thread_id]
         .thread_local_framework_state
         .foundation
@@ -504,8 +613,13 @@ fn run_loop_for_thread(env: &mut Environment, this: Class, thread_id: ThreadId) 
             audio_queues: Vec::new(),
             timers: Vec::new(),
             sources: Vec::new(),
+            observers: Vec::new(),
             ports: Vec::new(),
             stopped: false,
+            owner_thread: thread_id,
+            current_mode: None,
+            common_modes: Default::default(),
+            blocks: Vec::new(),
         });
         // TODO: is it OK to allocate static object for all threads,
         // not only main one?

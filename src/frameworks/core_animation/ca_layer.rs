@@ -21,7 +21,8 @@ use crate::frameworks::core_graphics::cg_color::{CGColorHostObject, CGColorRef};
 use crate::frameworks::core_graphics::cg_color_space::CGColorSpaceCreateDeviceRGB;
 use crate::frameworks::core_graphics::cg_context::{
     CGContextClearRect, CGContextDrawImage, CGContextFillRect, CGContextRef, CGContextRelease,
-    CGContextRestoreGState, CGContextSaveGState, CGContextSetRGBFillColor, CGContextTranslateCTM,
+    CGContextRestoreGState, CGContextSaveGState, CGContextScaleCTM, CGContextSetRGBFillColor,
+    CGContextTranslateCTM,
 };
 use crate::frameworks::core_graphics::cg_image::{
     kCGImageAlphaPremultipliedLast, kCGImageByteOrder32Big,
@@ -36,11 +37,18 @@ use crate::objc::{
 use crate::Environment;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Default)]
-pub(super) struct CALayerHostObject {
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct CALayerHostObject {
+    // CAMetalLayer storage (Metal presentation path). Kept on the layer host
+    // object so CALayer subclasses keep working with the CoreAnimation
+    // machinery instead of carrying a foreign host object type.
+    pub(crate) metal_device: id,
+    pub(crate) metal_pixel_format: GuestUSize,
+    pub(crate) metal_drawable_size: CGSize,
+    pub(crate) metal_framebuffer_only: bool,
     delegate: id,
     pub(super) sublayers: Vec<id>,
-    superlayer: id,
+    pub(super) superlayer: id,
     pub(super) bounds: CGRect,
     pub(super) position: CGPoint,
     pub(super) z_position: CGFloat, // <-- ДОБАВЛЕНО СВОЙСТВО Z-POSITION
@@ -74,9 +82,18 @@ pub(super) struct CALayerHostObject {
     pub(super) contents: id,
     pub(super) drawable_properties: id,
     pub(super) presented_pixels: Option<(Vec<u8>, u32, u32)>,
+    /// Set once `presentRenderbuffer:` has drawn this layer's drawable
+    /// straight to the window (GPU present path). That path never fills
+    /// `presented_pixels`, but the compositor still needs to know the layer
+    /// is live so it doesn't composite over (and swap away) the game's frames.
+    pub(super) presented_directly: bool,
     pub(super) cg_context: Option<CGContextRef>,
     pub(super) gles_texture: Option<crate::gles::gles11_raw::types::GLuint>,
     pub(super) gles_texture_is_up_to_date: bool,
+    /// Dimensions of the storage currently allocated for `gles_texture`, so
+    /// the compositor can update it in place (`glTexSubImage2D`) rather than
+    /// reallocating it (`glTexImage2D`) whenever the contents change.
+    pub(super) gles_texture_size: Option<(u32, u32)>,
     pub(super) animations: HashMap<String, id>,
     pub(super) anonymous_animations: HashSet<id>,
     pub(super) name: Option<String>,
@@ -105,11 +122,46 @@ pub(super) struct CALayerHostObject {
     /// Whether implicit animations are enabled for property changes on this
     /// layer. UIView-backing layers disable this; standalone CALayers enable
     /// it. TODO: Remove once CAActions are implemented.
+    /// `-[CALayer contentsScale]` — multiplier from layer points to backing
+    /// pixels. Real iOS defaults a layer backing a view to the view's
+    /// `contentScaleFactor`, which in turn defaults to the screen's scale.
+    /// EAGL (`renderbufferStorage:fromDrawable:`) derives the renderbuffer
+    /// size from `bounds * contentsScale`, so this must round-trip for
+    /// retina-aware apps to allocate correctly-sized buffers.
+    pub(crate) contents_scale: CGFloat,
     pub(super) use_implicit_animations: bool,
 }
 impl HostObject for CALayerHostObject {}
 
 impl CALayerHostObject {
+    /// Snapshot render state without copying an entire EAGL readback frame.
+    /// Pixel uploads invalidate gles_texture_is_up_to_date; forced EAGL
+    /// presentations always draw, even when the geometry stays the same.
+    pub(super) fn composition_snapshot(&mut self) -> Self {
+        let pixels = self.presented_pixels.take();
+        let mut snapshot = self.clone();
+        if let Some((_, width, height)) = &pixels {
+            snapshot.presented_pixels = Some((Vec::new(), *width, *height));
+        }
+        self.presented_pixels = pixels;
+        snapshot
+    }
+
+    pub(super) fn delegate_for_debug(&self) -> id {
+        self.delegate
+    }
+    // CAMetalLayer helpers: metal.rs lives in a sibling module tree, so it
+    // cannot reach the pub(super) fields directly. Route frame/bounds access
+    // through these methods.
+    pub(crate) fn get_bounds_frame(&self) -> CGRect {
+        self.bounds
+    }
+    pub(crate) fn set_bounds_metal(&mut self, bounds: CGRect) {
+        self.bounds = bounds;
+    }
+    pub(crate) fn set_frame_metal(&mut self, frame: CGRect) {
+        self.bounds = frame;
+    }
     pub(super) fn superlayer_to_layer_transform(&self) -> CGAffineTransform {
         CGAffineTransform::make_translation(-self.bounds.origin.x, -self.bounds.origin.y)
             .concat(CGAffineTransform::make_translation(
@@ -158,6 +210,62 @@ pub const kCAGravityTopLeft: &str = "topLeft";
 pub const kCAGravityTopRight: &str = "topRight";
 pub const kCAGravityBottomLeft: &str = "bottomLeft";
 pub const kCAGravityBottomRight: &str = "bottomRight";
+
+/// Where a layer's `contents` of `size` (in points) are drawn within its
+/// `bounds` for a `contentsGravity` value. Unknown values behave like the
+/// default, `kCAGravityResize`.
+///
+/// Apple: "The naming of contents gravity constants is based on the
+/// direction of the vertical axis": with `contentsAreFlipped` NO, `top`
+/// aligns to the maximum-Y edge, which on iOS is the bottom of the screen.
+/// <https://developer.apple.com/documentation/quartzcore/calayer/1410933-contentsgravity>
+pub(crate) fn contents_rect_for_gravity(gravity: &str, bounds: CGRect, size: CGSize) -> CGRect {
+    let (bw, bh) = (bounds.size.width, bounds.size.height);
+    let (w, h) = match gravity {
+        kCAGravityResizeAspect | kCAGravityResizeAspectFill
+            if size.width > 0.0 && size.height > 0.0 =>
+        {
+            let fit_x = bw / size.width;
+            let fit_y = bh / size.height;
+            let scale = if gravity == kCAGravityResizeAspect {
+                fit_x.min(fit_y)
+            } else {
+                fit_x.max(fit_y)
+            };
+            (size.width * scale, size.height * scale)
+        }
+        kCAGravityCenter
+        | kCAGravityTop
+        | kCAGravityBottom
+        | kCAGravityLeft
+        | kCAGravityRight
+        | kCAGravityTopLeft
+        | kCAGravityTopRight
+        | kCAGravityBottomLeft
+        | kCAGravityBottomRight => (size.width, size.height),
+        _ => return bounds,
+    };
+    let x = match gravity {
+        kCAGravityLeft | kCAGravityTopLeft | kCAGravityBottomLeft => 0.0,
+        kCAGravityRight | kCAGravityTopRight | kCAGravityBottomRight => bw - w,
+        _ => (bw - w) / 2.0,
+    };
+    let y = match gravity {
+        kCAGravityBottom | kCAGravityBottomLeft | kCAGravityBottomRight => 0.0,
+        kCAGravityTop | kCAGravityTopLeft | kCAGravityTopRight => bh - h,
+        _ => (bh - h) / 2.0,
+    };
+    CGRect {
+        origin: CGPoint {
+            x: bounds.origin.x + x,
+            y: bounds.origin.y + y,
+        },
+        size: CGSize {
+            width: w,
+            height: h,
+        },
+    }
+}
 
 // CAShapeLayer line cap / line join constants. Apple's QuartzCore
 // headers (`CAShapeLayer.h`) declare these as
@@ -341,6 +449,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 + (id)alloc {
     let host_object = Box::new(CALayerHostObject {
+        metal_device: nil,
+        metal_pixel_format: 0,
+        metal_drawable_size: CGSize {
+            width: 0.0,
+            height: 0.0,
+        },
+        metal_framebuffer_only: false,
         delegate: nil,
         sublayers: Vec::new(),
         superlayer: nil,
@@ -368,9 +483,11 @@ pub const CLASSES: ClassExports = objc_classes! {
         contents: nil,
         drawable_properties: nil,
         presented_pixels: None,
+        presented_directly: false,
         cg_context: None,
         gles_texture: None,
         gles_texture_is_up_to_date: false,
+        gles_texture_size: None,
         animations: HashMap::new(),
         anonymous_animations: HashSet::new(),
         name: None,
@@ -385,6 +502,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         magnification_filter: kCAFilterLinear.to_owned(),
         minification_filter_bias: 0.0,
         use_implicit_animations: true,
+        contents_scale: 1.0,
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
 }
@@ -589,6 +707,14 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 // --- ДОБАВЛЕНЫ МЕТОДЫ ДЛЯ Z-POSITION ---
 - (CGFloat)zPosition { env.objc.borrow::<CALayerHostObject>(this).z_position }
+
+- (CGFloat)contentsScale {
+    env.objc.borrow::<CALayerHostObject>(this).contents_scale
+}
+- (())setContentsScale:(CGFloat)scale {
+    let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    env.objc.borrow_mut::<CALayerHostObject>(this).contents_scale = safe_scale;
+}
 - (())setZPosition:(CGFloat)z_position { env.objc.borrow_mut::<CALayerHostObject>(this).z_position = z_position; }
 // ---------------------------------------
 
@@ -836,16 +962,24 @@ pub const CLASSES: ClassExports = objc_classes! {
         return;
     }
 
+    // Rasterize layer contents at --ui-scale times the point size, so text
+    // and vector-drawn UI stay sharp on high-resolution displays. The
+    // compositor samples the bitmap onto a proportionally larger quad, so
+    // guest code still works in (unmultiplied) point coordinates.
+    let ui_scale: GuestUSize = env.options.ui_scale.get() as GuestUSize;
+    let scaled_width = int_width.checked_mul(ui_scale).unwrap();
+    let scaled_height = int_height.checked_mul(ui_scale).unwrap();
+
     let need_new_context = cg_context.is_none_or(|existing|
-            CGBitmapContextGetWidth(env, existing) != int_width ||
-            CGBitmapContextGetHeight(env, existing) != int_height
+            CGBitmapContextGetWidth(env, existing) != scaled_width ||
+            CGBitmapContextGetHeight(env, existing) != scaled_height
     );
     let cg_context = if need_new_context {
         if let Some(old_context) = cg_context { CGContextRelease(env, old_context); }
         let color_space = CGColorSpaceCreateDeviceRGB(env);
         let cg_context = CGBitmapContextCreate(
-            env, Ptr::null(), int_width, int_height, 8,
-            int_width.checked_mul(4).unwrap(), color_space,
+            env, Ptr::null(), scaled_width, scaled_height, 8,
+            scaled_width.checked_mul(4).unwrap(), color_space,
             kCGImageByteOrder32Big | kCGImageAlphaPremultipliedLast
         );
         env.objc.borrow_mut::<CALayerHostObject>(this).cg_context = Some(cg_context);
@@ -853,10 +987,14 @@ pub const CLASSES: ClassExports = objc_classes! {
     } else {
         cg_context.unwrap()
     };
+    // Save/restore so the scale/translate below never accumulate across
+    // redraws of the same context.
+    CGContextSaveGState(env, cg_context);
+    CGContextScaleCTM(env, cg_context, ui_scale as CGFloat, ui_scale as CGFloat);
     CGContextTranslateCTM(env, cg_context, -origin.x, -origin.y);
     CGContextClearRect(env, cg_context, CGRect { origin, size });
     () = msg![env; delegate drawLayer:this inContext:cg_context];
-    CGContextTranslateCTM(env, cg_context, origin.x, origin.y);
+    CGContextRestoreGState(env, cg_context);
 }
 
 - (id)contents { env.objc.borrow::<CALayerHostObject>(this).contents }
@@ -1180,16 +1318,15 @@ fn render_layer_in_context(env: &mut Environment, layer: id, ctx: CGContextRef) 
         CGContextFillRect(env, ctx, bounds);
     }
 
-    // Image contents (e.g. UIImage-backed UIImageView). Only handle the
-    // CGImage case; layer.contents may also be a UIImage which exposes
-    // its CGImage via `-CGImage` — match how the GPU compositor handles
-    // it: try CGImage first, otherwise log and skip.
-    if contents != nil {
-        // Probe whether `contents` is a CGImage-equivalent. A CGImage is a
-        // CF type, not an Obj-C class, so we duck-type using the
-        // existing pure-CG getter `CGImageGetWidth` returning non-zero.
-        let width =
-            crate::frameworks::core_graphics::cg_image::CGImageGetWidth(env, contents);
+    if let Some(surface) = crate::frameworks::core_surface::surface(&env.objc, contents) {
+        let opaque = env.objc.borrow::<CALayerHostObject>(layer).opaque;
+        if let Some(image) = surface.image(&env.mem, opaque) {
+            let image = crate::frameworks::core_graphics::cg_image::from_image(env, image);
+            CGContextDrawImage(env, ctx, bounds, image);
+            crate::frameworks::core_graphics::cg_image::CGImageRelease(env, image);
+        }
+    } else if contents != nil {
+        let width = crate::frameworks::core_graphics::cg_image::CGImageGetWidth(env, contents);
         if width != 0 {
             CGContextDrawImage(env, ctx, bounds, contents);
         }
@@ -1313,4 +1450,46 @@ pub fn set_use_implicit_animations(env: &mut Environment, layer: id, enable: boo
     env.objc
         .borrow_mut::<CALayerHostObject>(layer)
         .use_implicit_animations = enable;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> CGRect {
+        CGRect {
+            origin: CGPoint { x, y },
+            size: CGSize {
+                width: w,
+                height: h,
+            },
+        }
+    }
+
+    #[test]
+    fn contents_gravity_positions_contents() {
+        let bounds = rect(0.0, 0.0, 160.0, 60.0);
+        let size = CGSize {
+            width: 63.0,
+            height: 35.0,
+        };
+        let at = |gravity| contents_rect_for_gravity(gravity, bounds, size);
+        assert_eq!(at(kCAGravityResize), bounds);
+        assert_eq!(at("unknown"), bounds);
+        assert_eq!(at(kCAGravityCenter), rect(48.5, 12.5, 63.0, 35.0));
+        assert_eq!(at(kCAGravityLeft), rect(0.0, 12.5, 63.0, 35.0));
+        assert_eq!(at(kCAGravityRight), rect(97.0, 12.5, 63.0, 35.0));
+        // Gravity names follow a Y-up axis: "top" is the maximum-Y edge.
+        assert_eq!(at(kCAGravityTop), rect(48.5, 25.0, 63.0, 35.0));
+        assert_eq!(at(kCAGravityBottomLeft), rect(0.0, 0.0, 63.0, 35.0));
+
+        let square = CGSize {
+            width: 10.0,
+            height: 10.0,
+        };
+        let fit = contents_rect_for_gravity(kCAGravityResizeAspect, bounds, square);
+        assert_eq!(fit, rect(50.0, 0.0, 60.0, 60.0));
+        let fill = contents_rect_for_gravity(kCAGravityResizeAspectFill, bounds, square);
+        assert_eq!(fill, rect(0.0, -50.0, 160.0, 160.0));
+    }
 }

@@ -26,28 +26,41 @@
 
 #[macro_use]
 mod log;
+mod env_flags;
+mod fastmap;
 mod abi;
+mod android_jni;
+mod android_media;
+mod android_web_view;
 mod audio;
 mod bundle;
 mod cpu;
+mod crash_handler;
 mod debug;
 mod dyld;
 mod environment;
-mod font;
+pub mod font;
 mod frameworks;
 mod fs;
 mod gdb;
 mod gles;
 mod image;
 mod libc;
-mod licenses;
 mod mach_o;
 mod matrix;
 mod mem;
 mod objc;
 mod options;
 mod paths;
+mod perf_hints;
+mod property_list;
+mod runtime_profile;
 mod stack;
+mod guest_clock;
+mod trainer;
+mod trainer_ui;
+mod button_bind;
+mod quick_menu;
 mod window;
 
 // Environment is used very frequently used and used to be in this module, so
@@ -55,13 +68,76 @@ mod window;
 // probably shouldn't be, but they need a new home (TODO).
 // Unlike its siblings, this module should be considered private and only used
 // via re-exports.
+pub use environment::GuestTermination;
 use environment::{Environment, MutexId, MutexType, ThreadId, PTHREAD_MUTEX_DEFAULT};
 
+use std::alloc::{GlobalAlloc, Layout};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(target_os = "ios")]
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::AtomicU32;
+
+static ALLOCATION_METER_ENABLED: AtomicBool = AtomicBool::new(false);
+static ALLOCATED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+struct CountingMiMalloc;
+
+#[inline]
+fn record_allocation(bytes: usize) {
+    if ALLOCATION_METER_ENABLED.load(Ordering::Relaxed) {
+        ALLOCATED_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+}
+
+unsafe impl GlobalAlloc for CountingMiMalloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let pointer = unsafe { mimalloc::MiMalloc.alloc(layout) };
+        if !pointer.is_null() {
+            record_allocation(layout.size());
+        }
+        pointer
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let pointer = unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) };
+        if !pointer.is_null() {
+            record_allocation(layout.size());
+        }
+        pointer
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        unsafe { mimalloc::MiMalloc.dealloc(pointer, layout) };
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let new_pointer = unsafe { mimalloc::MiMalloc.realloc(pointer, layout, new_size) };
+        if !new_pointer.is_null() {
+            let allocated = if new_pointer == pointer {
+                new_size.saturating_sub(layout.size())
+            } else {
+                new_size
+            };
+            record_allocation(allocated);
+        }
+        new_pointer
+    }
+}
+
+pub(crate) fn set_allocation_meter_enabled(enabled: bool) {
+    ALLOCATION_METER_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn allocated_bytes_total() -> u64 {
+    ALLOCATED_BYTES.load(Ordering::Relaxed)
+}
+
+#[global_allocator]
+static GLOBAL: CountingMiMalloc = CountingMiMalloc;
 
 pub use touchHLE_version::*;
+
+pub const DISPLAY_NAME: &str = "HyperHLE-Reborn";
 
 #[cfg(target_os = "ios")]
 static HOST_EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -169,15 +245,21 @@ pub extern "C" fn SDL_main(
     }));
     // Empty args: brings up app picker.
     match main([String::new()].into_iter()) {
-        Ok(_) => echo!("touchHLE finished"),
-        Err(e) => echo!("touchHLE errored: {e:?}"),
+        Ok(termination) => {
+            let code = termination.map_or(0, |result| result.exit_code());
+            echo!("HyperHLE finished with status {code}");
+            code
+        }
+        Err(e) => {
+            echo!("HyperHLE errored: {e:?}");
+            1
+        }
     }
-    0
 }
 
 const USAGE: &str = "\
 Usage:
-    touchHLE [PATH] [OPTIONS]
+    HyperHLE [PATH] [OPTIONS]
 
 PATH should be a path to a .app bundle or .ipa file.
 
@@ -187,15 +269,90 @@ Special options:
     --help
         Display this help text.
 
-    --copyright
-        Display copyright, authorship and license information.
-
     --info
         Print basic information about the app bundle without running the app.
 ";
-pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
+/// Run a guest session, keeping its termination separate from emulator errors.
+/// `None` denotes a host-only operation or a return without guest termination.
+pub fn main<T: Iterator<Item = String>>(args: T) -> Result<Option<GuestTermination>, String> {
+    crash_handler::install();
+    crash_handler::install_panic_hook();
+    // Diagnostics: `TOUCHHLE_TRACE_HOST_CALLS=N` logs the next N guest→host
+    // calls with their guest return addresses, which is what makes "the app
+    // quit on its own during launch" diagnosable without a guest debugger.
+    if let Ok(value) = std::env::var("TOUCHHLE_TRACE_HOST_CALLS") {
+        if let Ok(count) = value.trim().parse::<u32>() {
+            dyld::TRACE_HOST_CALLS.store(count, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let original_args: Vec<String> = args.collect();
+    let program = original_args.first().cloned().unwrap_or_default();
+    let mut next_args = original_args;
+    let mut returning_to_picker = false;
+    // A guest session can be followed by another one in the same process on
+    // both desktop and Android: the app picker already hands over to a game
+    // that way, and the quick menu's "Exit emulator" uses the reverse. iOS
+    // keeps its old behaviour, because there the forwarding entry point owns
+    // the UI window.
+    let can_return_to_picker = cfg!(not(target_os = "ios"));
+    loop {
+        let result = run_session(next_args.into_iter(), returning_to_picker)?;
+        if can_return_to_picker && matches!(result, Some(GuestTermination::ReturnToPicker)) {
+            next_args = vec![program.clone()];
+            returning_to_picker = true;
+        } else {
+            return Ok(result);
+        }
+    }
+}
+
+fn run_session<T: Iterator<Item = String>>(
+    mut args: T,
+    returning_to_picker: bool,
+) -> Result<Option<GuestTermination>, String> {
+    // Copy any legacy touchHLE_* user data forward before anything uses the
+    // renamed paths. Safe to call on every launch: it does nothing (or only
+    // logs) when the legacy paths don't exist.
+    paths::migrate_legacy_user_data();
+    // Headless CI boxes have no sound devices; when asked, point OpenAL
+    // Soft's wave writer at a capture file before any OpenAL call happens.
+    if std::env::var_os("TOUCHHLE_CAPTURE_AUDIO").is_some()
+        && std::env::var_os("ALSOFT_DRIVERS").is_none()
+    {
+        let path = std::env::var_os("TOUCHHLE_CAPTURE_AUDIO").unwrap();
+        let conf = std::env::temp_dir().join("touchhle-wave-capture.conf");
+        // openal-soft's wave backend only reads its output path from the
+        // config key `wave/file`; it does not honour an env override, so
+        // generate a minimal config file and point ALSOFT_CONF at it.
+        std::fs::write(&conf, format!("[wave]\nfile = {}\n", path.to_string_lossy())).ok();
+        // SAFETY: runs before any thread spawn or OpenAL call in this process.
+        unsafe {
+            std::env::set_var("ALSOFT_DRIVERS", "wave");
+            std::env::set_var("ALSOFT_CONF", &conf);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        // PERF: raise the scheduling priority of the thread that runs the
+        // emulation loop. Android aggressively deprioritises background-ish
+        // app threads, which on big.LITTLE SoCs tends to keep the emulator on
+        // a little (efficiency) core and costs a large chunk of FPS. SDL's
+        // implementation of SDL_SetThreadPriority(SDL_THREAD_PRIORITY_HIGH)
+        // on Android/Linux raises the niceness of the calling thread and
+        // degrades gracefully (returns -1) if the OS disallows it — this is
+        // deliberately routed through SDL rather than libc::setpriority
+        // because the latter is not exposed for Android by the libc crate.
+        let rc = unsafe {
+            sdl2_sys::SDL_SetThreadPriority(sdl2_sys::SDL_ThreadPriority::SDL_THREAD_PRIORITY_HIGH)
+        };
+        if rc != 0 {
+            log!("Warning: failed to raise emulator thread priority; continuing with default priority.");
+        }
+    }
+
     echo!(
-        "touchHLE {}{}{} — https://touchhle.org/",
+        "HyperHLE {}{}{}",
         branding(),
         if branding().is_empty() { "" } else { " " },
         VERSION,
@@ -214,8 +371,9 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
 
     {
         let base_path = paths::user_data_base_path();
-        log!("Base path for touchHLE files: {}", base_path.display());
+        log!("Base path for HyperHLE files: {}", base_path.display());
         paths::prepopulate_user_data_dir();
+        paths::remove_legacy_pvrtc_disk_cache();
     }
 
     let _ = args.next().unwrap(); // skip argv[0]
@@ -233,10 +391,7 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
         } else if arg == "--help" {
             echo!("{}", USAGE);
             echo!("{}", options::OPTIONS_HELP);
-            return Ok(());
-        } else if arg == "--copyright" {
-            echo!("{}", licenses::get_text());
-            return Ok(());
+            return Ok(None);
         } else if arg == "--info" {
             just_info = true;
         // Parse an option and store a backup in option_args so that we can
@@ -256,7 +411,7 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
     if options.dumping_options.symbols {
         let mut file = std::fs::File::create(&options.dumping_file).map_err(|e| e.to_string())?;
         dyld::Dyld::dump_host_symbols(&mut file).unwrap();
-        return Ok(());
+        return Ok(None);
     }
 
     let bundle_path = if let Some(bundle_path) = bundle_path {
@@ -276,7 +431,8 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
         echo!(
             "No app specified, opening app picker. Use the --help flag to see command-line usage."
         );
-        let (bundle_path, mut extra_options) = environment::app_picker::app_picker(options)?;
+        let (bundle_path, mut extra_options) =
+            environment::app_picker::app_picker(options, !returning_to_picker)?;
         option_args.append(&mut extra_options);
         bundle_path
     };
@@ -301,6 +457,17 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
     };
 
     let app_id = bundle.bundle_identifier();
+
+    // Gangstar Rio is landscape-only. Keep UIScreen's point and pixel axes
+    // aligned with the active orientation; portrait axes leave its EAGL scene
+    // occupying only a small portion of the display.
+    if app_id == "com.gameloft.gangstar3"
+        && std::env::var_os("TOUCHHLE_LANDSCAPE_UISCREEN_BOUNDS").is_none()
+    {
+        unsafe {
+            std::env::set_var("TOUCHHLE_LANDSCAPE_UISCREEN_BOUNDS", "1");
+        }
+    }
 
     // ULTRAHLE_MINIONJUMP_SCREEN_BEGIN
     // Minion Jump / SheepEscape needs the iPad landscape identity/profile.
@@ -328,10 +495,13 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
         std::env::remove_var("TOUCHHLE_FORCE_LANDSCAPE_VIEW_BOUNDS");
         std::env::remove_var("TOUCHHLE_TOUCH_LOCATION_PORTRAIT_TO_LANDSCAPE");
         std::env::remove_var("TOUCHHLE_TOUCH_MODE");
-        if app_id == "com.robtop.geometryjump" {
-            std::env::set_var("TOUCHHLE_TOUCH_LOCATION_PORTRAIT_TO_LANDSCAPE", "1");
-            std::env::set_var("TOUCHHLE_TOUCH_MODE", "right");
-        }
+        // NOTE: do not force a portrait->landscape touch remap on
+        // com.robtop.geometryjump (Geometry Dash) anymore. Its cocos2d-x view
+        // is mounted as a UIViewController's view, so UIWindow's landscape
+        // autorotation already makes locationInView: return coordinates in the
+        // game's own landscape space; the extra "right" remap rotated those
+        // already-correct coordinates a second time and taps activated the
+        // wrong buttons (press high -> settings, press low -> level menu).
         std::env::remove_var("TOUCHHLE_TOUCH_LOCATION_X_OFFSET");
         std::env::remove_var("TOUCHHLE_TOUCH_LOCATION_Y_OFFSET");
         std::env::remove_var("TOUCHHLE_PRESENT_STRETCH_TO_VIEWPORT");
@@ -355,6 +525,19 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
         }
     }
     // ULTRAHLE_POTATO_LANDSCAPE_END
+
+    // Mutant Fridge: the game is a landscape-only Cocos2d build. Report
+    // landscape UIScreen bounds and force the 480x320 landscape viewport so the
+    // menu and gameplay layers are laid out the way they are on a real device.
+    if app_id == "com.turner.mfm" {
+        log!("Applying Mutant Fridge landscape screen and Cocos compatibility profile.");
+        unsafe {
+            std::env::set_var("TOUCHHLE_LANDSCAPE_UISCREEN_BOUNDS", "1");
+            std::env::set_var("TOUCHHLE_FORCE_LANDSCAPE_VIEWPORT", "1");
+            std::env::set_var("TOUCHHLE_COCOS_TOUCH_REMAP", "1");
+            std::env::set_var("TOUCHHLE_COCOS_TOUCH_MODE", "identity");
+        }
+    }
 
     let minimum_os_version = bundle.minimum_os_version();
     let required_device_capabilities = bundle.required_device_capabilities();
@@ -421,7 +604,7 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
         // missing post-iOS-9 APIs becomes the rule rather than the exception.
         if major > 9 || (major == 9 && minor > 0) {
             echo!(
-                "Warning: app requires OS version {}. touchHLE currently aims \
+                "Warning: app requires OS version {}. HyperHLE currently aims \
                  for iOS 2.x–9.0; newer APIs may be missing.",
                 version
             );
@@ -435,7 +618,7 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
     }
 
     if just_info {
-        return Ok(());
+        return Ok(None);
     }
 
     // Apply options from files
@@ -490,6 +673,14 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
         let parse_result = options.parse_argument(&option_arg);
         assert!(parse_result == Ok(true));
     }
+    // Options that tweak the emulated device profile work by setting
+    // `TOUCHHLE_*` environment variables, and several subsystems cache those
+    // flags for the lifetime of the process. The app picker runs the same
+    // UIKit/OpenGL ES code as the app and can read them before this point
+    // (`UIScreen.bounds` reading `TOUCHHLE_LANDSCAPE_UISCREEN_BOUNDS`), so make
+    // every cached flag re-read the environment now that all options for this
+    // app are known.
+    crate::env_flags::invalidate_caches();
 
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         Environment::new(bundle, fs, options.clone(), app_args.unwrap_or_default())
@@ -518,6 +709,19 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
             std::panic::resume_unwind(e)
         }
     };
-    env.run();
-    Ok(())
+    let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| env.run()));
+    match run_result {
+        Ok(termination) => Ok(termination),
+        Err(payload) => {
+            let message = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "guest application terminated unexpectedly".to_string()
+            };
+            echo!("Guest application stopped: {}", message);
+            Err(message)
+        }
+    }
 }

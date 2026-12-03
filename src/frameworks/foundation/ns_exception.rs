@@ -10,14 +10,10 @@
 //! `description`, copy semantics, and the uncaught-exception handler stub.
 //!
 //! ### On `raise`
-//! In real Objective-C, `-[NSException raise]` unwinds the call stack via
-//! C++ exceptions.  touchHLE does not emulate ObjC exception unwinding, so we
-//! instead call `panic!` which terminates the guest with a clear diagnostic.
-//! This is the same behaviour as the original touchHLE approach for unhandled
-//! guest panics, and is far better than silently continuing past a `raise`
-//! (which produces mysterious NULL-deref crashes later, as seen in the
-//! KamiChallenge log).
+//! `-[NSException raise]` uses the Objective-C exception bridge, allowing the
+//! guest C++ SjLj runtime to run catch blocks and cleanup handlers.
 
+use crate::abi::VaList;
 use crate::dyld::{ConstantExports, FunctionExports, HostConstant};
 use crate::mem::MutVoidPtr;
 use crate::objc::{
@@ -54,7 +50,6 @@ pub struct State {
     pub uncaught_exception_handler: MutVoidPtr,
 }
 
-
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -84,13 +79,45 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 // `+raise:format:` — convenience that creates and immediately raises.
-// The `format` parameter is treated as a plain reason string (no printf
-// substitution) because varargs are not supported in touchHLE HLE stubs.
-+ (())raise:(id)name   // NSString*  (exception name)
-       format:(id)fmt  // NSString*  (reason / format string)
+// Per Apple's documentation this is variadic:
+//   + (void)raise:(NSExceptionName)name format:(NSString *)format, ...;
+// The `format` argument is a printf-style format string and the reason is
+// produced by substituting the trailing varargs into it (the same machinery
+// `+[NSString stringWithFormat:]` uses). Previously the varargs were ignored
+// and `format` was used verbatim, so reasons like Parse SDK's
+// "...before calling %s!" were logged with the literal "%s" instead of the
+// selector name that was passed as an argument.
++ (())raise:(id)name          // NSString*  (exception name)
+       format:(id)fmt, ...args // NSString*  (printf-style reason format) + varargs
 {
+    let reason = if fmt == nil {
+        nil
+    } else {
+        let formatted = super::ns_string::with_format(env, fmt, args.start());
+        let ns = super::ns_string::from_rust_string(env, formatted);
+        autorelease(env, ns)
+    };
     let exc: id = msg_class![env; NSException exceptionWithName:name
-                                                         reason:fmt
+                                                         reason:reason
+                                                       userInfo:nil];
+    () = msg![env; exc raise];
+}
+
+// `+raise:format:arguments:` — the `va_list` sibling of the above, used by
+// code that forwards its own varargs (e.g. custom assertion wrappers).
++ (())raise:(id)name           // NSString*  (exception name)
+       format:(id)fmt          // NSString*  (printf-style reason format)
+    arguments:(VaList)args     // va_list of the format arguments
+{
+    let reason = if fmt == nil {
+        nil
+    } else {
+        let formatted = super::ns_string::with_format(env, fmt, args);
+        let ns = super::ns_string::from_rust_string(env, formatted);
+        autorelease(env, ns)
+    };
+    let exc: id = msg_class![env; NSException exceptionWithName:name
+                                                         reason:reason
                                                        userInfo:nil];
     () = msg![env; exc raise];
 }
@@ -140,25 +167,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 // MARK: - raise
 
 - (())raise {
-    let name   = env.objc.borrow::<NSExceptionHostObject>(this).name;
-    let reason = env.objc.borrow::<NSExceptionHostObject>(this).reason;
-
-    let name_s   = objc_str(env, name,   "<unnamed exception>");
-    let reason_s = objc_str(env, reason, "<no reason>");
-
-    // Log the exception details clearly for debugging
-    log!("GUEST NSException raised (Continuing without panic):");
-    log!("  Name:   {}", name_s);
-    log!("  Reason: {}", reason_s);
-
-    // If there is userInfo, log it too (useful for network errors)
-    let user_info = env.objc.borrow::<NSExceptionHostObject>(this).user_info;
-    if user_info != nil {
-        log!("  UserInfo: <present>");
-    }
-
-    // We return () to the guest.
-    // The guest will now continue execution.
+    crate::objc::objc_exception_throw(env, this);
 }
 
 // MARK: - NSCopying
@@ -508,10 +517,7 @@ fn NSGetUncaughtExceptionHandler(env: &mut Environment) -> MutVoidPtr {
         .foundation
         .ns_exception
         .uncaught_exception_handler;
-    log_dbg!(
-        "NSGetUncaughtExceptionHandler -> {:?}",
-        handler
-    );
+    log_dbg!("NSGetUncaughtExceptionHandler -> {:?}", handler);
     handler
 }
 

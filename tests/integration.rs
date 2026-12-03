@@ -2,24 +2,9 @@ use std::env;
 use std::env::current_dir;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-// adapted from `assert_cmd` crate
-fn target_dir() -> PathBuf {
-    env::current_exe()
-        .ok()
-        .map(|mut path| {
-            path.pop();
-            if path.ends_with("deps") {
-                path.pop();
-            }
-            path
-        })
-        .unwrap()
-}
 
 // https://stackoverflow.com/a/35907071/2241008
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -163,11 +148,9 @@ fn run_test_app(
             .copied()
             .filter(|a| {
                 *a != "-ObjC"
-                    && *a != "-fno-objc-exceptions"
+                    && *a != "-fobjc-exceptions"
                     && *a != "-fno-objc-arc"
-                    && *a
-                        != "-fno-objc-arc-e
-          +xceptions"
+                    && *a != "-fno-objc-arc-exceptions"
             })
             .collect();
         cpp_args.push("-c");
@@ -188,8 +171,7 @@ fn run_test_app(
         sources.iter().chain(cpp_objects.iter()),
         extra_compile_args,
     )?;
-    let binary_name = "touchHLE";
-    let binary_path = target_dir().join(format!("{}{}", binary_name, env::consts::EXE_SUFFIX));
+    let binary_path = env!("CARGO_BIN_EXE_touchHLE");
     let mut cmd = Command::new(binary_path);
     let output = cmd
         .arg(test_app_path)
@@ -235,6 +217,55 @@ fn copy_dir_all(source: PathBuf, destination: PathBuf) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Splits the output of `--dump=symbols` into (canonical path, source) pairs,
+/// one per dylib. A dylib starts with comments giving its paths, the first
+/// one canonical, and ends with an empty line (see `dump_host_symbols`).
+fn split_symbol_dump(dump: &str) -> Vec<(String, String)> {
+    let mut dylibs = Vec::<(String, String)>::new();
+    let mut at_dylib_start = true;
+    for line in dump.lines() {
+        if line.is_empty() {
+            at_dylib_start = true;
+        } else if let Some(dylib_path) = line.strip_prefix("// ") {
+            // Ignore the non-canonical dylib names for now.
+            if at_dylib_start {
+                dylibs.push((dylib_path.to_string(), String::new()));
+                at_dylib_start = false;
+            }
+        } else if let Some((_, source)) = dylibs.last_mut() {
+            source.push_str(line);
+            source.push('\n');
+        }
+    }
+    dylibs
+}
+
+#[test]
+fn test_split_symbol_dump() {
+    // An empty dylib must not take the next one as an alias.
+    let dump = "\
+// /usr/lib/libEmpty.dylib
+// /usr/lib/libEmptyAlias.dylib
+
+// /usr/lib/libAlsoEmpty.dylib
+
+// /usr/lib/libFoo.dylib
+// /usr/lib/libFooAlias.dylib
+int foo;
+void bar() {}
+
+";
+    let dylib = |path: &str, source: &str| (path.to_string(), source.to_string());
+    assert_eq!(
+        split_symbol_dump(dump),
+        vec![
+            dylib("/usr/lib/libEmpty.dylib", ""),
+            dylib("/usr/lib/libAlsoEmpty.dylib", ""),
+            dylib("/usr/lib/libFoo.dylib", "int foo;\nvoid bar() {}\n"),
+        ]
+    );
+}
+
 #[test]
 fn test_app() -> Result<(), Box<dyn Error>> {
     let tests_dir = current_dir()?.join("tests");
@@ -261,10 +292,17 @@ fn test_app() -> Result<(), Box<dyn Error>> {
         stubs_lib_search_arg.as_str(),
         stubs_frameworks_search_arg.as_str(),
         "-ObjC",
-        "-fno-objc-exceptions",
+        "-fobjc-exceptions",
         // ARC is not available until IOS 5, so it can't be used.
         "-fno-objc-arc",
         "-fno-objc-arc-exceptions",
+        // `@"..."` literals refer to this symbol. touchHLE's dyld resolves it
+        // itself (see ns_string::register_constant_strings), so no stub
+        // exports it.
+        "-Wl,-U,___CFConstantStringClassReference",
+        // The SDK predates Blocks. Like constant strings, their class
+        // descriptor is resolved by touchHLE's loader, not a guest library.
+        "-Wl,-U,__NSConcreteStackBlock",
     ];
 
     // Generate symbol stubs.
@@ -272,8 +310,7 @@ fn test_app() -> Result<(), Box<dyn Error>> {
     let symbols_path = stubs_dir.join("SYMBOLS.txt");
     let dump_file_option = format!("--dump-file={}", symbols_path.to_str().unwrap());
     let dump_run_args = ["--dump=symbols", dump_file_option.as_str(), "--headless"];
-    let binary_name = "touchHLE";
-    let binary_path = target_dir().join(format!("{}{}", binary_name, env::consts::EXE_SUFFIX));
+    let binary_path = env!("CARGO_BIN_EXE_touchHLE");
     let mut cmd = Command::new(binary_path);
     let output = cmd
         .args(dump_run_args)
@@ -285,35 +322,44 @@ fn test_app() -> Result<(), Box<dyn Error>> {
 
     std::fs::create_dir(&stubs_src_dir).unwrap();
     let mut files_to_compile = Vec::<(String, PathBuf)>::new();
-    {
-        let mut in_body = false;
-        let mut current_file = None::<BufWriter<File>>;
-        for line in BufReader::new(File::open(symbols_path).unwrap()).lines() {
-            let line = line.unwrap();
-            if let Some(dylib_path) = line.strip_prefix("// ") {
-                // First comment after a series of non-comment lines, or first
-                // comment in the file: this is the canonical name of the dylib.
-                if in_body || current_file.is_none() {
-                    let dylib_name = dylib_path.rsplit_once("/").unwrap().1;
-                    let stub_src_path = stubs_src_dir.join(format!("{}.m", dylib_name));
-                    current_file = Some(BufWriter::new(File::create(&stub_src_path).unwrap()));
-                    files_to_compile.push((dylib_path.to_string(), stub_src_path));
-                    in_body = false;
-                }
-                // Ignore the non-canonical dylib names for now.
-            } else if let Some(ref mut current_file) = current_file {
-                in_body = true;
-                writeln!(current_file, "{}", line).unwrap();
-            }
-        }
-        // current_file dropping out of scope here flushes it.
+    let symbols = std::fs::read_to_string(symbols_path).unwrap();
+    for (dylib_path, body) in split_symbol_dump(&symbols) {
+        let dylib_name = dylib_path.rsplit_once("/").unwrap().1;
+        let stub_src_path = stubs_src_dir.join(format!("{}.m", dylib_name));
+        std::fs::write(&stub_src_path, body).unwrap();
+        files_to_compile.push((dylib_path, stub_src_path));
     }
+
+    // Every stub but libobjc's links against libobjc (for classes), so build
+    // libobjc first, then the other libs, then the frameworks.
+    const LIBOBJC_PATH: &str = "/usr/lib/libobjc.A.dylib";
+    files_to_compile.sort_by_key(|(dylib_path, _)| {
+        (
+            dylib_path != LIBOBJC_PATH,
+            dylib_path.starts_with("/System/Library/Frameworks/"),
+        )
+    });
 
     // Build the stub libraries and ensure TestApp will link to them.
 
     for (dylib_path, stub_src_path) in files_to_compile {
         if dylib_path.starts_with("/.touchHLE") {
             // skip the fake app picker library
+            continue;
+        }
+        let is_framework = dylib_path
+            .strip_prefix("/System/Library/Frameworks/")
+            .and_then(|path| path.split_once(".framework/"))
+            .is_some_and(|(name, binary)| name == binary);
+        let is_lib = dylib_path
+            .strip_prefix("/usr/lib/lib")
+            .is_some_and(|name| name.ends_with(".dylib") && !name.contains('/'));
+        if !is_framework && !is_lib {
+            // Stubs are only built for /System/Library/Frameworks/Foo.framework/Foo
+            // and /usr/lib/libfoo.dylib. TestApp doesn't use the others:
+            // private frameworks, frameworks bundled with apps (@rpath/...)
+            // and CaptiveNetwork in SystemConfiguration.framework.
+            println!("Not building a stub for {}", dylib_path);
             continue;
         }
         let compile_args = [
@@ -327,10 +373,8 @@ fn test_app() -> Result<(), Box<dyn Error>> {
             "-lobjc.A",
         ];
         let dylib_name = dylib_path.rsplit_once("/").unwrap().1;
-        // - The only non-framework libs should be libSystem and libobjc, which
-        //   we expect to appear in the list before all the frameworks, and need
-        //   to be compiled first.
-        // - The frameworks have bare filenames, and usually need libobjc.
+        // - The non-framework libs are compiled first, see above.
+        // - The frameworks have bare filenames.
         let (compile_args, out_path) =
             if let Some(framework_path) = dylib_path.strip_prefix("/System/Library/Frameworks/") {
                 extra_linker_args.push(format!("-framework"));
@@ -345,11 +389,13 @@ fn test_app() -> Result<(), Box<dyn Error>> {
                         .strip_suffix(".dylib")
                         .unwrap()
                 ));
-                (
+                let compile_args = if dylib_path == LIBOBJC_PATH {
                     // skip "-Ltests/stubs/lib/" and "-lobjc.A"
-                    &compile_args[..compile_args.len() - 2],
-                    stubs_lib_dir.join(dylib_name),
-                )
+                    &compile_args[..compile_args.len() - 2]
+                } else {
+                    &compile_args[..]
+                };
+                (compile_args, stubs_lib_dir.join(dylib_name))
             };
         // Ensure that stubs/Frameworks/FooBarKit/ or stubs/lib/ exists
         std::fs::create_dir_all(out_path.parent().unwrap()).unwrap();
@@ -380,5 +426,123 @@ fn test_app() -> Result<(), Box<dyn Error>> {
     }
 
     // Finally, build TestApp itself.
-    run_test_app(&tests_dir, "TestApp", &extra_compile_args, &[])
+    run_test_app(
+        &tests_dir,
+        "TestApp",
+        &extra_compile_args,
+        // The Core Text tests exercise the opt-in (`--fix-text`) font
+        // registration, descriptor matching and em-based metrics.
+        &["--game-center-authenticated", "--fix-text"],
+    )?;
+    // Reuse the CI-built binary with both initial status-bar states. Each
+    // process enters UIApplicationMain, checks geometry during subclass init,
+    // then changes the setting and checks it again in the launch callback.
+    for hidden in [false, true] {
+        let app = stubs_dir.join(format!("StatusBar{hidden}.app"));
+        copy_dir_all(tests_dir.join("TestApp.app"), app.clone())?;
+        let plist_path = app.join("Info.plist");
+        let mut info = plist::Value::from_file(&plist_path)?;
+        info.as_dictionary_mut().unwrap().insert(
+            "UIStatusBarHidden".to_string(),
+            plist::Value::Boolean(hidden),
+        );
+        info.to_file_binary(&plist_path)?;
+        let argument = if hidden {
+            "--status-bar-hidden-probe"
+        } else {
+            "--status-bar-visible-probe"
+        };
+        let output = Command::new(binary_path)
+            .arg(app)
+            .args(["--headless", "--args", argument])
+            .output()?;
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("Status bar launch probe: OK"),
+            "{argument} failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+    // ARM UDF and BKPT deliberately stop execution. Headless compatibility
+    // recovery must never let these programs return success to the test runner.
+    for (argument, error) in [
+        ("--trap-probe", "UndefinedInstruction"),
+        ("--breakpoint-probe", "Breakpoint"),
+    ] {
+        let output = Command::new(binary_path)
+            .arg(tests_dir.join("TestApp.app"))
+            .args(["--headless", "--args", argument])
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "{argument} was recovered: {stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("Error during CPU execution: {error}")),
+            "{argument} failed for an unrelated reason: {stderr}"
+        );
+    }
+    let uncaught = Command::new(binary_path)
+        .arg(tests_dir.join("TestApp.app"))
+        .args(["--headless", "--args", "--objc-exception-probe"])
+        .output()?;
+    let stderr = String::from_utf8_lossy(&uncaught.stderr);
+    assert!(
+        !uncaught.status.success(),
+        "uncaught exception was recovered: {stderr}"
+    );
+    assert!(
+        stderr.contains("Guest received fatal signal 6")
+            && stderr.contains("terminate called after throwing an instance of 'NSException'"),
+        "uncaught exception failed for an unrelated reason: {stderr}"
+    );
+    let termination = Command::new(binary_path)
+        .arg(tests_dir.join("TestApp.app"))
+        .args(["--headless", "--args", "--objc-terminate-probe"])
+        .output()?;
+    let stderr = String::from_utf8_lossy(&termination.stderr);
+    assert!(
+        !termination.status.success() && stderr.contains("Guest received fatal signal 6"),
+        "objc_terminate did not terminate through the guest runtime: {stderr}"
+    );
+
+    run_test_app(
+        &tests_dir,
+        "AudioUnitThread",
+        &extra_compile_args,
+        &["--audio-unit-render-thread"],
+    )?;
+
+    let frameworks_dir = tests_dir.join("BundledDylib.app/Frameworks");
+    let library_path = frameworks_dir.join("BundledLibrary.framework/BundledLibrary");
+    std::fs::create_dir_all(library_path.parent().unwrap())?;
+    // -ObjC overrides the .mm extension and forces Objective-C, so replace it
+    // with -ObjC++ for the compiler-generated C++ lifecycle regression.
+    let mut library_compile_args: Vec<_> = extra_compile_args
+        .iter()
+        .copied()
+        .filter(|arg| *arg != "-ObjC")
+        .collect();
+    library_compile_args.extend([
+        "-dynamiclib",
+        "-ObjC++",
+        "-Wl,-install_name,@rpath/BundledLibrary.framework/BundledLibrary",
+    ]);
+    build_object(
+        &tests_dir,
+        &library_path,
+        [tests_dir.join("BundledLibrary_source/BundledLibrary.mm")].iter(),
+        &library_compile_args,
+    )?;
+    let framework_search_arg = format!("-F{}", frameworks_dir.display());
+    let mut bundled_compile_args = extra_compile_args.clone();
+    bundled_compile_args.extend([
+        framework_search_arg.as_str(),
+        "-framework",
+        "BundledLibrary",
+        "-Wl,-rpath,@executable_path/Frameworks",
+    ]);
+    run_test_app(&tests_dir, "BundledDylib", &bundled_compile_args, &[])
 }

@@ -23,12 +23,12 @@
 #![allow(clippy::too_many_arguments)] // It's not our fault!
 
 pub mod accelerate;
+pub mod accounts;
 pub mod address_book;
 pub mod address_book_ui;
-pub mod accounts;
+pub mod assets_library;
 pub mod audio_toolbox;
 pub mod avfoundation;
-pub mod assets_library;
 pub mod captive_network;
 pub mod carbon_core;
 pub mod cf_http_message;
@@ -40,10 +40,12 @@ pub mod core_audio_types;
 pub mod core_bluetooth;
 pub mod core_foundation;
 pub mod core_graphics;
+pub mod core_haptics;
 pub mod core_image;
 pub mod core_location;
 pub mod core_media;
 pub mod core_motion;
+pub mod core_surface;
 pub mod core_telephony;
 pub mod core_text;
 pub mod core_video;
@@ -52,23 +54,37 @@ pub mod game_controller;
 pub mod game_kit;
 pub mod gl_kit;
 pub mod image_io;
+pub mod javascript_core;
 pub mod libbz2;
 pub mod libicucore;
 pub mod libsqlite3;
 pub mod libxml2;
 pub mod map_kit;
 pub mod media_player;
-pub mod metal;
+pub mod media_toolbox;
 pub mod message_ui;
+pub mod metal;
+pub mod metric_kit;
 pub mod mobile_core_services;
+pub mod mopub;
 pub mod openal;
 pub mod opengles;
+pub mod photos;
+pub mod quick_look;
+pub mod replay_kit;
 pub mod security;
 pub mod social;
+pub mod contacts;
+pub mod pass_kit;
+pub mod safari_services;
 pub mod store_kit;
 pub mod system_configuration;
 pub mod tw_tweet_compose_view_controller;
 pub mod uikit;
+pub mod video_toolbox;
+pub mod watch_connectivity;
+pub mod web_kit;
+pub mod xsapitcui;
 
 /// Container for state of various child modules
 #[derive(Default)]
@@ -77,13 +93,17 @@ pub struct State {
     avfoundation: avfoundation::State,
     core_animation: core_animation::State,
     core_foundation: core_foundation::State,
+    core_surface: core_surface::State,
     foundation: foundation::State,
     pub game_kit: game_kit::State,
     pub store_kit: store_kit::State,
     media_player: media_player::State,
+    pub media_toolbox: media_toolbox::State,
     openal: openal::State,
     opengles: opengles::State,
+    replay_kit: replay_kit::State,
     uikit: uikit::State,
+    watch_connectivity: watch_connectivity::State,
 }
 
 /// Container for thread local state of various child modules

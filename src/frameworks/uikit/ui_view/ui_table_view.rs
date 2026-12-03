@@ -6,6 +6,7 @@
 //! `UITableView`, `UITableViewCell`.
 
 use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
+use crate::frameworks::foundation::ns_string::get_static_str;
 use crate::frameworks::foundation::{NSInteger, NSUInteger};
 use crate::frameworks::uikit::ui_view;
 use crate::frameworks::uikit::ui_view::ui_scroll_view::UIScrollViewHostObject;
@@ -73,6 +74,12 @@ pub struct UITableViewHostObject {
     /// has no automatic layout pass, so we trigger that reload ourselves the
     /// first time the table has both a data source and a non-zero size.
     auto_reloaded: bool,
+    /// Whether the table has had its first `layoutSubviews`. UIKit's initial
+    /// load happens then, after the owning view controller's `-viewDidLoad`
+    /// has prepared the data, so the table is reloaded again at that point.
+    laid_out: bool,
+    /// `UITableView.allowsSelectionDuringEditing` (default: false).
+    allows_selection_during_editing: bool,
 }
 impl Default for UITableViewHostObject {
     fn default() -> Self {
@@ -90,6 +97,8 @@ impl Default for UITableViewHostObject {
             table_header_view: nil,
             table_footer_view: nil,
             auto_reloaded: false,
+            laid_out: false,
+            allows_selection_during_editing: false,
         }
     }
 }
@@ -110,7 +119,9 @@ fn maybe_auto_reload(env: &mut crate::Environment, this: id) {
     if bw <= 0.0 || bh <= 0.0 {
         return;
     }
-    env.objc.borrow_mut::<UITableViewHostObject>(this).auto_reloaded = true;
+    env.objc
+        .borrow_mut::<UITableViewHostObject>(this)
+        .auto_reloaded = true;
     () = msg![env; this reloadData];
 }
 
@@ -138,7 +149,10 @@ fn clear_cells(env: &mut crate::Environment, this: id, remove_subviews: bool) {
 fn make_rect(x: f32, y: f32, w: f32, h: f32) -> CGRect {
     CGRect {
         origin: CGPoint { x, y },
-        size: CGSize { width: w, height: h },
+        size: CGSize {
+            width: w,
+            height: h,
+        },
     }
 }
 
@@ -189,7 +203,10 @@ fn layout_cell_contents(env: &mut crate::Environment, this: id) {
 /// `UIImageView`) with a transparent background so the cell shows through,
 /// add it to the content view, and store it in `slot`.
 fn ensure_cell_subview(env: &mut crate::Environment, this: id, class_name: &str) -> id {
-    let content_view = env.objc.borrow::<UITableViewCellHostObject>(this).content_view;
+    let content_view = env
+        .objc
+        .borrow::<UITableViewCellHostObject>(this)
+        .content_view;
     let class = env.objc.get_known_class(class_name, &mut env.mem);
     let view: id = msg![env; class alloc];
     let view: id = msg![env; view init];
@@ -261,18 +278,45 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)initWithCoder:(id)coder {
     let this: id = msg_super![env; this initWithCoder:coder];
-    // При загрузке из NIB contentView обычно уже внутри (как под-вьюха).
-    // Мы можем просто инициализировать поле, если NIB его создал,
-    // но для безопасности создадим пустой, если его нет.
-    let frame = <CGRect as Default>::default();
-
-    // Исправлено здесь: убран get_known_class и переменная, имя класса передано
-    // напрямую
-    let content_view: id = msg_class![env; UITableViewCellContentView alloc];
-    let content_view: id = msg![env; content_view initWithFrame:frame];
-
-    () = msg![env; this addSubview:content_view];
+    // Custom nib cells already contain their content view and controls.
+    // Adding an empty replacement on top intercepts touches to that content.
+    // https://developer.apple.com/library/archive/documentation/UserExperience/Conceptual/TableView_iPhone/TableViewCells/TableViewCells.html
+    let key = get_static_str(env, "UIContentView");
+    let mut content_view: id = msg![env; coder decodeObjectForKey:key];
+    if content_view == nil {
+        let content_class = env.objc.get_known_class("UITableViewCellContentView", &mut env.mem);
+        let subviews = env.objc.borrow::<ui_view::UIViewHostObject>(this).subviews.clone();
+        for subview in subviews {
+            if msg![env; subview isKindOfClass:content_class] {
+                content_view = subview;
+                break;
+            }
+        }
+    }
+    if content_view != nil {
+        retain(env, content_view);
+    } else {
+        let bounds: CGRect = msg![env; this bounds];
+        content_view = msg_class![env; UITableViewCellContentView alloc];
+        content_view = msg![env; content_view initWithFrame:bounds];
+    }
+    let parent: id = msg![env; content_view superview];
+    if parent != this {
+        () = msg![env; this addSubview:content_view];
+    }
     env.objc.borrow_mut::<UITableViewCellHostObject>(this).content_view = content_view;
+
+    for (name, slot) in [("UITextLabel", 0), ("UIDetailTextLabel", 1), ("UIImageView", 2)] {
+        let key = get_static_str(env, name);
+        let view: id = msg![env; coder decodeObjectForKey:key];
+        retain(env, view);
+        let host = env.objc.borrow_mut::<UITableViewCellHostObject>(this);
+        match slot {
+            0 => host.text_label = view,
+            1 => host.detail_text_label = view,
+            _ => host.image_view = view,
+        }
+    }
     this
 }
 
@@ -310,6 +354,92 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow_mut::<UITableViewCellHostObject>(this).detail_text_label = label;
     layout_cell_contents(env, this);
     label
+}
+
+// ---- Deprecated iOS 2.x cell text/image API (replaced by textLabel / imageView
+// in iOS 3.0). Forwarded to the default subviews. ----
+
+- (id)text {
+    let label = env.objc.borrow::<UITableViewCellHostObject>(this).text_label;
+    if label == nil { return nil; }
+    msg![env; label text]
+}
+- (())setText:(id)text {
+    let label: id = msg![env; this textLabel];
+    () = msg![env; label setText:text];
+}
+
+- (id)font {
+    let label = env.objc.borrow::<UITableViewCellHostObject>(this).text_label;
+    if label == nil { return nil; }
+    msg![env; label font]
+}
+- (())setFont:(id)font {
+    let label: id = msg![env; this textLabel];
+    () = msg![env; label setFont:font];
+}
+
+- (id)textColor {
+    let label = env.objc.borrow::<UITableViewCellHostObject>(this).text_label;
+    if label == nil { return nil; }
+    msg![env; label textColor]
+}
+- (())setTextColor:(id)color {
+    let label: id = msg![env; this textLabel];
+    () = msg![env; label setTextColor:color];
+}
+
+// Old name for UILabel's highlightedTextColor.
+- (id)selectedTextColor {
+    let label = env.objc.borrow::<UITableViewCellHostObject>(this).text_label;
+    if label == nil { return nil; }
+    msg![env; label highlightedTextColor]
+}
+- (())setSelectedTextColor:(id)color {
+    let label: id = msg![env; this textLabel];
+    () = msg![env; label setHighlightedTextColor:color];
+}
+
+- (i32)textAlignment {
+    let label = env.objc.borrow::<UITableViewCellHostObject>(this).text_label;
+    if label == nil { return 0; } // UITextAlignmentLeft
+    msg![env; label textAlignment]
+}
+- (())setTextAlignment:(i32)alignment {
+    let label: id = msg![env; this textLabel];
+    () = msg![env; label setTextAlignment:alignment];
+}
+
+- (i32)lineBreakMode {
+    let label = env.objc.borrow::<UITableViewCellHostObject>(this).text_label;
+    if label == nil { return 4; } // UILineBreakModeTailTruncation (UILabel default)
+    msg![env; label lineBreakMode]
+}
+- (())setLineBreakMode:(i32)mode {
+    let label: id = msg![env; this textLabel];
+    () = msg![env; label setLineBreakMode:mode];
+}
+
+- (id)image {
+    let iv = env.objc.borrow::<UITableViewCellHostObject>(this).image_view;
+    if iv == nil { return nil; }
+    msg![env; iv image]
+}
+- (())setImage:(id)image {
+    let iv: id = msg![env; this imageView];
+    () = msg![env; iv setImage:image];
+    // The text label's x offset depends on whether an image is present.
+    layout_cell_contents(env, this);
+}
+
+- (id)selectedImage {
+    let iv = env.objc.borrow::<UITableViewCellHostObject>(this).image_view;
+    if iv == nil { return nil; }
+    msg![env; iv highlightedImage]
+}
+- (())setSelectedImage:(id)image {
+    let iv: id = msg![env; this imageView];
+    () = msg![env; iv setHighlightedImage:image];
 }
 
 - (id)imageView {
@@ -401,6 +531,38 @@ pub const CLASSES: ClassExports = objc_classes! {
     msg_super![env; this initWithFrame:frame]
 }
 
+- (id)initWithCoder:(id)coder {
+    let this: id = msg_super![env; this initWithCoder:coder];
+    let row_height_key = get_static_str(env, "UIRowHeight");
+    let has_row_height: bool = msg![env; coder containsValueForKey:row_height_key];
+    if has_row_height {
+        let row_height: f32 = msg![env; coder decodeFloatForKey:row_height_key];
+        if row_height > 0.0 {
+            env.objc.borrow_mut::<UITableViewHostObject>(this).row_height = row_height;
+        }
+    }
+    let separator_style_key = get_static_str(env, "UISeparatorStyle");
+    let has_separator_style: bool = msg![env; coder containsValueForKey:separator_style_key];
+    if has_separator_style {
+        let separator_style: NSInteger = msg![env; coder decodeIntegerForKey:separator_style_key];
+        env.objc.borrow_mut::<UITableViewHostObject>(this).separator_style = separator_style;
+    }
+    this
+}
+
+- (())layoutSubviews {
+    () = msg_super![env; this layoutSubviews];
+    let (laid_out, data_source) = {
+        let host = env.objc.borrow::<UITableViewHostObject>(this);
+        (host.laid_out, host.data_source)
+    };
+    if !laid_out && data_source != nil {
+        env.objc.borrow_mut::<UITableViewHostObject>(this).laid_out = true;
+        env.objc.borrow_mut::<UITableViewHostObject>(this).auto_reloaded = true;
+        () = msg![env; this reloadData];
+    }
+}
+
 - (())dealloc {
     clear_cells(env, this, false);
     let header = env.objc.borrow::<UITableViewHostObject>(this).table_header_view;
@@ -486,6 +648,16 @@ pub const CLASSES: ClassExports = objc_classes! {
     let mut new_cells: Vec<id> = Vec::new();
     let mut new_paths: Vec<id> = Vec::new();
 
+    // Rows can have individual heights (-tableView:heightForRowAtIndexPath:).
+    let delegate = env.objc.borrow::<UITableViewHostObject>(this).table_delegate;
+    let delegate_has_row_heights = delegate != nil && {
+        let sel = env.objc.lookup_selector("tableView:heightForRowAtIndexPath:");
+        match sel {
+            Some(sel) => msg![env; delegate respondsToSelector:sel],
+            None => false,
+        }
+    };
+
     for section in 0..num_sections {
         let row_count: NSInteger = msg![env; data_source
             tableView:this
@@ -505,14 +677,19 @@ pub const CLASSES: ClassExports = objc_classes! {
             }
             retain(env, cell);
 
+            let this_row_height: f32 = if delegate_has_row_heights {
+                msg![env; delegate tableView:this heightForRowAtIndexPath:index_path]
+            } else {
+                row_height
+            };
             let frame = CGRect {
                 origin: CGPoint { x: 0.0, y },
-                size: CGSize { width, height: row_height },
+                size: CGSize { width, height: this_row_height },
             };
             () = msg![env; cell setFrame:frame];
             () = msg![env; this addSubview:cell];
 
-            y += row_height;
+            y += this_row_height;
             new_cells.push(cell);
             new_paths.push(index_path);
         }
@@ -596,6 +773,16 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (bool)isEditing { false }
 - (())setAllowsSelection:(bool)_allows {}
 - (bool)allowsSelection { true }
+- (())setAllowsSelectionDuringEditing:(bool)allows {
+    env.objc
+        .borrow_mut::<UITableViewHostObject>(this)
+        .allows_selection_during_editing = allows;
+}
+- (bool)allowsSelectionDuringEditing {
+    env.objc
+        .borrow::<UITableViewHostObject>(this)
+        .allows_selection_during_editing
+}
 - (())setAllowsMultipleSelection:(bool)_allows {}
 - (())setRowHeight:(f32)height {
     env.objc.borrow_mut::<UITableViewHostObject>(this).row_height = height;

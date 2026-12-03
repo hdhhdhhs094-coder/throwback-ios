@@ -17,14 +17,18 @@
 //! - Apple's [Memory Management Programming Guide for Core Foundation](https://developer.apple.com/library/archive/documentation/CoreFoundation/Conceptual/CFMemoryMgmt/CFMemoryMgmt.html)
 
 pub mod cf_allocator;
+pub mod cf_attributed_string;
 pub mod cf_array;
 pub mod cf_binary_heap;
 pub mod cf_bundle;
 pub mod cf_data;
 pub mod cf_dictionary;
 pub mod cf_error;
+pub mod cf_file_descriptor;
 pub mod cf_host;
+pub mod cf_net_service;
 pub mod cf_locale;
+pub mod cf_notification_center;
 pub mod cf_number;
 pub mod cf_preferences;
 pub mod cf_run_loop;
@@ -42,9 +46,12 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
     path: "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
     aliases: &[],
     class_exports: &[
+        cf_binary_heap::CLASSES,
         cf_run_loop_timer::CLASSES, // Special internal classes.
+        cf_file_descriptor::CLASSES,
         cf_run_loop::CLASSES,
         cf_host::CLASSES,
+        cf_net_service::CLASSES,
         cf_stream::CLASSES,
         cf_uuid::CLASSES,
     ],
@@ -66,14 +73,18 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
     function_exports: &[
         FUNCTIONS,
         cf_allocator::FUNCTIONS,
+        cf_attributed_string::FUNCTIONS,
         cf_array::FUNCTIONS,
         cf_dictionary::FUNCTIONS,
         cf_error::FUNCTIONS,
+        cf_file_descriptor::FUNCTIONS,
         cf_bundle::FUNCTIONS,
         cf_socket::FUNCTIONS,
         cf_data::FUNCTIONS,
         cf_host::FUNCTIONS,
+        cf_net_service::FUNCTIONS,
         cf_locale::FUNCTIONS,
+        cf_notification_center::FUNCTIONS,
         cf_number::FUNCTIONS,
         cf_preferences::FUNCTIONS,
         cf_run_loop::FUNCTIONS,

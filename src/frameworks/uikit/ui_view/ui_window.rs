@@ -24,7 +24,9 @@ use crate::frameworks::uikit::ui_device::{
     UIDeviceOrientationLandscapeLeft, UIDeviceOrientationLandscapeRight,
     UIDeviceOrientationPortraitUpsideDown,
 };
-use crate::objc::{id, msg, msg_class, msg_super, nil, objc_classes, release, retain, ClassExports};
+use crate::objc::{
+    id, msg, msg_class, msg_super, nil, objc_classes, release, retain, ClassExports,
+};
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -46,6 +48,23 @@ pub struct State {
     pub root_view_controllers: HashMap<id, id>,
 }
 
+/// A fullscreen window must cover the native screen before UIKit rotates its
+/// root view. Older engines can initially supply the interface-oriented size.
+/// Keep smaller or offset windows in the coordinate space the app requested.
+fn window_frame_before_autorotation(frame: CGRect, screen: CGRect) -> CGRect {
+    let close = |a: f32, b: f32| (a - b).abs() < 0.01;
+    if screen.size.width < screen.size.height
+        && close(frame.origin.x, screen.origin.x)
+        && close(frame.origin.y, screen.origin.y)
+        && close(frame.size.width, screen.size.height)
+        && close(frame.size.height, screen.size.width)
+    {
+        screen
+    } else {
+        frame
+    }
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -53,6 +72,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 @implementation UIWindow: UIView
 
 // TODO: more?
+
+// UIApplication calls this before delivering touches to views, allowing
+// subclasses to inspect or intercept the event by overriding sendEvent:.
+// https://developer.apple.com/documentation/uikit/uiwindow/sendevent(_:)
+- (())sendEvent:(id)event {
+    crate::frameworks::uikit::ui_touch::send_event_to_views(env, this, event);
+}
 
 // UIWindow levels are only relevant when multiple windows overlap. The
 // compositor already draws windows in insertion order, so retain the value
@@ -138,8 +164,12 @@ pub const CLASSES: ClassExports = objc_classes! {
         release(env, root_vc);
     }
     let list = &mut env.framework_state.uikit.ui_view.ui_window.windows;
-    let idx = list.iter().position(|&w| w == this).unwrap();
-    list.remove(idx);
+    // A window may be deallocated without ever being registered (e.g.
+    // `[[UIWindow alloc] init]`, which skips both designated initializers).
+    // Never panic on guest-driven paths.
+    if let Some(idx) = list.iter().position(|&w| w == this) {
+        list.remove(idx);
+    }
     log_dbg!(
         "Deallocating window {:?}. New list of all windows: {:?}",
         this,
@@ -194,16 +224,33 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())setHidden:(bool)is_hidden {
     () = msg_super![env; this setHidden:is_hidden];
 
-    // TODO: post UIWindowDidBecomeVisibleNotification,
-    //            UIWindowDidBecomeHiddenNotification
+    let notif_name = ns_string::get_static_str(
+        env,
+        if is_hidden {
+            UIWindowDidBecomeHiddenNotification
+        } else {
+            UIWindowDidBecomeVisibleNotification
+        },
+    );
+    let center: id = msg_class![env; NSNotificationCenter defaultCenter];
+    () = msg![env; center postNotificationName:notif_name object:this userInfo:nil];
+
     log_dbg!("[(UIWindow*){:?} setHidden:{:?}]", this, is_hidden);
 }
 
 - (())makeKeyWindow {
-    // TODO: post UIWindowDidResignKeyNotification for previous key window
+    let center: id = msg_class![env; NSNotificationCenter defaultCenter];
+
+    if let Some(previous) = env.framework_state.uikit.ui_view.ui_window.key_window {
+        if previous != this {
+            let notif_name =
+                ns_string::get_static_str(env, UIWindowDidResignKeyNotification);
+            () = msg![env; center postNotificationName:notif_name object:previous userInfo:nil];
+        }
+    }
+
     env.framework_state.uikit.ui_view.ui_window.key_window = Some(this);
 
-    let center: id = msg_class![env; NSNotificationCenter defaultCenter];
     let notif_name = ns_string::get_static_str(env, UIWindowDidBecomeKeyNotification);
     () = msg![env; center postNotificationName:notif_name object:this userInfo:nil];
 }
@@ -213,14 +260,26 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())makeKeyAndVisible {
-    // TODO: We don't currently have send any non-touch events to windows,
-    // so there's no meaning in it yet.
+    // MakeKeyVisibleFix (from XaViewDnK fork): some engines (e.g. Asphalt 8's
+    // Jet) create the window with a zero frame and only size it via
+    // `makeKeyAndVisible`. Without this, the window stays 0x0 and every
+    // layer composite is empty => black screen.
+    let screen: id = msg_class![env; UIScreen mainScreen];
+    let bounds: CGRect = msg![env; screen bounds];
+    let frame: CGRect = msg![env; this frame];
+    if frame.size.width <= 0.0 || frame.size.height <= 0.0 {
+        log!("Fixing empty window frame to {:?}", bounds);
+        () = msg![env; this setFrame:bounds];
+    }
 
-    // FIXME: This should also bump the window to the top of the list.
+    // Bump the window to the top of the touch list (was a FIXME upstream).
+    let list = &mut env.framework_state.uikit.ui_view.ui_window.windows;
+    if let Some(idx) = list.iter().position(|&w| w == this) {
+        let w = list.remove(idx);
+        list.push(w);
+    }
 
     () = msg![env; this makeKeyWindow];
-
-    // TODO: post UIWindowDidBecomeVisibleNotification
     () = msg![env; this setHidden:false];
 }
 
@@ -384,18 +443,47 @@ pub const CLASSES: ClassExports = objc_classes! {
     //        three places (user/default options, setStatusBarOrientation: etc,
     //        Info.plist UIInterfaceOrientation etc). It's not clear if these
     //        are really equivalent and should all trigger autorotation.
-    if let Some(orientation) = match env.window.as_ref().unwrap().current_rotation() {
+    // `env.window` is `None` in headless mode; skip autorotation instead of
+    // unwrapping (which would panic the host).
+    let rotation = env.window.as_ref()
+        .filter(|_| !env.options.manual_ui_rotation)
+        .map(|window| window.current_rotation());
+    if let Some(orientation) = rotation.and_then(|rotation| match rotation {
         crate::window::DeviceOrientation::LandscapeLeft => Some(UIDeviceOrientationLandscapeLeft),
         crate::window::DeviceOrientation::LandscapeRight => Some(UIDeviceOrientationLandscapeRight),
-        crate::window::DeviceOrientation::PortraitUpsideDown => Some(UIDeviceOrientationPortraitUpsideDown),
+        crate::window::DeviceOrientation::PortraitUpsideDown => {
+            Some(UIDeviceOrientationPortraitUpsideDown)
+        }
         // Portrait is the default so we don't do anything here.
         crate::window::DeviceOrientation::Portrait => None,
-    } {
+    }) {
         // (UIInterfaceOrientation and UIDeviceOrientation are compatible enums,
         //  here we use whichever is clearer contextually.)
         let should = msg![env; vc shouldAutorotateToInterfaceOrientation:orientation];
         log_dbg!("[{:?} shouldAutorotateToInterfaceOrientation:{:?}] => {:?}", vc, orientation, should);
-        if should {
+        if should
+            && crate::env_flag_cached!("TOUCHHLE_LANDSCAPE_UISCREEN_BOUNDS")
+            && env.options.present_rotate == Some(0)
+        {
+            // The app is set up to report the *interface-oriented* screen size
+            // (landscape UIScreen.bounds) and its presentation is not rotated
+            // (`--present-rotate=0`), so the app builds its whole view
+            // hierarchy in the orientation it draws in and there is nothing to
+            // rotate: its window already has the landscape size, its views are
+            // laid out from UIScreen.bounds in that same space, and the
+            // renderbuffer matches.
+            //
+            // Rotating here anyway is what broke Asphalt Xtreme's hit-testing:
+            // the transform (plus the frame the rotation re-applies) swapped
+            // the root view's bounds to portrait while the app kept laying its
+            // UI out for 480x320, so every tap was converted into a rotated
+            // 320x480 space and landed on the wrong control.
+            log!(
+                "TOUCHHLE_LANDSCAPE_UISCREEN_BOUNDS=1 with --present-rotate=0: \
+                 interface is already upright, skipping autorotation of view {:?}.",
+                view
+            );
+        } else if should {
             log_dbg!("App requested autorotation; applying orientation transform to view {:?}.", view);
             let transform = match orientation {
                 UIInterfaceOrientationLandscapeLeft => CGAffineTransform::make_rotation(-std::f32::consts::FRAC_PI_2),
@@ -416,25 +504,43 @@ pub const CLASSES: ClassExports = objc_classes! {
                 }
             };
 
-            let window_frame: CGRect = msg![env; this frame];
-            log_dbg!("Window frame: {window_frame:?}");
+            let screen: id = msg_class![env; UIScreen mainScreen];
+            let screen_bounds: CGRect = msg![env; screen bounds];
+            let old_window_frame: CGRect = msg![env; this frame];
+            let window_frame = window_frame_before_autorotation(old_window_frame, screen_bounds);
+            if window_frame != old_window_frame {
+                log!(
+                    "UIWindow {:?}: fitting fullscreen window to native screen {:?} before autorotation",
+                    this,
+                    window_frame
+                );
+                () = msg![env; this setFrame:window_frame];
+            }
+            let window_bounds: CGRect = msg![env; this bounds];
             let view_frame: CGRect = msg![env; view frame];
             log_dbg!("Old view frame: {view_frame:?}");
 
             () = msg![env; view setTransform:transform];
+            env.framework_state.uikit.autorotation_transform_applied = true;
 
-            // Re-apply the view's old frame to compensate for the rotation
-            // effectively offseting its center position and changing the size.
-            // FIXME: I have no idea if this is how this should be solved, but
-            //        it works for DMC4 Refrain at least.
-
-            let view_frame: CGRect = msg![env; view frame];
-            log_dbg!("Old view frame after transform: {view_frame:?}");
-
-            () = msg![env; view setFrame:window_frame];
+            // The root view fills the window in local coordinates. Its rotated
+            // bounds must be landscape while the window stays in screen space;
+            // otherwise EAGL allocates a portrait drawable for a landscape app.
+            () = msg![env; view setFrame:window_bounds];
 
             let view_frame: CGRect = msg![env; view frame];
-            log_dbg!("New view frame after re-applying old view frame: {view_frame:?}");
+            log_dbg!("Root view frame after autorotation: {view_frame:?}");
+
+            // The rotation swapped the view's bounds to landscape. UIKit lays
+            // the root view controller's view out again when it rotates, and
+            // apps depend on it: SDL 2's GL view recreates its renderbuffer
+            // from the new layer bounds in -layoutSubviews, and its view
+            // controller reports the new size to the game in
+            // -viewDidLayoutSubviews. Without this, Costume Quest kept a
+            // portrait renderbuffer and squeezed its landscape scene into it.
+            () = msg![env; vc viewWillLayoutSubviews];
+            () = msg![env; view layoutSubviews];
+            () = msg![env; vc viewDidLayoutSubviews];
         }
     }
 }
@@ -476,6 +582,70 @@ pub const CLASSES: ClassExports = objc_classes! {
 @end
 
 };
+
+#[cfg(test)]
+mod autorotation_tests {
+    use super::*;
+    use crate::frameworks::core_graphics::CGSize;
+    use crate::window::DeviceFamily;
+
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> CGRect {
+        CGRect {
+            origin: CGPoint { x, y },
+            size: CGSize { width, height },
+        }
+    }
+
+    #[test]
+    fn fullscreen_windows_use_native_screen_space_for_every_preset() {
+        for family in [
+            DeviceFamily::iPhone,
+            DeviceFamily::iPhone3G,
+            DeviceFamily::iPhone3GS,
+            DeviceFamily::iPhone4,
+            DeviceFamily::iPhone4s,
+            DeviceFamily::iPhone5,
+            DeviceFamily::iPhone5c,
+            DeviceFamily::iPhone6,
+            DeviceFamily::iPad,
+            DeviceFamily::iPad2,
+            DeviceFamily::iPad3,
+            DeviceFamily::iPad4,
+            DeviceFamily::iPad5,
+            DeviceFamily::iPadMini,
+            DeviceFamily::iPadMini2,
+            DeviceFamily::iPadMini3,
+            DeviceFamily::iPodTouch,
+            DeviceFamily::iPodTouch2,
+            DeviceFamily::iPodTouch3,
+            DeviceFamily::iPodTouch4,
+            DeviceFamily::iPodTouch5,
+        ] {
+            let (width, height) = family.portrait_size();
+            let screen = rect(0.0, 0.0, width as f32, height as f32);
+            let landscape = rect(0.0, 0.0, height as f32, width as f32);
+            assert_eq!(window_frame_before_autorotation(landscape, screen), screen);
+            assert_eq!(window_frame_before_autorotation(screen, screen), screen);
+        }
+    }
+
+    #[test]
+    fn preserves_partial_offset_and_interface_space_windows() {
+        let screen = rect(0.0, 0.0, 320.0, 480.0);
+        for frame in [
+            rect(0.0, 0.0, 200.0, 160.0),
+            rect(10.0, 20.0, 480.0, 320.0),
+            rect(0.0, 0.0, 480.0, 300.0),
+        ] {
+            assert_eq!(window_frame_before_autorotation(frame, screen), frame);
+        }
+        let interface_screen = rect(0.0, 0.0, 480.0, 320.0);
+        assert_eq!(
+            window_frame_before_autorotation(screen, interface_screen),
+            screen
+        );
+    }
+}
 
 /// Window life-cycle notifications.
 ///

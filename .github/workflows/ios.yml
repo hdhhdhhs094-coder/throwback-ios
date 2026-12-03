@@ -1,7 +1,7 @@
 name: Build iOS app
 
-# Builds Throwback with both emulator cores (HyperHLE from this repository and
-# touchHLE 0.2.3) and uploads the unsigned and TrollStore IPAs.
+# Builds Throwback (the HyperHLE-Reborn core in the Applesauce-based iOS app)
+# and uploads the unsigned and TrollStore IPAs.
 
 on:
   push:
@@ -14,25 +14,44 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # touchHLE 0.2.3 packaged as an iOS core dylib.
-  TOUCHHLE_CORE_URL: https://github.com/johnny901901901/touchHLE.git
-  TOUCHHLE_CORE_BRANCH: ios-core-dylib
 
 jobs:
   build-ios:
-    runs-on: macos-15
-    timeout-minutes: 120
+    runs-on: macos-latest
+    timeout-minutes: 150
     steps:
       - name: Check out Throwback
         uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: Check out the touchHLE core
+      - name: Select the newest Xcode
         run: |
-          git clone --depth 1 --branch "$TOUCHHLE_CORE_BRANCH" \
-            --recurse-submodules --shallow-submodules \
-            "$TOUCHHLE_CORE_URL" "$RUNNER_TEMP/touchHLE"
+          set -eu
+          xcode=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$xcode" ]; then
+            sudo xcode-select -s "$xcode/Contents/Developer"
+          fi
+          echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
+          xcodebuild -version
+
+      - name: Install tools
+        run: |
+          brew install ninja ldid
+          rustup target add aarch64-apple-ios
+
+      # Fails in a minute on a Swift mistake instead of after the long Rust build.
+      - name: Type-check the app's Swift code
+        run: |
+          xcrun --sdk iphoneos swiftc -typecheck -target arm64-apple-ios15.0 \
+            -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -import-objc-header platform/ios/Sources/TouchHLEHost-Bridging-Header.h \
+            platform/ios/Sources/*.swift
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> build/rust-ios-native"
 
       - name: Cache Boost
         id: cache-boost
@@ -49,46 +68,34 @@ jobs:
           tar xzf boost_1_81_0.tar.gz -C vendor
           mv vendor/boost_1_81_0 vendor/boost
 
-      - name: Install tools
-        run: |
-          brew install ninja ldid
-          rustup target add aarch64-apple-ios
-
-      - name: Cache Rust builds
-        uses: actions/cache@v4
+      - name: Set up CMake
+        uses: lukka/get-cmake@latest
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            build/rust-ios-native
-            ${{ runner.temp }}/touchHLE/build/rust-ios-native
-          key: rust-ios-${{ hashFiles('Cargo.lock', 'platform/ios/rust-entry/Cargo.toml') }}
-          restore-keys: rust-ios-
+          cmakeVersion: "~3.29.0"
 
       - name: Build SDL2
         run: sh platform/ios/scripts/build-sdl-shared.sh iphoneos
 
-      - name: Build cores and app
-        run: |
-          TOUCHHLE_CORE_REPO="$RUNNER_TEMP/touchHLE" \
-            sh platform/ios/scripts/build-host.sh iphoneos Release
+      - name: Build the core and the app
+        run: sh platform/ios/scripts/build-host.sh iphoneos Release
 
-      - name: Package IPAs
+      - name: Package the IPAs
         run: |
-          sh platform/ios/scripts/package-ipa.sh "$PWD/dist/Throwback-unsigned.ipa"
-          sh platform/ios/scripts/package-ipa.sh --trollstore "$PWD/dist/Throwback-trollstore.ipa"
+          set -eu
+          sh platform/ios/scripts/package-ipa.sh
+          sh platform/ios/scripts/package-ipa.sh --trollstore
+          mv dist/HyperHLE-iOS-unsigned.ipa dist/Throwback-unsigned.ipa
+          mv dist/HyperHLE-iOS-trollstore.ipa dist/Throwback-trollstore.ipa
           ls -la dist
 
-      - name: Upload unsigned IPA
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: Throwback-unsigned
           path: dist/Throwback-unsigned.ipa
           if-no-files-found: error
           compression-level: 0
 
-      - name: Upload TrollStore IPA
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: Throwback-trollstore
           path: dist/Throwback-trollstore.ipa

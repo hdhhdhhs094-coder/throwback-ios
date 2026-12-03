@@ -11,12 +11,361 @@
 
 use crate::window::{GLContext, Window};
 
+use super::gles11_raw as gles11;
 use super::gles11_raw::types::*;
+
+macro_rules! log_unimplemented_gles_once {
+    ($gles:expr, $($message:tt)+) => {{
+        static LOG_ONCE: std::sync::Once = std::sync::Once::new();
+        let profile = ($gles).diagnostic_profile();
+        LOG_ONCE.call_once(|| {
+            log!(
+                "Call to unimplemented GLES API on {}: {}",
+                profile,
+                format_args!($($message)+)
+            );
+        });
+    }};
+}
+
+macro_rules! gles_unimplemented {
+    ($gles:expr, $($message:tt)+) => {{
+        log_unimplemented_gles_once!($gles, $($message)+);
+        unimplemented!($($message)+)
+    }};
+}
+
+std::thread_local! {
+    static GUEST_GLES_CALL_DEPTH: std::cell::Cell<usize> = std::cell::Cell::new(0);
+}
+
+pub(crate) struct GuestGlesCallGuard {
+    _private: (),
+}
+
+impl GuestGlesCallGuard {
+    pub(crate) fn enter() -> Self {
+        GUEST_GLES_CALL_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        Self { _private: () }
+    }
+}
+
+impl Drop for GuestGlesCallGuard {
+    fn drop(&mut self) {
+        GUEST_GLES_CALL_DEPTH.with(|depth| {
+            debug_assert_ne!(depth.get(), 0);
+            depth.set(depth.get() - 1);
+        });
+    }
+}
+
+pub(super) fn guest_gles_call_active() -> bool {
+    GUEST_GLES_CALL_DEPTH.with(|depth| depth.get() != 0)
+}
+
+pub(super) fn log_unimplemented_gles_function(function: &'static str, profile: &'static str) {
+    log!(
+        "Call to unimplemented GLES function {} on {} [this log will only be shown once]",
+        function,
+        profile
+    );
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! log_unimplemented_gles_guest_call {
+    ($gles:expr, $function:literal) => {{
+        if $crate::gles::gles_generic::guest_gles_call_active() {
+            static LOG_ONCE: std::sync::Once = std::sync::Once::new();
+            let profile = ($gles).diagnostic_profile();
+            LOG_ONCE.call_once(|| {
+                $crate::gles::gles_generic::log_unimplemented_gles_function($function, profile);
+            });
+        }
+    }};
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! impl_unsupported_gles1_methods {
+    () => {
+        unsafe fn Fogf(&mut self, _pname: GLenum, _param: GLfloat) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glFogf");
+        }
+        unsafe fn Fogx(&mut self, _pname: GLenum, _param: GLfixed) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glFogx");
+        }
+        unsafe fn Fogfv(&mut self, _pname: GLenum, _params: *const GLfloat) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glFogfv");
+        }
+        unsafe fn Fogxv(&mut self, _pname: GLenum, _params: *const GLfixed) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glFogxv");
+        }
+        unsafe fn Lightf(&mut self, _light: GLenum, _pname: GLenum, _param: GLfloat) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glLightf");
+        }
+        unsafe fn Lightx(&mut self, _light: GLenum, _pname: GLenum, _param: GLfixed) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glLightx");
+        }
+        unsafe fn Lightfv(&mut self, _light: GLenum, _pname: GLenum, _params: *const GLfloat) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glLightfv");
+        }
+        unsafe fn Lightxv(&mut self, _light: GLenum, _pname: GLenum, _params: *const GLfixed) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glLightxv");
+        }
+        unsafe fn LightModelf(&mut self, _pname: GLenum, _param: GLfloat) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glLightModelf");
+        }
+        unsafe fn LightModelx(&mut self, _pname: GLenum, _param: GLfixed) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glLightModelx");
+        }
+        unsafe fn LightModelfv(&mut self, _pname: GLenum, _params: *const GLfloat) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glLightModelfv");
+        }
+        unsafe fn LightModelxv(&mut self, _pname: GLenum, _params: *const GLfixed) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glLightModelxv");
+        }
+        unsafe fn Materialf(&mut self, _face: GLenum, _pname: GLenum, _param: GLfloat) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glMaterialf");
+        }
+        unsafe fn Materialx(&mut self, _face: GLenum, _pname: GLenum, _param: GLfixed) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glMaterialx");
+        }
+        unsafe fn Materialfv(&mut self, _face: GLenum, _pname: GLenum, _params: *const GLfloat) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glMaterialfv");
+        }
+        unsafe fn Materialxv(&mut self, _face: GLenum, _pname: GLenum, _params: *const GLfixed) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glMaterialxv");
+        }
+        unsafe fn GetLightfv(&mut self, _light: GLenum, _pname: GLenum, _params: *mut GLfloat) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glGetLightfv");
+        }
+        unsafe fn GetLightxv(&mut self, _light: GLenum, _pname: GLenum, _params: *mut GLfixed) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glGetLightxv");
+        }
+        unsafe fn GetMaterialfv(&mut self, _face: GLenum, _pname: GLenum, _params: *mut GLfloat) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glGetMaterialfv");
+        }
+        unsafe fn GetMaterialxv(&mut self, _face: GLenum, _pname: GLenum, _params: *mut GLfixed) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glGetMaterialxv");
+        }
+        unsafe fn ClientActiveTexture(&mut self, _texture: GLenum) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glClientActiveTexture");
+        }
+        unsafe fn EnableClientState(&mut self, _array: GLenum) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glEnableClientState");
+        }
+        unsafe fn DisableClientState(&mut self, _array: GLenum) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glDisableClientState");
+        }
+        unsafe fn GetTexEnviv(&mut self, _target: GLenum, _pname: GLenum, _params: *mut GLint) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glGetTexEnviv");
+        }
+        unsafe fn GetTexEnvfv(&mut self, _target: GLenum, _pname: GLenum, _params: *mut GLfloat) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glGetTexEnvfv");
+        }
+        unsafe fn GetPointerv(&mut self, _pname: GLenum, _params: *mut *const GLvoid) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glGetPointerv");
+        }
+        unsafe fn AlphaFunc(&mut self, _func: GLenum, _ref_: GLclampf) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glAlphaFunc");
+        }
+        unsafe fn AlphaFuncx(&mut self, _func: GLenum, _ref_: GLclampx) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glAlphaFuncx");
+        }
+        unsafe fn Color4f(&mut self, _r: GLfloat, _g: GLfloat, _b: GLfloat, _a: GLfloat) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glColor4f");
+        }
+        unsafe fn Color4x(&mut self, _r: GLfixed, _g: GLfixed, _b: GLfixed, _a: GLfixed) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glColor4x");
+        }
+        unsafe fn Color4ub(&mut self, _r: GLubyte, _g: GLubyte, _b: GLubyte, _a: GLubyte) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glColor4ub");
+        }
+        unsafe fn ShadeModel(&mut self, _mode: GLenum) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glShadeModel");
+        }
+        unsafe fn LoadIdentity(&mut self) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glLoadIdentity");
+        }
+        unsafe fn LoadMatrixf(&mut self, _m: *const GLfloat) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glLoadMatrixf");
+        }
+        unsafe fn LoadMatrixx(&mut self, _m: *const GLfixed) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glLoadMatrixx");
+        }
+        unsafe fn MultMatrixf(&mut self, _m: *const GLfloat) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glMultMatrixf");
+        }
+        unsafe fn MultMatrixx(&mut self, _m: *const GLfixed) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glMultMatrixx");
+        }
+        unsafe fn PushMatrix(&mut self) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glPushMatrix");
+        }
+        unsafe fn PopMatrix(&mut self) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glPopMatrix");
+        }
+        unsafe fn MatrixMode(&mut self, _mode: GLenum) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glMatrixMode");
+        }
+        unsafe fn Frustumf(
+            &mut self,
+            _left: GLfloat,
+            _right: GLfloat,
+            _bottom: GLfloat,
+            _top: GLfloat,
+            _near: GLfloat,
+            _far: GLfloat,
+        ) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glFrustumf");
+        }
+        unsafe fn Frustumx(
+            &mut self,
+            _left: GLfixed,
+            _right: GLfixed,
+            _bottom: GLfixed,
+            _top: GLfixed,
+            _near: GLfixed,
+            _far: GLfixed,
+        ) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glFrustumx");
+        }
+        unsafe fn Orthof(
+            &mut self,
+            _left: GLfloat,
+            _right: GLfloat,
+            _bottom: GLfloat,
+            _top: GLfloat,
+            _near: GLfloat,
+            _far: GLfloat,
+        ) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glOrthof");
+        }
+        unsafe fn Orthox(
+            &mut self,
+            _left: GLfixed,
+            _right: GLfixed,
+            _bottom: GLfixed,
+            _top: GLfixed,
+            _near: GLfixed,
+            _far: GLfixed,
+        ) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glOrthox");
+        }
+        unsafe fn Rotatef(&mut self, _a: GLfloat, _x: GLfloat, _y: GLfloat, _z: GLfloat) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glRotatef");
+        }
+        unsafe fn Rotatex(&mut self, _a: GLfixed, _x: GLfixed, _y: GLfixed, _z: GLfixed) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glRotatex");
+        }
+        unsafe fn Scalef(&mut self, _x: GLfloat, _y: GLfloat, _z: GLfloat) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glScalef");
+        }
+        unsafe fn Scalex(&mut self, _x: GLfixed, _y: GLfixed, _z: GLfixed) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glScalex");
+        }
+        unsafe fn Translatef(&mut self, _x: GLfloat, _y: GLfloat, _z: GLfloat) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glTranslatef");
+        }
+        unsafe fn Translatex(&mut self, _x: GLfixed, _y: GLfixed, _z: GLfixed) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glTranslatex");
+        }
+        unsafe fn TexEnvf(&mut self, _target: GLenum, _pname: GLenum, _param: GLfloat) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glTexEnvf");
+        }
+        unsafe fn TexEnvx(&mut self, _target: GLenum, _pname: GLenum, _param: GLfixed) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glTexEnvx");
+        }
+        unsafe fn TexEnvi(&mut self, _target: GLenum, _pname: GLenum, _param: GLint) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glTexEnvi");
+        }
+        unsafe fn TexEnvfv(&mut self, _target: GLenum, _pname: GLenum, _params: *const GLfloat) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glTexEnvfv");
+        }
+        unsafe fn TexEnvxv(&mut self, _target: GLenum, _pname: GLenum, _params: *const GLfixed) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glTexEnvxv");
+        }
+        unsafe fn TexEnviv(&mut self, _target: GLenum, _pname: GLenum, _params: *const GLint) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glTexEnviv");
+        }
+        unsafe fn VertexPointer(
+            &mut self,
+            _size: GLint,
+            _type_: GLenum,
+            _stride: GLsizei,
+            _pointer: *const GLvoid,
+        ) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glVertexPointer");
+        }
+        unsafe fn ColorPointer(
+            &mut self,
+            _size: GLint,
+            _type_: GLenum,
+            _stride: GLsizei,
+            _pointer: *const GLvoid,
+        ) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glColorPointer");
+        }
+        unsafe fn NormalPointer(
+            &mut self,
+            _type_: GLenum,
+            _stride: GLsizei,
+            _pointer: *const GLvoid,
+        ) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glNormalPointer");
+        }
+        unsafe fn TexCoordPointer(
+            &mut self,
+            _size: GLint,
+            _type_: GLenum,
+            _stride: GLsizei,
+            _pointer: *const GLvoid,
+        ) {
+            $crate::log_unimplemented_gles_guest_call!(self, "glTexCoordPointer");
+        }
+    };
+}
 
 /// `GLchar` from the ES 2.0 type set. Not defined by the ES 1.1 registry, so
 /// we provide our own alias here for use in the [GLES] trait's ES 2.0 entry
 /// points.
 pub type GLchar = std::os::raw::c_char;
+
+fn tex_storage_2d_parameters(internalformat: GLenum) -> Option<(GLint, GLenum, GLenum)> {
+    let (format, type_) = match internalformat {
+        0x803C => (gles11::ALPHA, gles11::UNSIGNED_BYTE),
+        0x8040 => (gles11::LUMINANCE, gles11::UNSIGNED_BYTE),
+        0x8045 => (gles11::LUMINANCE_ALPHA, gles11::UNSIGNED_BYTE),
+        0x8051 => (gles11::RGB, gles11::UNSIGNED_BYTE),
+        0x8052 => (gles11::RGB, 0x8368),
+        0x8058 => (gles11::RGBA, gles11::UNSIGNED_BYTE),
+        0x8059 => (gles11::RGBA, 0x8368),
+        0x8D62 => (gles11::RGB, gles11::UNSIGNED_SHORT_5_6_5),
+        0x8056 => (gles11::RGBA, gles11::UNSIGNED_SHORT_4_4_4_4),
+        0x8057 => (gles11::RGBA, gles11::UNSIGNED_SHORT_5_5_5_1),
+        0x8814 => (gles11::RGBA, gles11::FLOAT),
+        0x8815 => (gles11::RGB, gles11::FLOAT),
+        0x8816 => (gles11::ALPHA, gles11::FLOAT),
+        0x8818 => (gles11::LUMINANCE, gles11::FLOAT),
+        0x8819 => (gles11::LUMINANCE_ALPHA, gles11::FLOAT),
+        0x881A => (gles11::RGBA, 0x8D61),
+        0x881B => (gles11::RGB, 0x8D61),
+        0x881C => (gles11::ALPHA, 0x8D61),
+        0x881E => (gles11::LUMINANCE, 0x8D61),
+        0x881F => (gles11::LUMINANCE_ALPHA, 0x8D61),
+        0x8229 => (0x1903, gles11::UNSIGNED_BYTE),
+        0x822B => (0x8227, gles11::UNSIGNED_BYTE),
+        0x822D => (0x1903, 0x8D61),
+        0x822E => (0x1903, gles11::FLOAT),
+        0x822F => (0x8227, 0x8D61),
+        0x8230 => (0x8227, gles11::FLOAT),
+        0x8A51 => (0x8A1F, 0x85BA),
+        0x93A1 => (0x80E1, gles11::UNSIGNED_BYTE),
+        _ => return None,
+    };
+    Some((format as GLint, format, type_))
+}
 
 /// Trait representing an OpenGL ES implementation and context.
 ///
@@ -47,7 +396,7 @@ pub trait GLESContext {
     fn make_current<'gl_ctx, 'win: 'gl_ctx>(
         &'gl_ctx mut self,
         window: &'win mut Window,
-    ) -> Box<dyn GLES + 'gl_ctx>;
+    ) -> crate::gles::CurrentGLES<'gl_ctx>;
 
     /// Make this context (and any underlying context) the active OpenGL
     /// context, without checking if it is the only context. You shouldn't use
@@ -62,7 +411,7 @@ pub trait GLESContext {
         &'gl_ctx mut self,
         make_current_fn: &mut dyn FnMut(&GLContext),
         loader_fn: &mut dyn FnMut(&'static str) -> *const std::ffi::c_void,
-    ) -> Box<dyn GLES + 'gl_ctx>;
+    ) -> crate::gles::CurrentGLES<'gl_ctx>;
 }
 
 /// An active GLES context that can be used.
@@ -79,13 +428,32 @@ pub trait GLES {
     /// Get some string describing the underlying driver. For OpenGL this is
     /// `GL_VENDOR`, `GL_RENDERER` and `GL_VERSION`.
     unsafe fn driver_description(&self) -> String {
-        unimplemented!("driver_description not implemented by this backend")
+        gles_unimplemented!(self, "driver_description not implemented by this backend")
     }
     /// Returns `true` if this backend is a real OpenGL ES 2.0 / 3.0 driver and
     /// therefore does NOT support fixed-function pipeline calls (`MatrixMode`,
     /// `EnableClientState`, `Color4f`, …). Used by `present_renderbuffer` so it
     /// can take a shader-based code path on such backends.
     fn is_es2(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if the host driver natively implements PVRTC compressed
+    /// texture formats (`GL_IMG_texture_compression_pvrtc`). When `false`, the
+    /// guest layer must emulate immutable PVRTC textures from `glTexStorage2D`
+    /// by software-decoding uploads to RGBA (see `glTexStorage2D` and
+    /// `glCompressedTexSubImage2D`). Apps targeting iPhone OS (Gameloft games,
+    /// for example) commonly allocate their texture atlases this way on the
+    /// OpenGL ES 3.0 API, where a driver without PVRTC rejects the
+    /// internalformat with `GL_INVALID_ENUM` and the texture stays black.
+    fn pvrtc_native(&self) -> bool {
+        false
+    }
+    /// Returns `true` when this backend translates the guest fixed-function
+    /// GLES 1.1 API into a shader-based host API. Translators need a more
+    /// conservative presentation path on mobile drivers because switching
+    /// away from the guest framebuffer can discard unresolved tile contents.
+    fn is_translator(&self) -> bool {
         false
     }
     /// Returns `true` if this backend is a real (native) OpenGL ES 1.1 driver,
@@ -99,105 +467,166 @@ pub trait GLES {
     fn is_native_es1(&self) -> bool {
         false
     }
+    /// True only on the GLES1-on-GL2 emulation backend, whose GL2 host context
+    /// supports the client vertex-array queries used by the guard.
+    fn is_gles1_on_gl2(&self) -> bool {
+        false
+    }
+    /// Returns the guest-facing GLES profile for compatibility diagnostics.
+    fn diagnostic_profile(&self) -> &'static str {
+        if self.is_translator() {
+            "OpenGL ES 1.1 translated through OpenGL ES 2.0"
+        } else if self.is_es3() {
+            "OpenGL ES 3.0"
+        } else if self.is_es2() {
+            "OpenGL ES 2.0"
+        } else if self.is_native_es1() {
+            "OpenGL ES 1.1"
+        } else if self.is_gles1_on_gl2() {
+            "OpenGL ES 1.1 emulated on desktop OpenGL 2.1"
+        } else {
+            "unknown GLES profile"
+        }
+    }
+    /// Forward the guest's `glDiscardFramebufferEXT` call to the host driver.
+    ///
+    /// `GL_EXT_discard_framebuffer` is a bandwidth hint: the app promises not
+    /// to rely on the contents of the named attachments until they are
+    /// reloaded. Tile-based mobile GPUs (ARM Mali, Qualcomm Adreno, PowerVR)
+    /// can then skip writing tile memory back to system RAM at the end of the
+    /// frame, which is a measurable fragment-bandwidth win — see the
+    /// "External memory bandwidth" / tile write-back sections of ARM's
+    /// Mali-G57 performance counters reference guide.
+    ///
+    /// `attachments` must already be translated to attachment enums the host
+    /// driver accepts (`GL_COLOR_EXT` / `GL_DEPTH_EXT` / `GL_STENCIL_EXT` or
+    /// the equivalent attachment enums). Returns `true` if the host call was
+    /// made, `false` when the backend has no equivalent (callers treat the
+    /// discard as consumed either way — it is only a hint).
+    unsafe fn DiscardFramebufferEXT(
+        &mut self,
+        _target: GLenum,
+        _num_attachments: GLsizei,
+        _attachments: *const GLenum,
+    ) -> bool {
+        log_unimplemented_gles_once!(
+            self,
+            "glDiscardFramebufferEXT ignored because this backend lacks GL_EXT_discard_framebuffer"
+        );
+        false
+    }
+    /// Whether this backend can forward `glDiscardFramebufferEXT` to the
+    /// host driver (host extension support was detected).
+    fn discard_ext_supported(&self) -> bool {
+        false
+    }
+    /// The current host context can invalidate whole or partial framebuffers.
+    fn supports_framebuffer_invalidation(&self) -> bool {
+        self.is_es3()
+    }
+    /// Whether the host has independent read and draw framebuffer bindings.
+    fn supports_separate_framebuffer_bindings(&self) -> bool {
+        self.is_es3()
+    }
     // Generic state manipulation
     unsafe fn GetError(&mut self) -> GLenum {
-        unimplemented!("GetError not implemented by this backend")
+        gles_unimplemented!(self, "GetError not implemented by this backend")
     }
     unsafe fn Enable(&mut self, _cap: GLenum) {
-        unimplemented!("Enable not implemented by this backend")
+        gles_unimplemented!(self, "Enable not implemented by this backend")
     }
     unsafe fn IsEnabled(&mut self, _cap: GLenum) -> GLboolean {
-        unimplemented!("IsEnabled not implemented by this backend")
+        gles_unimplemented!(self, "IsEnabled not implemented by this backend")
     }
     unsafe fn Disable(&mut self, _cap: GLenum) {
-        unimplemented!("Disable not implemented by this backend")
+        gles_unimplemented!(self, "Disable not implemented by this backend")
     }
     unsafe fn ClientActiveTexture(&mut self, _texture: GLenum) {
-        unimplemented!("ClientActiveTexture not implemented by this backend")
+        gles_unimplemented!(self, "ClientActiveTexture not implemented by this backend")
     }
     unsafe fn EnableClientState(&mut self, _array: GLenum) {
-        unimplemented!("EnableClientState not implemented by this backend")
+        gles_unimplemented!(self, "EnableClientState not implemented by this backend")
     }
     unsafe fn DisableClientState(&mut self, _array: GLenum) {
-        unimplemented!("DisableClientState not implemented by this backend")
+        gles_unimplemented!(self, "DisableClientState not implemented by this backend")
     }
     unsafe fn GetBooleanv(&mut self, _pname: GLenum, _params: *mut GLboolean) {
-        unimplemented!("GetBooleanv not implemented by this backend")
+        gles_unimplemented!(self, "GetBooleanv not implemented by this backend")
     }
     unsafe fn GetFloatv(&mut self, _pname: GLenum, _params: *mut GLfloat) {
-        unimplemented!("GetFloatv not implemented by this backend")
+        gles_unimplemented!(self, "GetFloatv not implemented by this backend")
     }
     unsafe fn GetIntegerv(&mut self, _pname: GLenum, _params: *mut GLint) {
-        unimplemented!("GetIntegerv not implemented by this backend")
+        gles_unimplemented!(self, "GetIntegerv not implemented by this backend")
     }
     unsafe fn GetFixedv(&mut self, _pname: GLenum, _params: *mut GLfixed) {
-        unimplemented!("GetFixedv not implemented by this backend")
+        gles_unimplemented!(self, "GetFixedv not implemented by this backend")
     }
     unsafe fn GetTexEnviv(&mut self, _target: GLenum, _pname: GLenum, _params: *mut GLint) {
-        unimplemented!("GetTexEnviv not implemented by this backend")
+        gles_unimplemented!(self, "GetTexEnviv not implemented by this backend")
     }
     unsafe fn GetTexEnvfv(&mut self, _target: GLenum, _pname: GLenum, _params: *mut GLfloat) {
-        unimplemented!("GetTexEnvfv not implemented by this backend")
+        gles_unimplemented!(self, "GetTexEnvfv not implemented by this backend")
     }
     unsafe fn GetTexEnvxv(&mut self, _target: GLenum, _pname: GLenum, _params: *mut GLfixed) {
-        unimplemented!("GetTexEnvxv not implemented by this backend")
+        gles_unimplemented!(self, "GetTexEnvxv not implemented by this backend")
     }
     unsafe fn GetTexParameteriv(&mut self, _target: GLenum, _pname: GLenum, _params: *mut GLint) {
-        unimplemented!("GetTexParameteriv not implemented by this backend")
+        gles_unimplemented!(self, "GetTexParameteriv not implemented by this backend")
     }
     unsafe fn GetTexParameterfv(&mut self, _target: GLenum, _pname: GLenum, _params: *mut GLfloat) {
-        unimplemented!("GetTexParameterfv not implemented by this backend")
+        gles_unimplemented!(self, "GetTexParameterfv not implemented by this backend")
     }
     unsafe fn GetTexParameterxv(&mut self, _target: GLenum, _pname: GLenum, _params: *mut GLfixed) {
-        unimplemented!("GetTexParameterxv not implemented by this backend")
+        gles_unimplemented!(self, "GetTexParameterxv not implemented by this backend")
     }
     unsafe fn GetClipPlanef(&mut self, _plane: GLenum, _equation: *mut GLfloat) {
-        unimplemented!("GetClipPlanef not implemented by this backend")
+        gles_unimplemented!(self, "GetClipPlanef not implemented by this backend")
     }
     unsafe fn GetClipPlanex(&mut self, _plane: GLenum, _equation: *mut GLfixed) {
-        unimplemented!("GetClipPlanex not implemented by this backend")
+        gles_unimplemented!(self, "GetClipPlanex not implemented by this backend")
     }
     unsafe fn GetLightfv(&mut self, _light: GLenum, _pname: GLenum, _params: *mut GLfloat) {
-        unimplemented!("GetLightfv not implemented by this backend")
+        gles_unimplemented!(self, "GetLightfv not implemented by this backend")
     }
     unsafe fn GetLightxv(&mut self, _light: GLenum, _pname: GLenum, _params: *mut GLfixed) {
-        unimplemented!("GetLightxv not implemented by this backend")
+        gles_unimplemented!(self, "GetLightxv not implemented by this backend")
     }
     unsafe fn GetMaterialfv(&mut self, _face: GLenum, _pname: GLenum, _params: *mut GLfloat) {
-        unimplemented!("GetMaterialfv not implemented by this backend")
+        gles_unimplemented!(self, "GetMaterialfv not implemented by this backend")
     }
     unsafe fn GetMaterialxv(&mut self, _face: GLenum, _pname: GLenum, _params: *mut GLfixed) {
-        unimplemented!("GetMaterialxv not implemented by this backend")
+        gles_unimplemented!(self, "GetMaterialxv not implemented by this backend")
     }
     unsafe fn GetPointerv(&mut self, _pname: GLenum, _params: *mut *const GLvoid) {
-        unimplemented!("GetPointerv not implemented by this backend")
+        gles_unimplemented!(self, "GetPointerv not implemented by this backend")
     }
     unsafe fn Hint(&mut self, _target: GLenum, _mode: GLenum) {
-        unimplemented!("Hint not implemented by this backend")
+        gles_unimplemented!(self, "Hint not implemented by this backend")
     }
     unsafe fn Finish(&mut self) {
-        unimplemented!("Finish not implemented by this backend")
+        gles_unimplemented!(self, "Finish not implemented by this backend")
     }
     unsafe fn Flush(&mut self) {
-        unimplemented!("Flush not implemented by this backend")
+        gles_unimplemented!(self, "Flush not implemented by this backend")
     }
     #[allow(dead_code)]
     unsafe fn GetString(&mut self, _name: GLenum) -> *const GLubyte {
-        unimplemented!("GetString not implemented by this backend")
+        gles_unimplemented!(self, "GetString not implemented by this backend")
     }
 
     // Other state manipulation
     unsafe fn AlphaFunc(&mut self, _func: GLenum, _ref_: GLclampf) {
-        unimplemented!("AlphaFunc not implemented by this backend")
+        gles_unimplemented!(self, "AlphaFunc not implemented by this backend")
     }
     unsafe fn AlphaFuncx(&mut self, _func: GLenum, _ref_: GLclampx) {
-        unimplemented!("AlphaFuncx not implemented by this backend")
+        gles_unimplemented!(self, "AlphaFuncx not implemented by this backend")
     }
     unsafe fn BlendFunc(&mut self, _sfactor: GLenum, _dfactor: GLenum) {
-        unimplemented!("BlendFunc not implemented by this backend")
+        gles_unimplemented!(self, "BlendFunc not implemented by this backend")
     }
     unsafe fn BlendEquationOES(&mut self, _mode: GLenum) {
-        unimplemented!("BlendEquationOES not implemented by this backend")
+        gles_unimplemented!(self, "BlendEquationOES not implemented by this backend")
     }
     unsafe fn ColorMask(
         &mut self,
@@ -206,154 +635,112 @@ pub trait GLES {
         _blue: GLboolean,
         _alpha: GLboolean,
     ) {
-        unimplemented!("ColorMask not implemented by this backend")
+        gles_unimplemented!(self, "ColorMask not implemented by this backend")
     }
     unsafe fn ClipPlanef(&mut self, _plane: GLenum, _equation: *const GLfloat) {
-        unimplemented!("ClipPlanef not implemented by this backend")
+        gles_unimplemented!(self, "ClipPlanef not implemented by this backend")
     }
     unsafe fn ClipPlanex(&mut self, _plane: GLenum, _equation: *const GLfixed) {
-        unimplemented!("ClipPlanex not implemented by this backend")
+        gles_unimplemented!(self, "ClipPlanex not implemented by this backend")
     }
     unsafe fn CullFace(&mut self, _mode: GLenum) {
-        unimplemented!("CullFace not implemented by this backend")
+        gles_unimplemented!(self, "CullFace not implemented by this backend")
     }
     unsafe fn DepthFunc(&mut self, _func: GLenum) {
-        unimplemented!("DepthFunc not implemented by this backend")
+        gles_unimplemented!(self, "DepthFunc not implemented by this backend")
     }
     unsafe fn DepthMask(&mut self, _flag: GLboolean) {
-        unimplemented!("DepthMask not implemented by this backend")
+        gles_unimplemented!(self, "DepthMask not implemented by this backend")
     }
     unsafe fn DepthRangef(&mut self, _near: GLclampf, _far: GLclampf) {
-        unimplemented!("DepthRangef not implemented by this backend")
+        gles_unimplemented!(self, "DepthRangef not implemented by this backend")
     }
     unsafe fn DepthRangex(&mut self, _near: GLclampx, _far: GLclampx) {
-        unimplemented!("DepthRangex not implemented by this backend")
+        gles_unimplemented!(self, "DepthRangex not implemented by this backend")
     }
     unsafe fn FrontFace(&mut self, _mode: GLenum) {
-        unimplemented!("FrontFace not implemented by this backend")
+        gles_unimplemented!(self, "FrontFace not implemented by this backend")
     }
     unsafe fn PolygonOffset(&mut self, _factor: GLfloat, _units: GLfloat) {
-        unimplemented!("PolygonOffset not implemented by this backend")
+        gles_unimplemented!(self, "PolygonOffset not implemented by this backend")
     }
     unsafe fn PolygonOffsetx(&mut self, _factor: GLfixed, _units: GLfixed) {
-        unimplemented!("PolygonOffsetx not implemented by this backend")
+        gles_unimplemented!(self, "PolygonOffsetx not implemented by this backend")
     }
     unsafe fn SampleCoverage(&mut self, _value: GLclampf, _invert: GLboolean) {
-        unimplemented!("SampleCoverage not implemented by this backend")
+        gles_unimplemented!(self, "SampleCoverage not implemented by this backend")
     }
     unsafe fn SampleCoveragex(&mut self, _value: GLclampx, _invert: GLboolean) {
-        unimplemented!("SampleCoveragex not implemented by this backend")
+        gles_unimplemented!(self, "SampleCoveragex not implemented by this backend")
     }
     unsafe fn ShadeModel(&mut self, _mode: GLenum) {
-        unimplemented!("ShadeModel not implemented by this backend")
+        gles_unimplemented!(self, "ShadeModel not implemented by this backend")
     }
     unsafe fn Scissor(&mut self, _x: GLint, _y: GLint, _width: GLsizei, _height: GLsizei) {
-        unimplemented!("Scissor not implemented by this backend")
+        gles_unimplemented!(self, "Scissor not implemented by this backend")
     }
     unsafe fn Viewport(&mut self, _x: GLint, _y: GLint, _width: GLsizei, _height: GLsizei) {
-        unimplemented!("Viewport not implemented by this backend")
+        gles_unimplemented!(self, "Viewport not implemented by this backend")
     }
     unsafe fn LineWidth(&mut self, _val: GLfloat) {
-        unimplemented!("LineWidth not implemented by this backend")
+        gles_unimplemented!(self, "LineWidth not implemented by this backend")
     }
     unsafe fn LineWidthx(&mut self, _val: GLfixed) {
-        unimplemented!("LineWidthx not implemented by this backend")
+        gles_unimplemented!(self, "LineWidthx not implemented by this backend")
     }
     unsafe fn StencilFunc(&mut self, _func: GLenum, _ref_: GLint, _mask: GLuint) {
-        unimplemented!("StencilFunc not implemented by this backend")
+        gles_unimplemented!(self, "StencilFunc not implemented by this backend")
     }
     unsafe fn StencilOp(&mut self, _sfail: GLenum, _dpfail: GLenum, _dppass: GLenum) {
-        unimplemented!("StencilOp not implemented by this backend")
+        gles_unimplemented!(self, "StencilOp not implemented by this backend")
     }
     unsafe fn StencilMask(&mut self, _mask: GLuint) {
-        unimplemented!("StencilMask not implemented by this backend")
+        gles_unimplemented!(self, "StencilMask not implemented by this backend")
     }
     unsafe fn LogicOp(&mut self, _opcode: GLenum) {
-        unimplemented!("LogicOp not implemented by this backend")
+        gles_unimplemented!(self, "LogicOp not implemented by this backend")
     }
 
-    // Points
-    unsafe fn PointSize(&mut self, _size: GLfloat) {
-        unimplemented!("PointSize not implemented by this backend")
-    }
-    unsafe fn PointSizex(&mut self, _size: GLfixed) {
-        unimplemented!("PointSizex not implemented by this backend")
-    }
-    unsafe fn PointParameterf(&mut self, _pname: GLenum, _param: GLfloat) {
-        unimplemented!("PointParameterf not implemented by this backend")
-    }
-    unsafe fn PointParameterx(&mut self, _pname: GLenum, _param: GLfixed) {
-        unimplemented!("PointParameterx not implemented by this backend")
-    }
-    unsafe fn PointParameterfv(&mut self, _pname: GLenum, _params: *const GLfloat) {
-        unimplemented!("PointParameterfv not implemented by this backend")
-    }
-    unsafe fn PointParameterxv(&mut self, _pname: GLenum, _params: *const GLfixed) {
-        unimplemented!("PointParameterxv not implemented by this backend")
-    }
+    // Fixed-function point state has no equivalent in GLES 2.0/3.0 contexts.
+    // Legacy apps sometimes call these setters from a shared GLES code path;
+    // ignoring them is safer than aborting the guest on shader-based backends.
+    unsafe fn PointSize(&mut self, _size: GLfloat) {}
+    unsafe fn PointSizex(&mut self, _size: GLfixed) {}
+    unsafe fn PointParameterf(&mut self, _pname: GLenum, _param: GLfloat) {}
+    unsafe fn PointParameterx(&mut self, _pname: GLenum, _param: GLfixed) {}
+    unsafe fn PointParameterfv(&mut self, _pname: GLenum, _params: *const GLfloat) {}
+    unsafe fn PointParameterxv(&mut self, _pname: GLenum, _params: *const GLfixed) {}
 
     // Lighting and materials
-    unsafe fn Fogf(&mut self, _pname: GLenum, _param: GLfloat) {
-        unimplemented!("Fogf not implemented by this backend")
-    }
-    unsafe fn Fogx(&mut self, _pname: GLenum, _param: GLfixed) {
-        unimplemented!("Fogx not implemented by this backend")
-    }
-    unsafe fn Fogfv(&mut self, _pname: GLenum, _params: *const GLfloat) {
-        unimplemented!("Fogfv not implemented by this backend")
-    }
-    unsafe fn Fogxv(&mut self, _pname: GLenum, _params: *const GLfixed) {
-        unimplemented!("Fogxv not implemented by this backend")
-    }
-    unsafe fn Lightf(&mut self, _light: GLenum, _pname: GLenum, _param: GLfloat) {
-        unimplemented!("Lightf not implemented by this backend")
-    }
-    unsafe fn Lightx(&mut self, _light: GLenum, _pname: GLenum, _param: GLfixed) {
-        unimplemented!("Lightx not implemented by this backend")
-    }
-    unsafe fn Lightfv(&mut self, _light: GLenum, _pname: GLenum, _params: *const GLfloat) {
-        unimplemented!("Lightfv not implemented by this backend")
-    }
-    unsafe fn Lightxv(&mut self, _light: GLenum, _pname: GLenum, _params: *const GLfixed) {
-        unimplemented!("Lightxv not implemented by this backend")
-    }
-    unsafe fn LightModelf(&mut self, _pname: GLenum, _param: GLfloat) {
-        unimplemented!("LightModelf not implemented by this backend")
-    }
-    unsafe fn LightModelx(&mut self, _pname: GLenum, _param: GLfixed) {
-        unimplemented!("LightModelx not implemented by this backend")
-    }
-    unsafe fn LightModelfv(&mut self, _pname: GLenum, _params: *const GLfloat) {
-        unimplemented!("LightModelfv not implemented by this backend")
-    }
-    unsafe fn LightModelxv(&mut self, _pname: GLenum, _params: *const GLfixed) {
-        unimplemented!("LightModelxv not implemented by this backend")
-    }
-    unsafe fn Materialf(&mut self, _face: GLenum, _pname: GLenum, _param: GLfloat) {
-        unimplemented!("Materialf not implemented by this backend")
-    }
-    unsafe fn Materialx(&mut self, _face: GLenum, _pname: GLenum, _param: GLfixed) {
-        unimplemented!("Materialx not implemented by this backend")
-    }
-    unsafe fn Materialfv(&mut self, _face: GLenum, _pname: GLenum, _params: *const GLfloat) {
-        unimplemented!("Materialfv not implemented by this backend")
-    }
-    unsafe fn Materialxv(&mut self, _face: GLenum, _pname: GLenum, _params: *const GLfixed) {
-        unimplemented!("Materialxv not implemented by this backend")
-    }
+    unsafe fn Fogf(&mut self, _pname: GLenum, _param: GLfloat) {}
+    unsafe fn Fogx(&mut self, _pname: GLenum, _param: GLfixed) {}
+    unsafe fn Fogfv(&mut self, _pname: GLenum, _params: *const GLfloat) {}
+    unsafe fn Fogxv(&mut self, _pname: GLenum, _params: *const GLfixed) {}
+    unsafe fn Lightf(&mut self, _light: GLenum, _pname: GLenum, _param: GLfloat) {}
+    unsafe fn Lightx(&mut self, _light: GLenum, _pname: GLenum, _param: GLfixed) {}
+    unsafe fn Lightfv(&mut self, _light: GLenum, _pname: GLenum, _params: *const GLfloat) {}
+    unsafe fn Lightxv(&mut self, _light: GLenum, _pname: GLenum, _params: *const GLfixed) {}
+    unsafe fn LightModelf(&mut self, _pname: GLenum, _param: GLfloat) {}
+    unsafe fn LightModelx(&mut self, _pname: GLenum, _param: GLfixed) {}
+    unsafe fn LightModelfv(&mut self, _pname: GLenum, _params: *const GLfloat) {}
+    unsafe fn LightModelxv(&mut self, _pname: GLenum, _params: *const GLfixed) {}
+    unsafe fn Materialf(&mut self, _face: GLenum, _pname: GLenum, _param: GLfloat) {}
+    unsafe fn Materialx(&mut self, _face: GLenum, _pname: GLenum, _param: GLfixed) {}
+    unsafe fn Materialfv(&mut self, _face: GLenum, _pname: GLenum, _params: *const GLfloat) {}
+    unsafe fn Materialxv(&mut self, _face: GLenum, _pname: GLenum, _params: *const GLfixed) {}
 
     // Buffers
     unsafe fn IsBuffer(&mut self, _buffer: GLuint) -> GLboolean {
-        unimplemented!("IsBuffer not implemented by this backend")
+        gles_unimplemented!(self, "IsBuffer not implemented by this backend")
     }
     unsafe fn GenBuffers(&mut self, _n: GLsizei, _buffers: *mut GLuint) {
-        unimplemented!("GenBuffers not implemented by this backend")
+        gles_unimplemented!(self, "GenBuffers not implemented by this backend")
     }
     unsafe fn DeleteBuffers(&mut self, _n: GLsizei, _buffers: *const GLuint) {
-        unimplemented!("DeleteBuffers not implemented by this backend")
+        gles_unimplemented!(self, "DeleteBuffers not implemented by this backend")
     }
     unsafe fn BindBuffer(&mut self, _target: GLenum, _buffer: GLuint) {
-        unimplemented!("BindBuffer not implemented by this backend")
+        gles_unimplemented!(self, "BindBuffer not implemented by this backend")
     }
     unsafe fn BufferData(
         &mut self,
@@ -362,7 +749,7 @@ pub trait GLES {
         _data: *const GLvoid,
         _usage: GLenum,
     ) {
-        unimplemented!("BufferData not implemented by this backend")
+        gles_unimplemented!(self, "BufferData not implemented by this backend")
     }
     unsafe fn BufferSubData(
         &mut self,
@@ -371,24 +758,24 @@ pub trait GLES {
         _size: GLsizeiptr,
         _data: *const GLvoid,
     ) {
-        unimplemented!("BufferSubData not implemented by this backend")
+        gles_unimplemented!(self, "BufferSubData not implemented by this backend")
     }
 
     // Non-pointers
     unsafe fn Color4f(&mut self, _red: GLfloat, _green: GLfloat, _blue: GLfloat, _alpha: GLfloat) {
-        unimplemented!("Color4f not implemented by this backend")
+        gles_unimplemented!(self, "Color4f not implemented by this backend")
     }
     unsafe fn Color4x(&mut self, _red: GLfixed, _green: GLfixed, _blue: GLfixed, _alpha: GLfixed) {
-        unimplemented!("Color4x not implemented by this backend")
+        gles_unimplemented!(self, "Color4x not implemented by this backend")
     }
     unsafe fn Color4ub(&mut self, _red: GLubyte, _green: GLubyte, _blue: GLubyte, _alpha: GLubyte) {
-        unimplemented!("Color4ub not implemented by this backend")
+        gles_unimplemented!(self, "Color4ub not implemented by this backend")
     }
     unsafe fn Normal3f(&mut self, _nx: GLfloat, _ny: GLfloat, _nz: GLfloat) {
-        unimplemented!("Normal3f not implemented by this backend")
+        gles_unimplemented!(self, "Normal3f not implemented by this backend")
     }
     unsafe fn Normal3x(&mut self, _nx: GLfixed, _ny: GLfixed, _nz: GLfixed) {
-        unimplemented!("Normal3x not implemented by this backend")
+        gles_unimplemented!(self, "Normal3x not implemented by this backend")
     }
 
     // Pointers
@@ -399,10 +786,10 @@ pub trait GLES {
         _stride: GLsizei,
         _pointer: *const GLvoid,
     ) {
-        unimplemented!("ColorPointer not implemented by this backend")
+        gles_unimplemented!(self, "ColorPointer not implemented by this backend")
     }
     unsafe fn NormalPointer(&mut self, _type_: GLenum, _stride: GLsizei, _pointer: *const GLvoid) {
-        unimplemented!("NormalPointer not implemented by this backend")
+        gles_unimplemented!(self, "NormalPointer not implemented by this backend")
     }
     unsafe fn TexCoordPointer(
         &mut self,
@@ -411,7 +798,7 @@ pub trait GLES {
         _stride: GLsizei,
         _pointer: *const GLvoid,
     ) {
-        unimplemented!("TexCoordPointer not implemented by this backend")
+        gles_unimplemented!(self, "TexCoordPointer not implemented by this backend")
     }
     unsafe fn VertexPointer(
         &mut self,
@@ -420,7 +807,7 @@ pub trait GLES {
         _stride: GLsizei,
         _pointer: *const GLvoid,
     ) {
-        unimplemented!("VertexPointer not implemented by this backend")
+        gles_unimplemented!(self, "VertexPointer not implemented by this backend")
     }
     /// `glPointSizePointerOES` from `GL_OES_point_size_array`. Lets the
     /// app supply per-vertex point sizes alongside the regular vertex
@@ -469,7 +856,7 @@ pub trait GLES {
 
     // Drawing
     unsafe fn DrawArrays(&mut self, _mode: GLenum, _first: GLint, _count: GLsizei) {
-        unimplemented!("DrawArrays not implemented by this backend")
+        gles_unimplemented!(self, "DrawArrays not implemented by this backend")
     }
     unsafe fn DrawElements(
         &mut self,
@@ -478,7 +865,7 @@ pub trait GLES {
         _type_: GLenum,
         _indices: *const GLvoid,
     ) {
-        unimplemented!("DrawElements not implemented by this backend")
+        gles_unimplemented!(self, "DrawElements not implemented by this backend")
     }
     /// `glDrawTex{s,i,x,f}OES` from `GL_OES_draw_texture` — blit the
     /// currently bound 2D texture (using `GL_TEXTURE_CROP_RECT_OES`) to a
@@ -500,7 +887,7 @@ pub trait GLES {
 
     // Clearing
     unsafe fn Clear(&mut self, _mask: GLbitfield) {
-        unimplemented!("Clear not implemented by this backend")
+        gles_unimplemented!(self, "Clear not implemented by this backend")
     }
     unsafe fn ClearColor(
         &mut self,
@@ -509,7 +896,7 @@ pub trait GLES {
         _blue: GLclampf,
         _alpha: GLclampf,
     ) {
-        unimplemented!("ClearColor not implemented by this backend")
+        gles_unimplemented!(self, "ClearColor not implemented by this backend")
     }
     unsafe fn ClearColorx(
         &mut self,
@@ -518,21 +905,21 @@ pub trait GLES {
         _blue: GLclampx,
         _alpha: GLclampx,
     ) {
-        unimplemented!("ClearColorx not implemented by this backend")
+        gles_unimplemented!(self, "ClearColorx not implemented by this backend")
     }
     unsafe fn ClearDepthf(&mut self, _depth: GLclampf) {
-        unimplemented!("ClearDepthf not implemented by this backend")
+        gles_unimplemented!(self, "ClearDepthf not implemented by this backend")
     }
     unsafe fn ClearDepthx(&mut self, _depth: GLclampx) {
-        unimplemented!("ClearDepthx not implemented by this backend")
+        gles_unimplemented!(self, "ClearDepthx not implemented by this backend")
     }
     unsafe fn ClearStencil(&mut self, _s: GLint) {
-        unimplemented!("ClearStencil not implemented by this backend")
+        gles_unimplemented!(self, "ClearStencil not implemented by this backend")
     }
 
     // Textures
     unsafe fn PixelStorei(&mut self, _pname: GLenum, _param: GLint) {
-        unimplemented!("PixelStorei not implemented by this backend")
+        gles_unimplemented!(self, "PixelStorei not implemented by this backend")
     }
     unsafe fn ReadPixels(
         &mut self,
@@ -544,40 +931,40 @@ pub trait GLES {
         _type_: GLenum,
         _pixels: *mut GLvoid,
     ) {
-        unimplemented!("ReadPixels not implemented by this backend")
+        gles_unimplemented!(self, "ReadPixels not implemented by this backend")
     }
     unsafe fn GenTextures(&mut self, _n: GLsizei, _textures: *mut GLuint) {
-        unimplemented!("GenTextures not implemented by this backend")
+        gles_unimplemented!(self, "GenTextures not implemented by this backend")
     }
     unsafe fn DeleteTextures(&mut self, _n: GLsizei, _textures: *const GLuint) {
-        unimplemented!("DeleteTextures not implemented by this backend")
+        gles_unimplemented!(self, "DeleteTextures not implemented by this backend")
     }
     unsafe fn ActiveTexture(&mut self, _texture: GLenum) {
-        unimplemented!("ActiveTexture not implemented by this backend")
+        gles_unimplemented!(self, "ActiveTexture not implemented by this backend")
     }
     unsafe fn IsTexture(&mut self, _texture: GLuint) -> GLboolean {
-        unimplemented!("IsTexture not implemented by this backend")
+        gles_unimplemented!(self, "IsTexture not implemented by this backend")
     }
     unsafe fn BindTexture(&mut self, _target: GLenum, _texture: GLuint) {
-        unimplemented!("BindTexture not implemented by this backend")
+        gles_unimplemented!(self, "BindTexture not implemented by this backend")
     }
     unsafe fn TexParameteri(&mut self, _target: GLenum, _pname: GLenum, _param: GLint) {
-        unimplemented!("TexParameteri not implemented by this backend")
+        gles_unimplemented!(self, "TexParameteri not implemented by this backend")
     }
     unsafe fn TexParameterf(&mut self, _target: GLenum, _pname: GLenum, _param: GLfloat) {
-        unimplemented!("TexParameterf not implemented by this backend")
+        gles_unimplemented!(self, "TexParameterf not implemented by this backend")
     }
     unsafe fn TexParameterx(&mut self, _target: GLenum, _pname: GLenum, _param: GLfixed) {
-        unimplemented!("TexParameterx not implemented by this backend")
+        gles_unimplemented!(self, "TexParameterx not implemented by this backend")
     }
     unsafe fn TexParameteriv(&mut self, _target: GLenum, _pname: GLenum, _params: *const GLint) {
-        unimplemented!("TexParameteriv not implemented by this backend")
+        gles_unimplemented!(self, "TexParameteriv not implemented by this backend")
     }
     unsafe fn TexParameterfv(&mut self, _target: GLenum, _pname: GLenum, _params: *const GLfloat) {
-        unimplemented!("TexParameterfv not implemented by this backend")
+        gles_unimplemented!(self, "TexParameterfv not implemented by this backend")
     }
     unsafe fn TexParameterxv(&mut self, _target: GLenum, _pname: GLenum, _params: *const GLfixed) {
-        unimplemented!("TexParameterxv not implemented by this backend")
+        gles_unimplemented!(self, "TexParameterxv not implemented by this backend")
     }
     unsafe fn TexImage2D(
         &mut self,
@@ -591,7 +978,7 @@ pub trait GLES {
         _type_: GLenum,
         _pixels: *const GLvoid,
     ) {
-        unimplemented!("TexImage2D not implemented by this backend")
+        gles_unimplemented!(self, "TexImage2D not implemented by this backend")
     }
     unsafe fn TexSubImage2D(
         &mut self,
@@ -605,7 +992,7 @@ pub trait GLES {
         _type_: GLenum,
         _pixels: *const GLvoid,
     ) {
-        unimplemented!("TexSubImage2D not implemented by this backend")
+        gles_unimplemented!(self, "TexSubImage2D not implemented by this backend")
     }
     unsafe fn CompressedTexImage2D(
         &mut self,
@@ -618,21 +1005,23 @@ pub trait GLES {
         _image_size: GLsizei,
         _data: *const GLvoid,
     ) {
-        unimplemented!("CompressedTexImage2D not implemented by this backend")
+        gles_unimplemented!(self, "CompressedTexImage2D not implemented by this backend")
     }
     unsafe fn CompressedTexSubImage2D(
         &mut self,
-        _target: GLenum,
-        _level: GLint,
-        _xoffset: GLint,
-        _yoffset: GLint,
-        _width: GLsizei,
-        _height: GLsizei,
-        _format: GLenum,
-        _image_size: GLsizei,
-        _data: *const GLvoid,
+        target: GLenum,
+        level: GLint,
+        xoffset: GLint,
+        yoffset: GLint,
+        width: GLsizei,
+        height: GLsizei,
+        format: GLenum,
+        image_size: GLsizei,
+        data: *const GLvoid,
     ) {
-        unimplemented!("CompressedTexSubImage2D not implemented by this backend")
+        gles11::CompressedTexSubImage2D(
+            target, level, xoffset, yoffset, width, height, format, image_size, data,
+        )
     }
     unsafe fn CopyTexImage2D(
         &mut self,
@@ -645,7 +1034,7 @@ pub trait GLES {
         _height: GLsizei,
         _border: GLint,
     ) {
-        unimplemented!("CopyTexImage2D not implemented by this backend")
+        gles_unimplemented!(self, "CopyTexImage2D not implemented by this backend")
     }
     unsafe fn CopyTexSubImage2D(
         &mut self,
@@ -658,38 +1047,43 @@ pub trait GLES {
         _width: GLsizei,
         _height: GLsizei,
     ) {
-        unimplemented!("CopyTexSubImage2D not implemented by this backend")
+        gles_unimplemented!(self, "CopyTexSubImage2D not implemented by this backend")
     }
     unsafe fn TexEnvf(&mut self, _target: GLenum, _pname: GLenum, _param: GLfloat) {
-        unimplemented!("TexEnvf not implemented by this backend")
+        gles_unimplemented!(self, "TexEnvf not implemented by this backend")
     }
     unsafe fn TexEnvx(&mut self, _target: GLenum, _pname: GLenum, _param: GLfixed) {
-        unimplemented!("TexEnvx not implemented by this backend")
+        gles_unimplemented!(self, "TexEnvx not implemented by this backend")
     }
     unsafe fn TexEnvi(&mut self, _target: GLenum, _pname: GLenum, _param: GLint) {
-        unimplemented!("TexEnvi not implemented by this backend")
+        gles_unimplemented!(self, "TexEnvi not implemented by this backend")
     }
     unsafe fn TexEnvfv(&mut self, _target: GLenum, _pname: GLenum, _params: *const GLfloat) {
-        unimplemented!("TexEnvfv not implemented by this backend")
+        gles_unimplemented!(self, "TexEnvfv not implemented by this backend")
     }
     unsafe fn TexEnvxv(&mut self, _target: GLenum, _pname: GLenum, _params: *const GLfixed) {
-        unimplemented!("TexEnvxv not implemented by this backend")
+        gles_unimplemented!(self, "TexEnvxv not implemented by this backend")
     }
     unsafe fn TexEnviv(&mut self, _target: GLenum, _pname: GLenum, _params: *const GLint) {
-        unimplemented!("TexEnviv not implemented by this backend")
+        gles_unimplemented!(self, "TexEnviv not implemented by this backend")
     }
-    unsafe fn DrawTexsOES(
-        &mut self,
-        x: i16,
-        y: i16,
-        z: i16,
-        width: i16,
-        height: i16,
-    ) {
-        self.DrawTexfOES(x as GLfloat, y as GLfloat, z as GLfloat, width as GLfloat, height as GLfloat)
+    unsafe fn DrawTexsOES(&mut self, x: i16, y: i16, z: i16, width: i16, height: i16) {
+        self.DrawTexfOES(
+            x as GLfloat,
+            y as GLfloat,
+            z as GLfloat,
+            width as GLfloat,
+            height as GLfloat,
+        )
     }
     unsafe fn DrawTexiOES(&mut self, x: GLint, y: GLint, z: GLint, width: GLint, height: GLint) {
-        self.DrawTexfOES(x as GLfloat, y as GLfloat, z as GLfloat, width as GLfloat, height as GLfloat)
+        self.DrawTexfOES(
+            x as GLfloat,
+            y as GLfloat,
+            z as GLfloat,
+            width as GLfloat,
+            height as GLfloat,
+        )
     }
     unsafe fn DrawTexxOES(
         &mut self,
@@ -753,7 +1147,7 @@ pub trait GLES {
         _r: GLfloat,
         _q: GLfloat,
     ) {
-        unimplemented!("MultiTexCoord4f not implemented by this backend")
+        gles_unimplemented!(self, "MultiTexCoord4f not implemented by this backend")
     }
     unsafe fn MultiTexCoord4x(
         &mut self,
@@ -763,33 +1157,33 @@ pub trait GLES {
         _r: GLfixed,
         _q: GLfixed,
     ) {
-        unimplemented!("MultiTexCoord4x not implemented by this backend")
+        gles_unimplemented!(self, "MultiTexCoord4x not implemented by this backend")
     }
 
     // Matrix stack operations
     unsafe fn MatrixMode(&mut self, _mode: GLenum) {
-        unimplemented!("MatrixMode not implemented by this backend")
+        gles_unimplemented!(self, "MatrixMode not implemented by this backend")
     }
     unsafe fn LoadIdentity(&mut self) {
-        unimplemented!("LoadIdentity not implemented by this backend")
+        gles_unimplemented!(self, "LoadIdentity not implemented by this backend")
     }
     unsafe fn LoadMatrixf(&mut self, _m: *const GLfloat) {
-        unimplemented!("LoadMatrixf not implemented by this backend")
+        gles_unimplemented!(self, "LoadMatrixf not implemented by this backend")
     }
     unsafe fn LoadMatrixx(&mut self, _m: *const GLfixed) {
-        unimplemented!("LoadMatrixx not implemented by this backend")
+        gles_unimplemented!(self, "LoadMatrixx not implemented by this backend")
     }
     unsafe fn MultMatrixf(&mut self, _m: *const GLfloat) {
-        unimplemented!("MultMatrixf not implemented by this backend")
+        gles_unimplemented!(self, "MultMatrixf not implemented by this backend")
     }
     unsafe fn MultMatrixx(&mut self, _m: *const GLfixed) {
-        unimplemented!("MultMatrixx not implemented by this backend")
+        gles_unimplemented!(self, "MultMatrixx not implemented by this backend")
     }
     unsafe fn PushMatrix(&mut self) {
-        unimplemented!("PushMatrix not implemented by this backend")
+        gles_unimplemented!(self, "PushMatrix not implemented by this backend")
     }
     unsafe fn PopMatrix(&mut self) {
-        unimplemented!("PopMatrix not implemented by this backend")
+        gles_unimplemented!(self, "PopMatrix not implemented by this backend")
     }
     unsafe fn Orthof(
         &mut self,
@@ -800,7 +1194,7 @@ pub trait GLES {
         _near: GLfloat,
         _far: GLfloat,
     ) {
-        unimplemented!("Orthof not implemented by this backend")
+        gles_unimplemented!(self, "Orthof not implemented by this backend")
     }
     unsafe fn Orthox(
         &mut self,
@@ -811,7 +1205,7 @@ pub trait GLES {
         _near: GLfixed,
         _far: GLfixed,
     ) {
-        unimplemented!("Orthox not implemented by this backend")
+        gles_unimplemented!(self, "Orthox not implemented by this backend")
     }
     unsafe fn Frustumf(
         &mut self,
@@ -822,7 +1216,7 @@ pub trait GLES {
         _near: GLfloat,
         _far: GLfloat,
     ) {
-        unimplemented!("Frustumf not implemented by this backend")
+        gles_unimplemented!(self, "Frustumf not implemented by this backend")
     }
     unsafe fn Frustumx(
         &mut self,
@@ -833,45 +1227,45 @@ pub trait GLES {
         _near: GLfixed,
         _far: GLfixed,
     ) {
-        unimplemented!("Frustumx not implemented by this backend")
+        gles_unimplemented!(self, "Frustumx not implemented by this backend")
     }
     unsafe fn Rotatef(&mut self, _angle: GLfloat, _x: GLfloat, _y: GLfloat, _z: GLfloat) {
-        unimplemented!("Rotatef not implemented by this backend")
+        gles_unimplemented!(self, "Rotatef not implemented by this backend")
     }
     unsafe fn Rotatex(&mut self, _angle: GLfixed, _x: GLfixed, _y: GLfixed, _z: GLfixed) {
-        unimplemented!("Rotatex not implemented by this backend")
+        gles_unimplemented!(self, "Rotatex not implemented by this backend")
     }
     unsafe fn Scalef(&mut self, _x: GLfloat, _y: GLfloat, _z: GLfloat) {
-        unimplemented!("Scalef not implemented by this backend")
+        gles_unimplemented!(self, "Scalef not implemented by this backend")
     }
     unsafe fn Scalex(&mut self, _x: GLfixed, _y: GLfixed, _z: GLfixed) {
-        unimplemented!("Scalex not implemented by this backend")
+        gles_unimplemented!(self, "Scalex not implemented by this backend")
     }
     unsafe fn Translatef(&mut self, _x: GLfloat, _y: GLfloat, _z: GLfloat) {
-        unimplemented!("Translatef not implemented by this backend")
+        gles_unimplemented!(self, "Translatef not implemented by this backend")
     }
     unsafe fn Translatex(&mut self, _x: GLfixed, _y: GLfixed, _z: GLfixed) {
-        unimplemented!("Translatex not implemented by this backend")
+        gles_unimplemented!(self, "Translatex not implemented by this backend")
     }
 
     // OES_framebuffer_object (incomplete)
     unsafe fn GenFramebuffersOES(&mut self, _n: GLsizei, _framebuffers: *mut GLuint) {
-        unimplemented!("GenFramebuffersOES not implemented by this backend")
+        gles_unimplemented!(self, "GenFramebuffersOES not implemented by this backend")
     }
     unsafe fn GenRenderbuffersOES(&mut self, _n: GLsizei, _renderbuffers: *mut GLuint) {
-        unimplemented!("GenRenderbuffersOES not implemented by this backend")
+        gles_unimplemented!(self, "GenRenderbuffersOES not implemented by this backend")
     }
     unsafe fn IsFramebufferOES(&mut self, _framebuffer: GLuint) -> GLboolean {
-        unimplemented!("IsFramebufferOES not implemented by this backend")
+        gles_unimplemented!(self, "IsFramebufferOES not implemented by this backend")
     }
     unsafe fn IsRenderbufferOES(&mut self, _renderbuffer: GLuint) -> GLboolean {
-        unimplemented!("IsRenderbufferOES not implemented by this backend")
+        gles_unimplemented!(self, "IsRenderbufferOES not implemented by this backend")
     }
     unsafe fn BindFramebufferOES(&mut self, _target: GLenum, _framebuffer: GLuint) {
-        unimplemented!("BindFramebufferOES not implemented by this backend")
+        gles_unimplemented!(self, "BindFramebufferOES not implemented by this backend")
     }
     unsafe fn BindRenderbufferOES(&mut self, _target: GLenum, _renderbuffer: GLuint) {
-        unimplemented!("BindRenderbufferOES not implemented by this backend")
+        gles_unimplemented!(self, "BindRenderbufferOES not implemented by this backend")
     }
     unsafe fn RenderbufferStorageOES(
         &mut self,
@@ -880,7 +1274,10 @@ pub trait GLES {
         _width: GLsizei,
         _height: GLsizei,
     ) {
-        unimplemented!("RenderbufferStorageOES not implemented by this backend")
+        gles_unimplemented!(
+            self,
+            "RenderbufferStorageOES not implemented by this backend"
+        )
     }
     unsafe fn FramebufferRenderbufferOES(
         &mut self,
@@ -889,7 +1286,10 @@ pub trait GLES {
         _renderbuffertarget: GLenum,
         _renderbuffer: GLuint,
     ) {
-        unimplemented!("FramebufferRenderbufferOES not implemented by this backend")
+        gles_unimplemented!(
+            self,
+            "FramebufferRenderbufferOES not implemented by this backend"
+        )
     }
     unsafe fn FramebufferTexture2DOES(
         &mut self,
@@ -899,7 +1299,10 @@ pub trait GLES {
         _texture: GLuint,
         _level: i32,
     ) {
-        unimplemented!("FramebufferTexture2DOES not implemented by this backend")
+        gles_unimplemented!(
+            self,
+            "FramebufferTexture2DOES not implemented by this backend"
+        )
     }
     unsafe fn GetFramebufferAttachmentParameterivOES(
         &mut self,
@@ -908,7 +1311,10 @@ pub trait GLES {
         _pname: GLenum,
         _params: *mut GLint,
     ) {
-        unimplemented!("GetFramebufferAttachmentParameterivOES not implemented by this backend")
+        gles_unimplemented!(
+            self,
+            "GetFramebufferAttachmentParameterivOES not implemented by this backend"
+        )
     }
     unsafe fn GetRenderbufferParameterivOES(
         &mut self,
@@ -916,19 +1322,31 @@ pub trait GLES {
         _pname: GLenum,
         _params: *mut GLint,
     ) {
-        unimplemented!("GetRenderbufferParameterivOES not implemented by this backend")
+        gles_unimplemented!(
+            self,
+            "GetRenderbufferParameterivOES not implemented by this backend"
+        )
     }
     unsafe fn CheckFramebufferStatusOES(&mut self, _target: GLenum) -> GLenum {
-        unimplemented!("CheckFramebufferStatusOES not implemented by this backend")
+        gles_unimplemented!(
+            self,
+            "CheckFramebufferStatusOES not implemented by this backend"
+        )
     }
     unsafe fn DeleteFramebuffersOES(&mut self, _n: GLsizei, _framebuffers: *const GLuint) {
-        unimplemented!("DeleteFramebuffersOES not implemented by this backend")
+        gles_unimplemented!(
+            self,
+            "DeleteFramebuffersOES not implemented by this backend"
+        )
     }
     unsafe fn DeleteRenderbuffersOES(&mut self, _n: GLsizei, _renderbuffers: *const GLuint) {
-        unimplemented!("DeleteRenderbuffersOES not implemented by this backend")
+        gles_unimplemented!(
+            self,
+            "DeleteRenderbuffersOES not implemented by this backend"
+        )
     }
     unsafe fn GenerateMipmapOES(&mut self, _target: GLenum) {
-        unimplemented!("GenerateMipmapOES not implemented by this backend")
+        gles_unimplemented!(self, "GenerateMipmapOES not implemented by this backend")
     }
 
     // GL_APPLE_framebuffer_multisample
@@ -983,22 +1401,22 @@ pub trait GLES {
     // Non-OES aliases for OES_framebuffer_object functions.
     // Some GLES1 apps call the suffix-free ES2-style names directly.
     unsafe fn GenFramebuffers(&mut self, _n: GLsizei, _framebuffers: *mut GLuint) {
-        unimplemented!("GenFramebuffers not implemented by this backend")
+        gles_unimplemented!(self, "GenFramebuffers not implemented by this backend")
     }
     unsafe fn GenRenderbuffers(&mut self, _n: GLsizei, _renderbuffers: *mut GLuint) {
-        unimplemented!("GenRenderbuffers not implemented by this backend")
+        gles_unimplemented!(self, "GenRenderbuffers not implemented by this backend")
     }
     unsafe fn IsFramebuffer(&mut self, _framebuffer: GLuint) -> GLboolean {
-        unimplemented!("IsFramebuffer not implemented by this backend")
+        gles_unimplemented!(self, "IsFramebuffer not implemented by this backend")
     }
     unsafe fn IsRenderbuffer(&mut self, _renderbuffer: GLuint) -> GLboolean {
-        unimplemented!("IsRenderbuffer not implemented by this backend")
+        gles_unimplemented!(self, "IsRenderbuffer not implemented by this backend")
     }
     unsafe fn BindFramebuffer(&mut self, _target: GLenum, _framebuffer: GLuint) {
-        unimplemented!("BindFramebuffer not implemented by this backend")
+        gles_unimplemented!(self, "BindFramebuffer not implemented by this backend")
     }
     unsafe fn BindRenderbuffer(&mut self, _target: GLenum, _renderbuffer: GLuint) {
-        unimplemented!("BindRenderbuffer not implemented by this backend")
+        gles_unimplemented!(self, "BindRenderbuffer not implemented by this backend")
     }
     unsafe fn RenderbufferStorage(
         &mut self,
@@ -1007,7 +1425,7 @@ pub trait GLES {
         _width: GLsizei,
         _height: GLsizei,
     ) {
-        unimplemented!("RenderbufferStorage not implemented by this backend")
+        gles_unimplemented!(self, "RenderbufferStorage not implemented by this backend")
     }
     unsafe fn FramebufferRenderbuffer(
         &mut self,
@@ -1016,7 +1434,10 @@ pub trait GLES {
         _renderbuffertarget: GLenum,
         _renderbuffer: GLuint,
     ) {
-        unimplemented!("FramebufferRenderbuffer not implemented by this backend")
+        gles_unimplemented!(
+            self,
+            "FramebufferRenderbuffer not implemented by this backend"
+        )
     }
     unsafe fn FramebufferTexture2D(
         &mut self,
@@ -1026,19 +1447,22 @@ pub trait GLES {
         _texture: GLuint,
         _level: i32,
     ) {
-        unimplemented!("FramebufferTexture2D not implemented by this backend")
+        gles_unimplemented!(self, "FramebufferTexture2D not implemented by this backend")
     }
     unsafe fn CheckFramebufferStatus(&mut self, _target: GLenum) -> GLenum {
-        unimplemented!("CheckFramebufferStatus not implemented by this backend")
+        gles_unimplemented!(
+            self,
+            "CheckFramebufferStatus not implemented by this backend"
+        )
     }
     unsafe fn DeleteFramebuffers(&mut self, _n: GLsizei, _framebuffers: *const GLuint) {
-        unimplemented!("DeleteFramebuffers not implemented by this backend")
+        gles_unimplemented!(self, "DeleteFramebuffers not implemented by this backend")
     }
     unsafe fn DeleteRenderbuffers(&mut self, _n: GLsizei, _renderbuffers: *const GLuint) {
-        unimplemented!("DeleteRenderbuffers not implemented by this backend")
+        gles_unimplemented!(self, "DeleteRenderbuffers not implemented by this backend")
     }
     unsafe fn GenerateMipmap(&mut self, _target: GLenum) {
-        unimplemented!("GenerateMipmap not implemented by this backend")
+        gles_unimplemented!(self, "GenerateMipmap not implemented by this backend")
     }
     unsafe fn GetFramebufferAttachmentParameteriv(
         &mut self,
@@ -1047,7 +1471,10 @@ pub trait GLES {
         _pname: GLenum,
         _params: *mut GLint,
     ) {
-        unimplemented!("GetFramebufferAttachmentParameteriv not implemented by this backend")
+        gles_unimplemented!(
+            self,
+            "GetFramebufferAttachmentParameteriv not implemented by this backend"
+        )
     }
     unsafe fn GetRenderbufferParameteriv(
         &mut self,
@@ -1055,17 +1482,25 @@ pub trait GLES {
         _pname: GLenum,
         _params: *mut GLint,
     ) {
-        unimplemented!("GetRenderbufferParameteriv not implemented by this backend")
+        gles_unimplemented!(
+            self,
+            "GetRenderbufferParameteriv not implemented by this backend"
+        )
     }
 
-    unsafe fn GetBufferParameteriv(&mut self, _target: GLenum, _pname: GLenum, _params: *mut GLint) {
-        unimplemented!("GetBufferParameteriv not implemented by this backend")
+    unsafe fn GetBufferParameteriv(
+        &mut self,
+        _target: GLenum,
+        _pname: GLenum,
+        _params: *mut GLint,
+    ) {
+        gles_unimplemented!(self, "GetBufferParameteriv not implemented by this backend")
     }
     unsafe fn MapBufferOES(&mut self, _target: GLenum, _access: GLenum) -> *mut GLvoid {
-        unimplemented!("MapBufferOES not implemented by this backend")
+        gles_unimplemented!(self, "MapBufferOES not implemented by this backend")
     }
     unsafe fn UnmapBufferOES(&mut self, _target: GLenum) -> GLboolean {
-        unimplemented!("UnmapBufferOES not implemented by this backend")
+        gles_unimplemented!(self, "UnmapBufferOES not implemented by this backend")
     }
 
     // OpenGL ES 2.0 entry points. Every shader-capable backend
@@ -1078,16 +1513,22 @@ pub trait GLES {
     // `GL_INVALID_OPERATION` so the guest sees standard OpenGL ES error
     // semantics rather than a panic.
     //
-    // The default implementations therefore `unimplemented!()` so that any
+    // The default implementations therefore `gles_unimplemented!(self, )` so that any
     // future backend which forgets to provide one of these methods fails
     // loudly at the point of misuse, rather than silently returning zero or
     // no-opping. This is what makes the touchHLE ES 2.0 surface
     // "implemented without stubs" — every code path is real.
     unsafe fn CreateShader(&mut self, _type_: GLenum) -> GLuint {
-        unimplemented!("CreateShader (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "CreateShader (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn DeleteShader(&mut self, _shader: GLuint) {
-        unimplemented!("DeleteShader (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "DeleteShader (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn ShaderSource(
         &mut self,
@@ -1096,13 +1537,22 @@ pub trait GLES {
         _string: *const *const GLchar,
         _length: *const GLint,
     ) {
-        unimplemented!("ShaderSource (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "ShaderSource (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn CompileShader(&mut self, _shader: GLuint) {
-        unimplemented!("CompileShader (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "CompileShader (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn GetShaderiv(&mut self, _shader: GLuint, _pname: GLenum, _params: *mut GLint) {
-        unimplemented!("GetShaderiv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "GetShaderiv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn GetShaderInfoLog(
         &mut self,
@@ -1111,31 +1561,58 @@ pub trait GLES {
         _length: *mut GLsizei,
         _infoLog: *mut GLchar,
     ) {
-        unimplemented!("GetShaderInfoLog (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "GetShaderInfoLog (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn IsShader(&mut self, _shader: GLuint) -> GLboolean {
-        unimplemented!("IsShader (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "IsShader (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn CreateProgram(&mut self) -> GLuint {
-        unimplemented!("CreateProgram (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "CreateProgram (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn DeleteProgram(&mut self, _program: GLuint) {
-        unimplemented!("DeleteProgram (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "DeleteProgram (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn AttachShader(&mut self, _program: GLuint, _shader: GLuint) {
-        unimplemented!("AttachShader (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "AttachShader (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn DetachShader(&mut self, _program: GLuint, _shader: GLuint) {
-        unimplemented!("DetachShader (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "DetachShader (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn LinkProgram(&mut self, _program: GLuint) {
-        unimplemented!("LinkProgram (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "LinkProgram (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn UseProgram(&mut self, _program: GLuint) {
-        unimplemented!("UseProgram (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "UseProgram (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn GetProgramiv(&mut self, _program: GLuint, _pname: GLenum, _params: *mut GLint) {
-        unimplemented!("GetProgramiv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "GetProgramiv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn GetProgramInfoLog(
         &mut self,
@@ -1144,13 +1621,22 @@ pub trait GLES {
         _length: *mut GLsizei,
         _infoLog: *mut GLchar,
     ) {
-        unimplemented!("GetProgramInfoLog (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "GetProgramInfoLog (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn IsProgram(&mut self, _program: GLuint) -> GLboolean {
-        unimplemented!("IsProgram (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "IsProgram (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn ValidateProgram(&mut self, _program: GLuint) {
-        unimplemented!("ValidateProgram (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "ValidateProgram (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn BindAttribLocation(
         &mut self,
@@ -1158,13 +1644,22 @@ pub trait GLES {
         _index: GLuint,
         _name: *const GLchar,
     ) {
-        unimplemented!("BindAttribLocation (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "BindAttribLocation (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn GetAttribLocation(&mut self, _program: GLuint, _name: *const GLchar) -> GLint {
-        unimplemented!("GetAttribLocation (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "GetAttribLocation (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn GetUniformLocation(&mut self, _program: GLuint, _name: *const GLchar) -> GLint {
-        unimplemented!("GetUniformLocation (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "GetUniformLocation (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn GetActiveAttrib(
         &mut self,
@@ -1176,7 +1671,10 @@ pub trait GLES {
         _type_: *mut GLenum,
         _name: *mut GLchar,
     ) {
-        unimplemented!("GetActiveAttrib (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "GetActiveAttrib (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn GetActiveUniform(
         &mut self,
@@ -1188,15 +1686,19 @@ pub trait GLES {
         _type_: *mut GLenum,
         _name: *mut GLchar,
     ) {
-        unimplemented!("GetActiveUniform (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "GetActiveUniform (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn EnableVertexAttribArray(&mut self, _index: GLuint) {
-        unimplemented!(
+        gles_unimplemented!(
+            self,
             "EnableVertexAttribArray (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
         )
     }
     unsafe fn DisableVertexAttribArray(&mut self, _index: GLuint) {
-        unimplemented!(
+        gles_unimplemented!(self,
             "DisableVertexAttribArray (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
         )
     }
@@ -1209,16 +1711,28 @@ pub trait GLES {
         _stride: GLsizei,
         _pointer: *const GLvoid,
     ) {
-        unimplemented!("VertexAttribPointer (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "VertexAttribPointer (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn VertexAttrib1f(&mut self, _index: GLuint, _x: GLfloat) {
-        unimplemented!("VertexAttrib1f (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "VertexAttrib1f (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn VertexAttrib2f(&mut self, _index: GLuint, _x: GLfloat, _y: GLfloat) {
-        unimplemented!("VertexAttrib2f (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "VertexAttrib2f (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn VertexAttrib3f(&mut self, _index: GLuint, _x: GLfloat, _y: GLfloat, _z: GLfloat) {
-        unimplemented!("VertexAttrib3f (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "VertexAttrib3f (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn VertexAttrib4f(
         &mut self,
@@ -1228,28 +1742,52 @@ pub trait GLES {
         _z: GLfloat,
         _w: GLfloat,
     ) {
-        unimplemented!("VertexAttrib4f (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "VertexAttrib4f (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn VertexAttrib1fv(&mut self, _index: GLuint, _v: *const GLfloat) {
-        unimplemented!("VertexAttrib1fv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "VertexAttrib1fv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn VertexAttrib2fv(&mut self, _index: GLuint, _v: *const GLfloat) {
-        unimplemented!("VertexAttrib2fv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "VertexAttrib2fv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn VertexAttrib3fv(&mut self, _index: GLuint, _v: *const GLfloat) {
-        unimplemented!("VertexAttrib3fv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "VertexAttrib3fv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn VertexAttrib4fv(&mut self, _index: GLuint, _v: *const GLfloat) {
-        unimplemented!("VertexAttrib4fv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "VertexAttrib4fv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn Uniform1f(&mut self, _location: GLint, _v0: GLfloat) {
-        unimplemented!("Uniform1f (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "Uniform1f (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn Uniform2f(&mut self, _location: GLint, _v0: GLfloat, _v1: GLfloat) {
-        unimplemented!("Uniform2f (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "Uniform2f (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn Uniform3f(&mut self, _location: GLint, _v0: GLfloat, _v1: GLfloat, _v2: GLfloat) {
-        unimplemented!("Uniform3f (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "Uniform3f (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn Uniform4f(
         &mut self,
@@ -1259,16 +1797,28 @@ pub trait GLES {
         _v2: GLfloat,
         _v3: GLfloat,
     ) {
-        unimplemented!("Uniform4f (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "Uniform4f (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn Uniform1i(&mut self, _location: GLint, _v0: GLint) {
-        unimplemented!("Uniform1i (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "Uniform1i (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn Uniform2i(&mut self, _location: GLint, _v0: GLint, _v1: GLint) {
-        unimplemented!("Uniform2i (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "Uniform2i (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn Uniform3i(&mut self, _location: GLint, _v0: GLint, _v1: GLint, _v2: GLint) {
-        unimplemented!("Uniform3i (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "Uniform3i (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn Uniform4i(
         &mut self,
@@ -1278,31 +1828,58 @@ pub trait GLES {
         _v2: GLint,
         _v3: GLint,
     ) {
-        unimplemented!("Uniform4i (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "Uniform4i (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn Uniform1fv(&mut self, _location: GLint, _count: GLsizei, _value: *const GLfloat) {
-        unimplemented!("Uniform1fv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "Uniform1fv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn Uniform2fv(&mut self, _location: GLint, _count: GLsizei, _value: *const GLfloat) {
-        unimplemented!("Uniform2fv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "Uniform2fv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn Uniform3fv(&mut self, _location: GLint, _count: GLsizei, _value: *const GLfloat) {
-        unimplemented!("Uniform3fv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "Uniform3fv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn Uniform4fv(&mut self, _location: GLint, _count: GLsizei, _value: *const GLfloat) {
-        unimplemented!("Uniform4fv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "Uniform4fv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn Uniform1iv(&mut self, _location: GLint, _count: GLsizei, _value: *const GLint) {
-        unimplemented!("Uniform1iv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "Uniform1iv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn Uniform2iv(&mut self, _location: GLint, _count: GLsizei, _value: *const GLint) {
-        unimplemented!("Uniform2iv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "Uniform2iv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn Uniform3iv(&mut self, _location: GLint, _count: GLsizei, _value: *const GLint) {
-        unimplemented!("Uniform3iv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "Uniform3iv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn Uniform4iv(&mut self, _location: GLint, _count: GLsizei, _value: *const GLint) {
-        unimplemented!("Uniform4iv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "Uniform4iv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn UniformMatrix2fv(
         &mut self,
@@ -1311,7 +1888,10 @@ pub trait GLES {
         _transpose: GLboolean,
         _value: *const GLfloat,
     ) {
-        unimplemented!("UniformMatrix2fv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "UniformMatrix2fv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn UniformMatrix3fv(
         &mut self,
@@ -1320,7 +1900,10 @@ pub trait GLES {
         _transpose: GLboolean,
         _value: *const GLfloat,
     ) {
-        unimplemented!("UniformMatrix3fv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "UniformMatrix3fv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn UniformMatrix4fv(
         &mut self,
@@ -1329,16 +1912,28 @@ pub trait GLES {
         _transpose: GLboolean,
         _value: *const GLfloat,
     ) {
-        unimplemented!("UniformMatrix4fv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "UniformMatrix4fv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn BlendColor(&mut self, _r: GLclampf, _g: GLclampf, _b: GLclampf, _a: GLclampf) {
-        unimplemented!("BlendColor (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "BlendColor (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn BlendEquation(&mut self, _mode: GLenum) {
-        unimplemented!("BlendEquation (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "BlendEquation (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn BlendEquationSeparate(&mut self, _modeRGB: GLenum, _modeAlpha: GLenum) {
-        unimplemented!("BlendEquationSeparate (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "BlendEquationSeparate (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn BlendFuncSeparate(
         &mut self,
@@ -1347,7 +1942,10 @@ pub trait GLES {
         _srcAlpha: GLenum,
         _dstAlpha: GLenum,
     ) {
-        unimplemented!("BlendFuncSeparate (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "BlendFuncSeparate (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn StencilFuncSeparate(
         &mut self,
@@ -1356,7 +1954,10 @@ pub trait GLES {
         _ref_: GLint,
         _mask: GLuint,
     ) {
-        unimplemented!("StencilFuncSeparate (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "StencilFuncSeparate (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn StencilOpSeparate(
         &mut self,
@@ -1365,16 +1966,28 @@ pub trait GLES {
         _dpfail: GLenum,
         _dppass: GLenum,
     ) {
-        unimplemented!("StencilOpSeparate (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "StencilOpSeparate (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn StencilMaskSeparate(&mut self, _face: GLenum, _mask: GLuint) {
-        unimplemented!("StencilMaskSeparate (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "StencilMaskSeparate (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn GetVertexAttribiv(&mut self, _index: GLuint, _pname: GLenum, _params: *mut GLint) {
-        unimplemented!("GetVertexAttribiv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "GetVertexAttribiv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn GetVertexAttribfv(&mut self, _index: GLuint, _pname: GLenum, _params: *mut GLfloat) {
-        unimplemented!("GetVertexAttribfv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "GetVertexAttribfv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn GetVertexAttribPointerv(
         &mut self,
@@ -1382,15 +1995,22 @@ pub trait GLES {
         _pname: GLenum,
         _pointer: *mut *mut GLvoid,
     ) {
-        unimplemented!(
+        gles_unimplemented!(
+            self,
             "GetVertexAttribPointerv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
         )
     }
     unsafe fn GetUniformiv(&mut self, _program: GLuint, _location: GLint, _params: *mut GLint) {
-        unimplemented!("GetUniformiv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "GetUniformiv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn GetUniformfv(&mut self, _program: GLuint, _location: GLint, _params: *mut GLfloat) {
-        unimplemented!("GetUniformfv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "GetUniformfv (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn GetAttachedShaders(
         &mut self,
@@ -1399,7 +2019,10 @@ pub trait GLES {
         _count: *mut GLsizei,
         _shaders: *mut GLuint,
     ) {
-        unimplemented!("GetAttachedShaders (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "GetAttachedShaders (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn GetShaderSource(
         &mut self,
@@ -1408,7 +2031,10 @@ pub trait GLES {
         _length: *mut GLsizei,
         _source: *mut GLchar,
     ) {
-        unimplemented!("GetShaderSource (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "GetShaderSource (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
     unsafe fn ReleaseShaderCompiler(&mut self) {
         // No-op: we always have a shader compiler.
@@ -1420,7 +2046,7 @@ pub trait GLES {
         _range: *mut GLint,
         _precision: *mut GLint,
     ) {
-        unimplemented!(
+        gles_unimplemented!(self,
             "GetShaderPrecisionFormat (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
         )
     }
@@ -1432,7 +2058,10 @@ pub trait GLES {
         _binary: *const GLvoid,
         _length: GLsizei,
     ) {
-        unimplemented!("ShaderBinary (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends")
+        gles_unimplemented!(
+            self,
+            "ShaderBinary (OpenGL ES 2.0) must be overridden by ES 2.0-capable backends"
+        )
     }
 
     // ===== OpenGL ES 3.0 entry points =====
@@ -1457,17 +2086,29 @@ pub trait GLES {
 
     // -- Vertex array objects (promoted from OES_vertex_array_object) --
     unsafe fn IsVertexArray(&mut self, _array: GLuint) -> GLboolean {
-        log_once!("IsVertexArray (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "IsVertexArray (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
         0
     }
     unsafe fn BindVertexArray(&mut self, _array: GLuint) {
-        log_once!("BindVertexArray (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "BindVertexArray (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn DeleteVertexArrays(&mut self, _n: GLsizei, _arrays: *const GLuint) {
-        log_once!("DeleteVertexArrays (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "DeleteVertexArrays (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn GenVertexArrays(&mut self, _n: GLsizei, _arrays: *mut GLuint) {
-        log_once!("GenVertexArrays (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "GenVertexArrays (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
 
     // -- Vertex array objects via GL_OES_vertex_array_object (ES 1.1 / 2.0) --
@@ -1482,20 +2123,37 @@ pub trait GLES {
         false
     }
     unsafe fn BindVertexArrayOES(&mut self, _array: GLuint) {
-        log_once!("BindVertexArrayOES not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "BindVertexArrayOES not supported by this backend [stubbed]"
+        );
     }
     unsafe fn GenVertexArraysOES(&mut self, _n: GLsizei, _arrays: *mut GLuint) {
-        log_once!("GenVertexArraysOES not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "GenVertexArraysOES not supported by this backend [stubbed]"
+        );
     }
     unsafe fn DeleteVertexArraysOES(&mut self, _n: GLsizei, _arrays: *const GLuint) {
-        log_once!("DeleteVertexArraysOES not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "DeleteVertexArraysOES not supported by this backend [stubbed]"
+        );
     }
     unsafe fn IsVertexArrayOES(&mut self, _array: GLuint) -> GLboolean {
-        log_once!("IsVertexArrayOES not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "IsVertexArrayOES not supported by this backend [stubbed]"
+        );
         0
     }
 
     // -- Buffer object operations (3.0) --
+    /// Whether range mappings can use a real driver data store. Older ES
+    /// drivers use the guest buffer mirror instead.
+    fn supports_map_buffer_range(&self) -> bool {
+        false
+    }
     unsafe fn MapBufferRange(
         &mut self,
         _target: GLenum,
@@ -1503,7 +2161,10 @@ pub trait GLES {
         _length: GLsizeiptr,
         _access: GLbitfield,
     ) -> *mut GLvoid {
-        log_once!("MapBufferRange (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "MapBufferRange (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
         std::ptr::null_mut()
     }
     unsafe fn FlushMappedBufferRange(
@@ -1512,7 +2173,8 @@ pub trait GLES {
         _offset: GLintptr,
         _length: GLsizeiptr,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "FlushMappedBufferRange (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
@@ -1522,7 +2184,10 @@ pub trait GLES {
         _pname: GLenum,
         _params: *mut *mut GLvoid,
     ) {
-        log_once!("GetBufferPointerv (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "GetBufferPointerv (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn GetBufferParameteri64v(
         &mut self,
@@ -1530,7 +2195,8 @@ pub trait GLES {
         _pname: GLenum,
         _params: *mut i64,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "GetBufferParameteri64v (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
@@ -1542,10 +2208,16 @@ pub trait GLES {
         _writeOffset: GLintptr,
         _size: GLsizeiptr,
     ) {
-        log_once!("CopyBufferSubData (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "CopyBufferSubData (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn BindBufferBase(&mut self, _target: GLenum, _index: GLuint, _buffer: GLuint) {
-        log_once!("BindBufferBase (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "BindBufferBase (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn BindBufferRange(
         &mut self,
@@ -1555,10 +2227,16 @@ pub trait GLES {
         _offset: GLintptr,
         _size: GLsizeiptr,
     ) {
-        log_once!("BindBufferRange (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "BindBufferRange (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn UnmapBuffer(&mut self, _target: GLenum) -> GLboolean {
-        log_once!("UnmapBuffer (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "UnmapBuffer (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
         0
     }
 
@@ -1576,7 +2254,10 @@ pub trait GLES {
         _type_: GLenum,
         _pixels: *const GLvoid,
     ) {
-        log_once!("TexImage3D (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "TexImage3D (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn TexSubImage3D(
         &mut self,
@@ -1592,7 +2273,10 @@ pub trait GLES {
         _type_: GLenum,
         _pixels: *const GLvoid,
     ) {
-        log_once!("TexSubImage3D (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "TexSubImage3D (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn CopyTexSubImage3D(
         &mut self,
@@ -1606,7 +2290,10 @@ pub trait GLES {
         _width: GLsizei,
         _height: GLsizei,
     ) {
-        log_once!("CopyTexSubImage3D (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "CopyTexSubImage3D (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn CompressedTexImage3D(
         &mut self,
@@ -1620,7 +2307,8 @@ pub trait GLES {
         _imageSize: GLsizei,
         _data: *const GLvoid,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "CompressedTexImage3D (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
@@ -1638,19 +2326,81 @@ pub trait GLES {
         _imageSize: GLsizei,
         _data: *const GLvoid,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "CompressedTexSubImage3D (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
     unsafe fn TexStorage2D(
         &mut self,
-        _target: GLenum,
-        _levels: GLsizei,
-        _internalformat: GLenum,
-        _width: GLsizei,
-        _height: GLsizei,
+        target: GLenum,
+        levels: GLsizei,
+        internalformat: GLenum,
+        width: GLsizei,
+        height: GLsizei,
     ) {
-        log_once!("TexStorage2D (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        let (image_internalformat, format, type_) = tex_storage_2d_parameters(internalformat)
+            .unwrap_or((
+                internalformat as GLint,
+                internalformat,
+                gles11::UNSIGNED_BYTE,
+            ));
+        let targets = if target == 0x8513 {
+            [0x8515, 0x8516, 0x8517, 0x8518, 0x8519, 0x851A]
+        } else {
+            [target; 6]
+        };
+        let target_count = if target == 0x8513 { 6 } else { 1 };
+        if levels <= 0 || width <= 0 || height <= 0 {
+            let invalid_width = if levels <= 0 || width <= 0 { -1 } else { width };
+            let invalid_height = if height <= 0 { -1 } else { height };
+            self.TexImage2D(
+                targets[0],
+                0,
+                image_internalformat,
+                invalid_width,
+                invalid_height,
+                0,
+                format,
+                type_,
+                std::ptr::null(),
+            );
+            return;
+        }
+        let max_levels = 32 - (width.max(height) as u32).leading_zeros() as i32;
+        if levels > max_levels {
+            self.TexImage2D(
+                targets[0],
+                0,
+                image_internalformat,
+                -1,
+                height,
+                0,
+                format,
+                type_,
+                std::ptr::null(),
+            );
+            return;
+        }
+        for image_target in targets.iter().take(target_count) {
+            let mut level_width = width;
+            let mut level_height = height;
+            for level in 0..levels {
+                self.TexImage2D(
+                    *image_target,
+                    level,
+                    image_internalformat,
+                    level_width,
+                    level_height,
+                    0,
+                    format,
+                    type_,
+                    std::ptr::null(),
+                );
+                level_width = (level_width / 2).max(1);
+                level_height = (level_height / 2).max(1);
+            }
+        }
     }
     unsafe fn TexStorage3D(
         &mut self,
@@ -1661,7 +2411,10 @@ pub trait GLES {
         _height: GLsizei,
         _depth: GLsizei,
     ) {
-        log_once!("TexStorage3D (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "TexStorage3D (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
 
     // -- Framebuffer / renderbuffer (3.0) --
@@ -1678,7 +2431,10 @@ pub trait GLES {
         _mask: GLbitfield,
         _filter: GLenum,
     ) {
-        log_once!("BlitFramebuffer (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "BlitFramebuffer (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn RenderbufferStorageMultisample(
         &mut self,
@@ -1688,7 +2444,8 @@ pub trait GLES {
         _width: GLsizei,
         _height: GLsizei,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "RenderbufferStorageMultisample (OpenGL ES 3.0) not supported by this backend \
              [stubbed]"
         );
@@ -1701,7 +2458,8 @@ pub trait GLES {
         _level: GLint,
         _layer: GLint,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "FramebufferTextureLayer (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
@@ -1711,7 +2469,8 @@ pub trait GLES {
         _numAttachments: GLsizei,
         _attachments: *const GLenum,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "InvalidateFramebuffer (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
@@ -1725,15 +2484,22 @@ pub trait GLES {
         _width: GLsizei,
         _height: GLsizei,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "InvalidateSubFramebuffer (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
     unsafe fn ReadBuffer(&mut self, _src: GLenum) {
-        log_once!("ReadBuffer (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "ReadBuffer (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn DrawBuffers(&mut self, _n: GLsizei, _bufs: *const GLenum) {
-        log_once!("DrawBuffers (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "DrawBuffers (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn DrawRangeElements(
         &mut self,
@@ -1744,15 +2510,16 @@ pub trait GLES {
         _type_: GLenum,
         _indices: *const GLvoid,
     ) {
-        log_once!("DrawRangeElements (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "DrawRangeElements (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
-    unsafe fn ClearBufferiv(
-        &mut self,
-        _buffer: GLenum,
-        _drawbuffer: GLint,
-        _value: *const GLint,
-    ) {
-        log_once!("ClearBufferiv (OpenGL ES 3.0) not supported by this backend [stubbed]");
+    unsafe fn ClearBufferiv(&mut self, _buffer: GLenum, _drawbuffer: GLint, _value: *const GLint) {
+        log_unimplemented_gles_once!(
+            self,
+            "ClearBufferiv (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn ClearBufferuiv(
         &mut self,
@@ -1760,7 +2527,10 @@ pub trait GLES {
         _drawbuffer: GLint,
         _value: *const GLuint,
     ) {
-        log_once!("ClearBufferuiv (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "ClearBufferuiv (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn ClearBufferfv(
         &mut self,
@@ -1768,7 +2538,10 @@ pub trait GLES {
         _drawbuffer: GLint,
         _value: *const GLfloat,
     ) {
-        log_once!("ClearBufferfv (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "ClearBufferfv (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn ClearBufferfi(
         &mut self,
@@ -1777,49 +2550,88 @@ pub trait GLES {
         _depth: GLfloat,
         _stencil: GLint,
     ) {
-        log_once!("ClearBufferfi (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "ClearBufferfi (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
 
     // -- Query objects --
     unsafe fn GenQueries(&mut self, _n: GLsizei, _ids: *mut GLuint) {
-        log_once!("GenQueries (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "GenQueries (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn DeleteQueries(&mut self, _n: GLsizei, _ids: *const GLuint) {
-        log_once!("DeleteQueries (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "DeleteQueries (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn IsQuery(&mut self, _id: GLuint) -> GLboolean {
-        log_once!("IsQuery (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "IsQuery (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
         0
     }
     unsafe fn BeginQuery(&mut self, _target: GLenum, _id: GLuint) {
-        log_once!("BeginQuery (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "BeginQuery (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn EndQuery(&mut self, _target: GLenum) {
-        log_once!("EndQuery (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "EndQuery (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn GetQueryiv(&mut self, _target: GLenum, _pname: GLenum, _params: *mut GLint) {
-        log_once!("GetQueryiv (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "GetQueryiv (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn GetQueryObjectuiv(&mut self, _id: GLuint, _pname: GLenum, _params: *mut GLuint) {
-        log_once!("GetQueryObjectuiv (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "GetQueryObjectuiv (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
 
     // -- Sampler objects --
     unsafe fn GenSamplers(&mut self, _count: GLsizei, _samplers: *mut GLuint) {
-        log_once!("GenSamplers (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "GenSamplers (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn DeleteSamplers(&mut self, _count: GLsizei, _samplers: *const GLuint) {
-        log_once!("DeleteSamplers (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "DeleteSamplers (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn IsSampler(&mut self, _sampler: GLuint) -> GLboolean {
-        log_once!("IsSampler (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "IsSampler (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
         0
     }
     unsafe fn BindSampler(&mut self, _unit: GLuint, _sampler: GLuint) {
-        log_once!("BindSampler (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "BindSampler (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn SamplerParameteri(&mut self, _sampler: GLuint, _pname: GLenum, _param: GLint) {
-        log_once!("SamplerParameteri (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "SamplerParameteri (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn SamplerParameteriv(
         &mut self,
@@ -1827,17 +2639,16 @@ pub trait GLES {
         _pname: GLenum,
         _params: *const GLint,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "SamplerParameteriv (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
-    unsafe fn SamplerParameterf(
-        &mut self,
-        _sampler: GLuint,
-        _pname: GLenum,
-        _param: GLfloat,
-    ) {
-        log_once!("SamplerParameterf (OpenGL ES 3.0) not supported by this backend [stubbed]");
+    unsafe fn SamplerParameterf(&mut self, _sampler: GLuint, _pname: GLenum, _param: GLfloat) {
+        log_unimplemented_gles_once!(
+            self,
+            "SamplerParameterf (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn SamplerParameterfv(
         &mut self,
@@ -1845,7 +2656,8 @@ pub trait GLES {
         _pname: GLenum,
         _params: *const GLfloat,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "SamplerParameterfv (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
@@ -1855,7 +2667,8 @@ pub trait GLES {
         _pname: GLenum,
         _params: *mut GLint,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "GetSamplerParameteriv (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
@@ -1865,50 +2678,59 @@ pub trait GLES {
         _pname: GLenum,
         _params: *mut GLfloat,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "GetSamplerParameterfv (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
 
     // -- Transform feedback --
     unsafe fn BeginTransformFeedback(&mut self, _primitiveMode: GLenum) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "BeginTransformFeedback (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
     unsafe fn EndTransformFeedback(&mut self) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "EndTransformFeedback (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
     unsafe fn BindTransformFeedback(&mut self, _target: GLenum, _id: GLuint) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "BindTransformFeedback (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
     unsafe fn DeleteTransformFeedbacks(&mut self, _n: GLsizei, _ids: *const GLuint) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "DeleteTransformFeedbacks (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
     unsafe fn GenTransformFeedbacks(&mut self, _n: GLsizei, _ids: *mut GLuint) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "GenTransformFeedbacks (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
     unsafe fn IsTransformFeedback(&mut self, _id: GLuint) -> GLboolean {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "IsTransformFeedback (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
         0
     }
     unsafe fn PauseTransformFeedback(&mut self) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "PauseTransformFeedback (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
     unsafe fn ResumeTransformFeedback(&mut self) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "ResumeTransformFeedback (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
@@ -1919,7 +2741,8 @@ pub trait GLES {
         _varyings: *const *const GLchar,
         _bufferMode: GLenum,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "TransformFeedbackVaryings (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
@@ -1933,7 +2756,8 @@ pub trait GLES {
         _type_: *mut GLenum,
         _name: *mut GLchar,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "GetTransformFeedbackVarying (OpenGL ES 3.0) not supported by this backend \
              [stubbed]"
         );
@@ -1948,27 +2772,20 @@ pub trait GLES {
         _stride: GLsizei,
         _pointer: *const GLvoid,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "VertexAttribIPointer (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
-    unsafe fn GetVertexAttribIiv(
-        &mut self,
-        _index: GLuint,
-        _pname: GLenum,
-        _params: *mut GLint,
-    ) {
-        log_once!(
+    unsafe fn GetVertexAttribIiv(&mut self, _index: GLuint, _pname: GLenum, _params: *mut GLint) {
+        log_unimplemented_gles_once!(
+            self,
             "GetVertexAttribIiv (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
-    unsafe fn GetVertexAttribIuiv(
-        &mut self,
-        _index: GLuint,
-        _pname: GLenum,
-        _params: *mut GLuint,
-    ) {
-        log_once!(
+    unsafe fn GetVertexAttribIuiv(&mut self, _index: GLuint, _pname: GLenum, _params: *mut GLuint) {
+        log_unimplemented_gles_once!(
+            self,
             "GetVertexAttribIuiv (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
@@ -1980,7 +2797,10 @@ pub trait GLES {
         _z: GLint,
         _w: GLint,
     ) {
-        log_once!("VertexAttribI4i (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "VertexAttribI4i (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn VertexAttribI4ui(
         &mut self,
@@ -1990,28 +2810,42 @@ pub trait GLES {
         _z: GLuint,
         _w: GLuint,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "VertexAttribI4ui (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
     unsafe fn VertexAttribI4iv(&mut self, _index: GLuint, _v: *const GLint) {
-        log_once!("VertexAttribI4iv (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "VertexAttribI4iv (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn VertexAttribI4uiv(&mut self, _index: GLuint, _v: *const GLuint) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "VertexAttribI4uiv (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
 
     // -- Integer uniforms --
     unsafe fn Uniform1ui(&mut self, _location: GLint, _v0: GLuint) {
-        log_once!("Uniform1ui (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "Uniform1ui (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn Uniform2ui(&mut self, _location: GLint, _v0: GLuint, _v1: GLuint) {
-        log_once!("Uniform2ui (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "Uniform2ui (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn Uniform3ui(&mut self, _location: GLint, _v0: GLuint, _v1: GLuint, _v2: GLuint) {
-        log_once!("Uniform3ui (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "Uniform3ui (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn Uniform4ui(
         &mut self,
@@ -2021,47 +2855,40 @@ pub trait GLES {
         _v2: GLuint,
         _v3: GLuint,
     ) {
-        log_once!("Uniform4ui (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "Uniform4ui (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
-    unsafe fn Uniform1uiv(
-        &mut self,
-        _location: GLint,
-        _count: GLsizei,
-        _value: *const GLuint,
-    ) {
-        log_once!("Uniform1uiv (OpenGL ES 3.0) not supported by this backend [stubbed]");
+    unsafe fn Uniform1uiv(&mut self, _location: GLint, _count: GLsizei, _value: *const GLuint) {
+        log_unimplemented_gles_once!(
+            self,
+            "Uniform1uiv (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
-    unsafe fn Uniform2uiv(
-        &mut self,
-        _location: GLint,
-        _count: GLsizei,
-        _value: *const GLuint,
-    ) {
-        log_once!("Uniform2uiv (OpenGL ES 3.0) not supported by this backend [stubbed]");
+    unsafe fn Uniform2uiv(&mut self, _location: GLint, _count: GLsizei, _value: *const GLuint) {
+        log_unimplemented_gles_once!(
+            self,
+            "Uniform2uiv (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
-    unsafe fn Uniform3uiv(
-        &mut self,
-        _location: GLint,
-        _count: GLsizei,
-        _value: *const GLuint,
-    ) {
-        log_once!("Uniform3uiv (OpenGL ES 3.0) not supported by this backend [stubbed]");
+    unsafe fn Uniform3uiv(&mut self, _location: GLint, _count: GLsizei, _value: *const GLuint) {
+        log_unimplemented_gles_once!(
+            self,
+            "Uniform3uiv (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
-    unsafe fn Uniform4uiv(
-        &mut self,
-        _location: GLint,
-        _count: GLsizei,
-        _value: *const GLuint,
-    ) {
-        log_once!("Uniform4uiv (OpenGL ES 3.0) not supported by this backend [stubbed]");
+    unsafe fn Uniform4uiv(&mut self, _location: GLint, _count: GLsizei, _value: *const GLuint) {
+        log_unimplemented_gles_once!(
+            self,
+            "Uniform4uiv (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
-    unsafe fn GetUniformuiv(
-        &mut self,
-        _program: GLuint,
-        _location: GLint,
-        _params: *mut GLuint,
-    ) {
-        log_once!("GetUniformuiv (OpenGL ES 3.0) not supported by this backend [stubbed]");
+    unsafe fn GetUniformuiv(&mut self, _program: GLuint, _location: GLint, _params: *mut GLuint) {
+        log_unimplemented_gles_once!(
+            self,
+            "GetUniformuiv (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn UniformMatrix2x3fv(
         &mut self,
@@ -2070,7 +2897,8 @@ pub trait GLES {
         _transpose: GLboolean,
         _value: *const GLfloat,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "UniformMatrix2x3fv (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
@@ -2081,7 +2909,8 @@ pub trait GLES {
         _transpose: GLboolean,
         _value: *const GLfloat,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "UniformMatrix3x2fv (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
@@ -2092,7 +2921,8 @@ pub trait GLES {
         _transpose: GLboolean,
         _value: *const GLfloat,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "UniformMatrix2x4fv (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
@@ -2103,7 +2933,8 @@ pub trait GLES {
         _transpose: GLboolean,
         _value: *const GLfloat,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "UniformMatrix4x2fv (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
@@ -2114,7 +2945,8 @@ pub trait GLES {
         _transpose: GLboolean,
         _value: *const GLfloat,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "UniformMatrix3x4fv (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
@@ -2125,7 +2957,8 @@ pub trait GLES {
         _transpose: GLboolean,
         _value: *const GLfloat,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "UniformMatrix4x3fv (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
@@ -2138,7 +2971,8 @@ pub trait GLES {
         _uniformNames: *const *const GLchar,
         _uniformIndices: *mut GLuint,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "GetUniformIndices (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
@@ -2150,7 +2984,8 @@ pub trait GLES {
         _pname: GLenum,
         _params: *mut GLint,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "GetActiveUniformsiv (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
@@ -2159,7 +2994,8 @@ pub trait GLES {
         _program: GLuint,
         _uniformBlockName: *const GLchar,
     ) -> GLuint {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "GetUniformBlockIndex (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
         0xFFFF_FFFF // GL_INVALID_INDEX
@@ -2171,7 +3007,8 @@ pub trait GLES {
         _pname: GLenum,
         _params: *mut GLint,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "GetActiveUniformBlockiv (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
@@ -2183,7 +3020,8 @@ pub trait GLES {
         _length: *mut GLsizei,
         _uniformBlockName: *mut GLchar,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "GetActiveUniformBlockName (OpenGL ES 3.0) not supported by this backend \
              [stubbed]"
         );
@@ -2194,7 +3032,8 @@ pub trait GLES {
         _uniformBlockIndex: GLuint,
         _uniformBlockBinding: GLuint,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "UniformBlockBinding (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
@@ -2207,7 +3046,8 @@ pub trait GLES {
         _count: GLsizei,
         _instanceCount: GLsizei,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "DrawArraysInstanced (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
@@ -2219,39 +3059,57 @@ pub trait GLES {
         _indices: *const GLvoid,
         _instanceCount: GLsizei,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "DrawElementsInstanced (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
     unsafe fn VertexAttribDivisor(&mut self, _index: GLuint, _divisor: GLuint) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "VertexAttribDivisor (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
     }
 
     // -- Sync objects --
+    /// Returns `true` if [GLES::FenceSync] and friends are backed by real
+    /// driver sync objects. When `false`, `gles_guest` emulates fences
+    /// itself (see the comment above `glFenceSync` there).
+    fn supports_sync_objects(&self) -> bool {
+        false
+    }
     unsafe fn FenceSync(&mut self, _condition: GLenum, _flags: GLbitfield) -> usize {
-        log_once!("FenceSync (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "FenceSync (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
         0
     }
     unsafe fn IsSync(&mut self, _sync: usize) -> GLboolean {
-        log_once!("IsSync (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "IsSync (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
         0
     }
     unsafe fn DeleteSync(&mut self, _sync: usize) {
-        log_once!("DeleteSync (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "DeleteSync (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
-    unsafe fn ClientWaitSync(
-        &mut self,
-        _sync: usize,
-        _flags: GLbitfield,
-        _timeout: u64,
-    ) -> GLenum {
-        log_once!("ClientWaitSync (OpenGL ES 3.0) not supported by this backend [stubbed]");
+    unsafe fn ClientWaitSync(&mut self, _sync: usize, _flags: GLbitfield, _timeout: u64) -> GLenum {
+        log_unimplemented_gles_once!(
+            self,
+            "ClientWaitSync (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
         0
     }
     unsafe fn WaitSync(&mut self, _sync: usize, _flags: GLbitfield, _timeout: u64) {
-        log_once!("WaitSync (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "WaitSync (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn GetSynciv(
         &mut self,
@@ -2261,23 +3119,38 @@ pub trait GLES {
         _length: *mut GLsizei,
         _values: *mut GLint,
     ) {
-        log_once!("GetSynciv (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "GetSynciv (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
 
     // -- 64-bit / indexed getters --
     unsafe fn GetInteger64v(&mut self, _pname: GLenum, _data: *mut i64) {
-        log_once!("GetInteger64v (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "GetInteger64v (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn GetIntegeri_v(&mut self, _target: GLenum, _index: GLuint, _data: *mut GLint) {
-        log_once!("GetIntegeri_v (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "GetIntegeri_v (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn GetInteger64i_v(&mut self, _target: GLenum, _index: GLuint, _data: *mut i64) {
-        log_once!("GetInteger64i_v (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "GetInteger64i_v (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
 
     // -- Program binary --
     unsafe fn ProgramParameteri(&mut self, _program: GLuint, _pname: GLenum, _value: GLint) {
-        log_once!("ProgramParameteri (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "ProgramParameteri (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn ProgramBinary(
         &mut self,
@@ -2286,7 +3159,10 @@ pub trait GLES {
         _binary: *const GLvoid,
         _length: GLsizei,
     ) {
-        log_once!("ProgramBinary (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "ProgramBinary (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
     unsafe fn GetProgramBinary(
         &mut self,
@@ -2296,20 +3172,23 @@ pub trait GLES {
         _binaryFormat: *mut GLenum,
         _binary: *mut GLvoid,
     ) {
-        log_once!("GetProgramBinary (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "GetProgramBinary (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
     }
 
     // -- Misc 3.0 --
     unsafe fn GetStringi(&mut self, _name: GLenum, _index: GLuint) -> *const GLubyte {
-        log_once!("GetStringi (OpenGL ES 3.0) not supported by this backend [stubbed]");
+        log_unimplemented_gles_once!(
+            self,
+            "GetStringi (OpenGL ES 3.0) not supported by this backend [stubbed]"
+        );
         std::ptr::null()
     }
-    unsafe fn GetFragDataLocation(
-        &mut self,
-        _program: GLuint,
-        _name: *const GLchar,
-    ) -> GLint {
-        log_once!(
+    unsafe fn GetFragDataLocation(&mut self, _program: GLuint, _name: *const GLchar) -> GLint {
+        log_unimplemented_gles_once!(
+            self,
             "GetFragDataLocation (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
         -1
@@ -2322,8 +3201,178 @@ pub trait GLES {
         _bufSize: GLsizei,
         _params: *mut GLint,
     ) {
-        log_once!(
+        log_unimplemented_gles_once!(
+            self,
             "GetInternalformativ (OpenGL ES 3.0) not supported by this backend [stubbed]"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GLES;
+
+    struct UnsupportedPointStateBackend;
+
+    impl GLES for UnsupportedPointStateBackend {}
+
+    #[test]
+    fn fixed_function_point_state_is_safe_when_backend_does_not_support_it() {
+        let mut gles = UnsupportedPointStateBackend;
+        let attenuation = [1.0, 0.0, 0.0];
+        let attenuation_fixed = [1 << 16, 0, 0];
+
+        unsafe {
+            gles.PointSize(1.0);
+            gles.PointSizex(1 << 16);
+            gles.PointParameterf(0x8129, 1.0);
+            gles.PointParameterx(0x8129, 1 << 16);
+            gles.PointParameterfv(0x8129, attenuation.as_ptr());
+            gles.PointParameterxv(0x8129, attenuation_fixed.as_ptr());
+        }
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct ProfileBackend {
+        es2: bool,
+        es3: bool,
+        translator: bool,
+        native_es1: bool,
+        gles1_on_gl2: bool,
+        pvrtc: bool,
+        vao: bool,
+    }
+
+    impl GLES for ProfileBackend {
+        fn is_es2(&self) -> bool {
+            self.es2
+        }
+
+        fn is_es3(&self) -> bool {
+            self.es3
+        }
+
+        fn is_translator(&self) -> bool {
+            self.translator
+        }
+
+        fn is_native_es1(&self) -> bool {
+            self.native_es1
+        }
+
+        fn is_gles1_on_gl2(&self) -> bool {
+            self.gles1_on_gl2
+        }
+
+        fn pvrtc_native(&self) -> bool {
+            self.pvrtc
+        }
+
+        fn supports_vao_oes(&self) -> bool {
+            self.vao
+        }
+    }
+
+    fn profile_backends() -> [(ProfileBackend, &'static str); 6] {
+        [
+            (
+                ProfileBackend {
+                    es2: true,
+                    es3: true,
+                    ..Default::default()
+                },
+                "OpenGL ES 3.0",
+            ),
+            (
+                ProfileBackend {
+                    es2: true,
+                    ..Default::default()
+                },
+                "OpenGL ES 2.0",
+            ),
+            (
+                ProfileBackend {
+                    es2: true,
+                    translator: true,
+                    ..Default::default()
+                },
+                "OpenGL ES 1.1 translated through OpenGL ES 2.0",
+            ),
+            (
+                ProfileBackend {
+                    native_es1: true,
+                    ..Default::default()
+                },
+                "OpenGL ES 1.1",
+            ),
+            (
+                ProfileBackend {
+                    gles1_on_gl2: true,
+                    ..Default::default()
+                },
+                "OpenGL ES 1.1 emulated on desktop OpenGL 2.1",
+            ),
+            (ProfileBackend::default(), "unknown GLES profile"),
+        ]
+    }
+
+    #[test]
+    fn diagnostic_profile_identifies_guest_gles_version() {
+        for (backend, expected) in profile_backends() {
+            assert_eq!(backend.diagnostic_profile(), expected);
+        }
+    }
+
+    // ES 2/3 contexts need the shader presenter; ES 1 translation has its
+    // own path. Tracing must preserve that choice and the guest API version.
+    // https://developer.apple.com/library/archive/documentation/3DDrawing/Conceptual/OpenGLES_ProgrammingGuide/OpenGLESontheiPhone/OpenGLESontheiPhone.html
+    #[test]
+    fn logging_wrapper_preserves_rendering_profile() {
+        for (backend, profile) in profile_backends() {
+            for verbose in [false, true] {
+                let wrapped = crate::gles::LoggingGLES {
+                    inner: Box::new(backend).into(),
+                    verbose,
+                };
+                assert_eq!(
+                    wrapped.is_es2() && !wrapped.is_translator(),
+                    backend.is_es2() && !backend.is_translator(),
+                    "tracing changed the presenter for {profile}"
+                );
+                assert_eq!(wrapped.is_es3(), backend.is_es3());
+                assert_eq!(wrapped.diagnostic_profile(), profile);
+            }
+        }
+    }
+
+    #[test]
+    fn logging_wrapper_preserves_texture_and_vertex_array_support() {
+        for pvrtc in [false, true] {
+            for vao in [false, true] {
+                let wrapped = crate::gles::LoggingGLES {
+                    inner: Box::new(ProfileBackend {
+                        pvrtc,
+                        vao,
+                        ..Default::default()
+                    }).into(),
+                    verbose: false,
+                };
+                assert_eq!(wrapped.pvrtc_native(), pvrtc);
+                assert_eq!(wrapped.supports_vao_oes(), vao);
+            }
+        }
+    }
+
+    #[test]
+    fn guest_call_guard_tracks_nested_calls_and_restores_state() {
+        assert!(!super::guest_gles_call_active());
+        let outer = super::GuestGlesCallGuard::enter();
+        assert!(super::guest_gles_call_active());
+        let inner = super::GuestGlesCallGuard::enter();
+        assert!(super::guest_gles_call_active());
+        drop(inner);
+        assert!(super::guest_gles_call_active());
+        drop(outer);
+        assert!(!super::guest_gles_call_active());
     }
 }

@@ -372,6 +372,20 @@ fn copy_item_recursive(env: &mut Environment, src: &GuestPath, dst: &GuestPath) 
     }
 }
 
+/// Fills `*error` with a `NSCocoaErrorDomain` "no such file" error, if the
+/// caller asked for one. Shared by the directory-listing methods, which all
+/// report a missing or unreadable directory the same way.
+fn set_read_no_such_file_error(env: &mut Environment, error: MutPtr<id>) {
+    if error.is_null() {
+        return;
+    }
+    let domain = get_static_str(env, NSCocoaErrorDomain);
+    let ns_error = msg_class![env; NSError alloc];
+    let ns_error =
+        msg![env; ns_error initWithDomain:domain code:NSFileReadNoSuchFileError userInfo:nil];
+    env.mem.write(error, ns_error);
+}
+
 #[derive(Default)]
 pub struct State {
     default_manager: Option<id>,
@@ -457,6 +471,68 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 // MARK: - Discovering Directory Contents
+
+// `-[NSFileManager
+// contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:]`
+//
+// Unlike `contentsOfDirectoryAtPath:error:`, this returns the full `NSURL`s of
+// the directory's immediate children, not bare file names, and it honours
+// `NSDirectoryEnumerationSkipsHiddenFiles`.
+//
+// `keys` is only a prefetch hint for the resource values the caller intends to
+// read later (`NSURLResourceKey`s); the returned URLs carry those values
+// lazily anyway, so it is accepted and ignored.
+//
+// The other enumeration options do not apply here: this method never descends
+// into subdirectories, and package-vs-directory treatment would require the
+// (not modelled) iOS package concept.
+- (id)contentsOfDirectoryAtURL:(id)url
+   includingPropertiesForKeys:(id)keys
+                      options:(NSUInteger)options
+                        error:(MutPtr<id>)error {
+    let _ = keys;
+
+    let path: id = if url.is_null() {
+        nil
+    } else {
+        msg![env; url path]
+    };
+    if path.is_null() {
+        set_read_no_such_file_error(env, error);
+        return nil;
+    }
+
+    let path = ns_string::to_rust_string(env, path);
+    // A trailing slash (from `URLByAppendingPathComponent:isDirectory:YES`)
+    // would otherwise produce a doubled separator when joining child names.
+    let base = path.trim_end_matches('/');
+    let base = if base.is_empty() { "/" } else { base };
+
+    let Ok(names) = env.fs.enumerate(GuestPath::new(base)) else {
+        set_read_no_such_file_error(env, error);
+        return nil;
+    };
+    let names: Vec<String> = names.map(|name| name.to_string()).collect();
+
+    let child_urls: Vec<id> = names
+        .iter()
+        .filter(|name| {
+            options & NSDirectoryEnumerationSkipsHiddenFiles == 0 || !name.starts_with('.')
+        })
+        .map(|name| {
+            let child = if base.ends_with('/') {
+                format!("{base}{name}")
+            } else {
+                format!("{base}/{name}")
+            };
+            let ns_child_path = ns_string::from_rust_string(env, child);
+            msg_class![env; NSURL fileURLWithPath:ns_child_path]
+        })
+        .collect();
+
+    let contents = ns_array::from_vec(env, child_urls);
+    autorelease(env, contents)
+}
 
 - (id)contentsOfDirectoryAtPath:(id)path
                           error:(MutPtr<id>)error {
@@ -911,6 +987,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     nil
 }
 
+- (id)ubiquityIdentityToken {
+    nil
+}
+
 - (bool)isUbiquitousItemAtURL:(id)_url {
     // iCloud not supported
     false
@@ -930,6 +1010,19 @@ pub const CLASSES: ClassExports = objc_classes! {
     false
 }
 
+- (id)displayNameAtPath:(id)path {
+    log_dbg!("NSFileManager displayNameAtPath: {:?}", path);
+    if path.is_null() {
+        return nil;
+    }
+    let path_str = ns_string::to_rust_string(env, path);
+    let last_component = std::path::Path::new(path_str.as_ref())
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(&path_str);
+    ns_string::from_rust_string(env, last_component.to_string())
+}
+
 // MARK: - Determining Access to Files
 
 - (bool)fileExistsAtPath:(id)path {
@@ -937,7 +1030,23 @@ pub const CLASSES: ClassExports = objc_classes! {
         return false;
     }
     let path = ns_string::to_rust_string(env, path);
-    env.fs.exists(GuestPath::new(&path))
+    let exists = env
+        .fs
+        .resolve_case_insensitive_path(GuestPath::new(&path))
+        .is_some();
+    let lower_path = path.to_ascii_lowercase();
+    if crate::env_flag_cached!("TOUCHHLE_TRACE_RESOURCES")
+        && [".fnt", ".png", ".plist", ".jpg", ".jpeg"]
+            .iter()
+            .any(|extension| lower_path.ends_with(extension))
+    {
+        static RESOURCE_TRACE_COUNT: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        if RESOURCE_TRACE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 300 {
+            log!("[RESOURCE-TRACE] fileExists path={:?} exists={}", path, exists);
+        }
+    }
+    exists
 }
 
 - (bool)fileExistsAtPath:(id)path
@@ -950,11 +1059,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 
     let path_str = ns_string::to_rust_string(env, path);
-    let guest_path = GuestPath::new(&path_str);
-
-    if env.fs.exists(guest_path) {
+    if let Some(guest_path) = env
+        .fs
+        .resolve_case_insensitive_path(GuestPath::new(&path_str))
+    {
         if !is_dir_ptr.is_null() {
-            let is_dir = env.fs.is_dir(guest_path);
+            let is_dir = env.fs.is_dir(&guest_path);
             env.mem.write(is_dir_ptr, is_dir);
         }
         true
@@ -971,7 +1081,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         return false;
     }
     let path = ns_string::to_rust_string(env, path);
-    env.fs.exists(GuestPath::new(&path)) // All existing files are readable
+    env.fs
+        .resolve_case_insensitive_path(GuestPath::new(&path))
+        .is_some() // All existing files are readable
 }
 
 - (bool)isWritableFileAtPath:(id)path {
@@ -979,7 +1091,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         return false;
     }
     let path = ns_string::to_rust_string(env, path);
-    env.fs.exists(GuestPath::new(&path)) // All existing files are writable
+    env.fs
+        .resolve_case_insensitive_path(GuestPath::new(&path))
+        .is_some() // All existing files are writable
 }
 
 - (bool)isExecutableFileAtPath:(id)path {
@@ -989,7 +1103,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     // We don't support execution right now, but for compatibility might want to
     // return true for certain files
     let path = ns_string::to_rust_string(env, path);
-    env.fs.exists(GuestPath::new(&path))
+    env.fs
+        .resolve_case_insensitive_path(GuestPath::new(&path))
+        .is_some()
 }
 
 - (bool)isDeletableFileAtPath:(id)path {
@@ -997,7 +1113,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         return false;
     }
     let path = ns_string::to_rust_string(env, path);
-    env.fs.exists(GuestPath::new(&path)) // All existing files are deletable
+    env.fs
+        .resolve_case_insensitive_path(GuestPath::new(&path))
+        .is_some() // All existing files are deletable
 }
 
 // MARK: - Getting and Setting Attributes
@@ -1015,9 +1133,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 
     let path_str = ns_string::to_rust_string(env, path);
-    let guest_path = GuestPath::new(&path_str);
-
-    if !env.fs.exists(guest_path) {
+    let Some(guest_path) = env
+        .fs
+        .resolve_case_insensitive_path(GuestPath::new(&path_str))
+    else {
         if !error.is_null() {
             let domain = get_static_str(env, NSCocoaErrorDomain);
             let ns_error = msg_class![env; NSError alloc];
@@ -1025,10 +1144,14 @@ pub const CLASSES: ClassExports = objc_classes! {
             env.mem.write(error, ns_error);
         }
         return nil;
-    }
+    };
 
-    let is_dir = env.fs.is_dir(guest_path);
-    let file_size = if is_dir { 0 } else { env.fs.read(guest_path).map(|d| d.len()).unwrap_or(0) };
+    let is_dir = env.fs.is_dir(&guest_path);
+    let file_size = if is_dir {
+        0
+    } else {
+        env.fs.read(&guest_path).map(|d| d.len()).unwrap_or(0)
+    };
 
     let dict: id = msg_class![env; NSMutableDictionary dictionary];
 
@@ -1135,8 +1258,20 @@ pub const CLASSES: ClassExports = objc_classes! {
         return true;
     }
 
-    let Ok(d1) = env.fs.read(GuestPath::new(&p1)) else { return false };
-    let Ok(d2) = env.fs.read(GuestPath::new(&p2)) else { return false };
+    let Some(p1) = env
+        .fs
+        .resolve_case_insensitive_path(GuestPath::new(&p1))
+    else {
+        return false;
+    };
+    let Some(p2) = env
+        .fs
+        .resolve_case_insensitive_path(GuestPath::new(&p2))
+    else {
+        return false;
+    };
+    let Ok(d1) = env.fs.read(&p1) else { return false };
+    let Ok(d2) = env.fs.read(&p2) else { return false };
 
     d1 == d2
 }

@@ -21,6 +21,8 @@ use std::io::Read;
 
 mod arabic;
 
+/// Cloning is cheap: the parsed font and its file data are shared.
+#[derive(Clone)]
 pub struct Font {
     /// `None` only for the phantom-default `Font` returned via
     /// [`Default`] when the objc runtime needs a placeholder for a
@@ -29,7 +31,7 @@ pub struct Font {
     /// this to `Some(...)`.
     font: Option<rusttype::Font<'static>>,
     /// Raw font file bytes — needed for TrueType table access (CGFontCopyTableForTag).
-    raw_data: Option<Vec<u8>>,
+    raw_data: Option<std::sync::Arc<Vec<u8>>>,
 }
 
 impl Default for Font {
@@ -79,6 +81,11 @@ pub struct RasterGlyph<'a> {
     origin: (f32, f32),
     dimensions: (i32, i32),
     pixels: &'a [f32],
+    /// How many glyph bitmap pixels one user-space unit covers. 1.0 for text
+    /// rasterised at its nominal size; 2.0 when the glyph was rasterised for a
+    /// context that is scaled up (e.g. touchHLE's `ui_scale` back buffer), so
+    /// small text stays sharp instead of being blown up pixel-by-pixel.
+    raster_scale: f32,
 }
 impl RasterGlyph<'_> {
     /// Get the x and y co-ordinates the glyph should be drawn at.
@@ -88,6 +95,10 @@ impl RasterGlyph<'_> {
     /// Get the dimensions, in pixels, of the glyph.
     pub fn dimensions(&self) -> (i32, i32) {
         self.dimensions
+    }
+    /// Get the rasterisation scale: glyph pixels per user-space unit.
+    pub fn raster_scale(&self) -> f32 {
+        self.raster_scale
     }
     /// Get the coverage at the given co-ordinates within the glyph.
     pub fn pixel_at(&self, coords: (i32, i32)) -> f32 {
@@ -102,7 +113,84 @@ impl RasterGlyph<'_> {
 
 impl Font {
     pub fn glyph_id_for_char(&self, c: u16) -> GlyphId {
-        self.rt().glyph(char::from_u32(c as u32).unwrap()).id()
+        self.glyph_id_for_unicode(char::from_u32(c as u32).unwrap())
+    }
+
+    /// Look up a glyph using the font's Unicode cmap for a full codepoint.
+    /// Unlike `glyph_id_for_char`, this also supports supplementary-plane
+    /// characters that cannot be represented by a single UTF-16 code unit.
+    pub fn glyph_id_for_unicode(&self, c: char) -> GlyphId {
+        self.rt().glyph(c).id()
+    }
+
+    /// Guest-provided glyph IDs may belong to another font (for example,
+    /// when a requested font was substituted). RustType panics on IDs outside
+    /// this font's glyph range, so use the missing-glyph outline instead.
+    fn glyph(&self, glyph_id: GlyphId) -> rusttype::Glyph<'_> {
+        let font = self.rt();
+        let glyph_id = if (glyph_id.0 as usize) < font.glyph_count() {
+            glyph_id
+        } else {
+            GlyphId(0)
+        };
+        font.glyph(glyph_id)
+    }
+
+    /// OpenType name record: 1=family, 2=style, 4=full, 6=PostScript.
+    /// Keep the identity of application fonts through Core Text and UIKit.
+    pub fn name(&self, name_id: u16) -> Option<String> {
+        self.table_data(0x6e616d65)
+            .and_then(|table| name_from_table(&table, name_id))
+    }
+
+    /// Core Text's symbolic traits from the actual font data.
+    pub fn symbolic_traits(&self) -> u32 {
+        let mut traits = 0;
+        if let Some(head) = self.table_data(0x68656164) {
+            if let Some(bytes) = head.get(44..46) {
+                let style = u16::from_be_bytes([bytes[0], bytes[1]]);
+                if style & 1 != 0 {
+                    traits |= 1 << 1;
+                } // bold
+                if style & 2 != 0 {
+                    traits |= 1;
+                } // italic
+            }
+        }
+        if let Some(post) = self.table_data(0x706f7374) {
+            if let Some(bytes) = post.get(12..16) {
+                if u32::from_be_bytes(bytes.try_into().unwrap()) != 0 {
+                    traits |= 1 << 10;
+                }
+            }
+        }
+        // OpenType OS/2: width class, family class and selection flags.
+        // https://learn.microsoft.com/en-us/typography/opentype/spec/os2
+        if let Some(os2) = self.table_data(0x4f532f32) {
+            if let Some(width) = os2.get(6..8) {
+                let width = u16::from_be_bytes(width.try_into().unwrap());
+                if (1..5).contains(&width) {
+                    traits |= 1 << 6;
+                }
+                if (6..=9).contains(&width) {
+                    traits |= 1 << 5;
+                }
+            }
+            if let Some(selection) = os2.get(62..64) {
+                let selection = u16::from_be_bytes(selection.try_into().unwrap());
+                if selection & 1 != 0 {
+                    traits |= 1;
+                }
+                if selection & (1 << 5) != 0 {
+                    traits |= 1 << 1;
+                }
+            }
+            if let Some(class) = os2.get(30..32) {
+                let class = u16::from_be_bytes(class.try_into().unwrap()) >> 8;
+                traits |= u32::from(class) << 28;
+            }
+        }
+        traits
     }
 
     /// Returns the total number of glyphs in the font.
@@ -126,17 +214,129 @@ impl Font {
         2048
     }
 
+    /// The rusttype [Scale] at which one em is `font_size` pixels, which is
+    /// what Core Graphics means by a font size. rusttype's scale is the
+    /// height from descent to ascent instead, so the two differ by a factor
+    /// that depends on the font: about 1.12 for the bundled fonts (hence the
+    /// UIKit fudge factor in [scale]), but over 1.5 for e.g. Papyrus.
+    fn em_scale(&self, font_size: f32) -> Scale {
+        let v_metrics = self.rt().v_metrics_unscaled();
+        let height_per_em = (v_metrics.ascent - v_metrics.descent) / self.units_per_em() as f32;
+        Scale::uniform(font_size * height_per_em)
+    }
+
+    /// Returns the ascent, descent and line gap in design units.
+    pub fn design_v_metrics(&self) -> (f32, f32, f32) {
+        let v_metrics = self.rt().v_metrics_unscaled();
+        (v_metrics.ascent, v_metrics.descent, v_metrics.line_gap)
+    }
+
     /// Returns the advance width (in design units) for a glyph.
     pub fn glyph_advance(&self, glyph_id: GlyphId) -> i32 {
         let upm = self.units_per_em() as f32;
-        let g = self.rt().glyph(glyph_id).scaled(Scale::uniform(upm));
+        let g = self.glyph(glyph_id).scaled(self.em_scale(upm));
         g.h_metrics().advance_width.round() as i32
+    }
+
+    /// The scale used for glyph metrics. `em_metrics` follows Core Text,
+    /// where a font size is a number of points per em (the `--fix-text`
+    /// behavior); otherwise the historical 1.125x fudge factor is kept so
+    /// apps that were laid out against it do not move or disappear.
+    fn metrics_scale(&self, font_size: f32, em_metrics: bool) -> Scale {
+        if em_metrics {
+            self.em_scale(font_size)
+        } else {
+            scale(font_size)
+        }
+    }
+
+    pub(crate) fn glyph_advance_at_size(
+        &self,
+        glyph_id: GlyphId,
+        font_size: f32,
+        em_metrics: bool,
+    ) -> f32 {
+        self.glyph(glyph_id)
+            .scaled(self.metrics_scale(font_size, em_metrics))
+            .h_metrics()
+            .advance_width
+    }
+
+    pub(crate) fn glyph_positions_at_size(
+        &self,
+        font_size: f32,
+        glyphs: &[GlyphId],
+        em_metrics: bool,
+    ) -> Vec<f32> {
+        let font_scale = self.metrics_scale(font_size, em_metrics);
+        let mut previous: Option<GlyphId> = None;
+        let mut x = 0.0;
+        glyphs
+            .iter()
+            .map(|glyph_id| {
+                let glyph = self.glyph(*glyph_id);
+                let glyph_id = glyph.id();
+                if let Some(previous) = previous {
+                    x += self.rt().pair_kerning(font_scale, previous, glyph_id);
+                }
+                let position = x;
+                x += glyph.scaled(font_scale).h_metrics().advance_width;
+                previous = Some(glyph_id);
+                position
+            })
+            .collect()
+    }
+
+    pub(crate) fn glyph_bbox_at_size(
+        &self,
+        glyph_id: GlyphId,
+        font_size: f32,
+        em_metrics: bool,
+    ) -> (f32, f32, f32, f32) {
+        let glyph = self
+            .glyph(glyph_id)
+            .scaled(self.metrics_scale(font_size, em_metrics))
+            .positioned(Point { x: 0.0, y: 0.0 });
+        match glyph.pixel_bounding_box() {
+            Some(bb) => (
+                bb.min.x as f32,
+                // As in `glyph_bbox`, CoreText returns a baseline-relative
+                // rect in a y-up coordinate system, while rusttype's raster
+                // bounds have y increasing downwards.
+                -(bb.max.y as f32),
+                (bb.max.x - bb.min.x) as f32,
+                (bb.max.y - bb.min.y) as f32,
+            ),
+            None => (0.0, 0.0, 0.0, 0.0),
+        }
+    }
+
+    /// Advance of a simple, horizontal glyph sequence in Core Text points.
+    /// With `em_metrics` it measures the way Core Text does; otherwise the
+    /// historical scale is used (see [Self::metrics_scale]).
+    pub(crate) fn text_advance_at_size(
+        &self,
+        font_size: f32,
+        text: &str,
+        em_metrics: bool,
+    ) -> f32 {
+        let glyphs: Vec<_> = text
+            .chars()
+            .map(|ch| self.glyph_id_for_unicode(ch))
+            .collect();
+        let positions = self.glyph_positions_at_size(font_size, &glyphs, em_metrics);
+        positions
+            .last()
+            .zip(glyphs.last())
+            .map_or(0.0, |(x, glyph)| {
+                x + self.glyph_advance_at_size(*glyph, font_size, em_metrics)
+            })
     }
 
     /// Returns the left side bearing (in design units) for a glyph.
     pub fn glyph_left_side_bearing(&self, glyph_id: GlyphId) -> i32 {
         let upm = self.units_per_em() as f32;
-        let g = self.rt().glyph(glyph_id).scaled(Scale::uniform(upm));
+        let g = self.glyph(glyph_id).scaled(self.em_scale(upm));
         g.h_metrics().left_side_bearing.round() as i32
     }
 
@@ -145,13 +345,18 @@ impl Font {
     /// returns a zero rect.
     pub fn glyph_bbox(&self, glyph_id: GlyphId) -> (f32, f32, f32, f32) {
         let upm = self.units_per_em() as f32;
-        let g = self.rt().glyph(glyph_id)
-            .scaled(Scale::uniform(upm))
+        let g = self
+            .glyph(glyph_id)
+            .scaled(self.em_scale(upm))
             .positioned(Point { x: 0.0, y: 0.0 });
         match g.pixel_bounding_box() {
             Some(bb) => {
                 let x = bb.min.x as f32;
-                let y = bb.min.y as f32;
+                // rusttype's raster bounds use a top-left origin with y
+                // increasing downwards. CGFont glyph bounds are in the
+                // Core Graphics font coordinate system (baseline origin,
+                // y increasing upwards), so the lower edge is -bb.max.y.
+                let y = -(bb.max.y as f32);
                 let w = (bb.max.x - bb.min.x) as f32;
                 let h = (bb.max.y - bb.min.y) as f32;
                 (x, y, w, h)
@@ -162,7 +367,7 @@ impl Font {
 
     /// Returns raw bytes of the font data (for table access).
     pub fn raw_data(&self) -> Option<&[u8]> {
-        self.raw_data.as_deref()
+        self.raw_data.as_deref().map(Vec::as_slice)
     }
 
     /// Parse and return the raw data for a specific TrueType/OpenType table
@@ -212,7 +417,7 @@ impl Font {
 
         Font {
             font: Some(font),
-            raw_data: Some(raw_copy),
+            raw_data: Some(std::sync::Arc::new(raw_copy)),
         }
     }
 
@@ -229,7 +434,7 @@ impl Font {
 
         Some(Font {
             font: Some(font),
-            raw_data: Some(raw_copy),
+            raw_data: Some(std::sync::Arc::new(raw_copy)),
         })
     }
 
@@ -281,13 +486,13 @@ impl Font {
     pub fn sans_bold_ar() -> Font {
         Self::from_resource_file("NotoSansArabic-Bold.ttf")
     }
-pub fn sans_regular_zh() -> Font {
-    Self::from_resource_file("NotoSansSC-Regular.otf")
-}
+    pub fn sans_regular_zh() -> Font {
+        Self::from_resource_file("NotoSansSC-Regular.otf")
+    }
 
-pub fn sans_bold_zh() -> Font {
-    Self::from_resource_file("NotoSansSC-Bold.otf")
-}
+    pub fn sans_bold_zh() -> Font {
+        Self::from_resource_file("NotoSansSC-Bold.otf")
+    }
 
     pub fn ascent(&self, font_size: f32) -> f32 {
         let v_metrics = self.rt().v_metrics(scale(font_size));
@@ -317,7 +522,10 @@ pub fn sans_bold_zh() -> Font {
         // will actually be drawn (see [arabic::shape_line_for_display]).
         let line = arabic::shape_line_for_display(line);
 
-        for glyph in self.rt().layout(&line, scale(font_size), Default::default()) {
+        for glyph in self
+            .rt()
+            .layout(&line, scale(font_size), Default::default())
+        {
             let position = glyph.position();
             let h_metrics = glyph.unpositioned().h_metrics();
 
@@ -491,11 +699,47 @@ pub fn sans_bold_zh() -> Font {
         origin: (f32, f32),
         wrap: Option<(f32, WrapMode)>,
         alignment: TextAlignment,
+        draw_glyph: F,
+    ) {
+        self.draw_with_scale(font_size, text, origin, wrap, alignment, 1.0, draw_glyph);
+    }
+
+    /// Like [Self::draw], but rasterises each glyph at `raster_scale` times
+    /// its nominal size.
+    ///
+    /// Small text drawn into a context that is scaled up (touchHLE renders
+    /// every layer at [crate::Options::ui_scale] times the point size) would
+    /// otherwise be rasterised at one glyph pixel per point and then blown up,
+    /// which looks blocky. Rasterising at the target resolution and reporting
+    /// the glyph in user-space units keeps the text sharp.
+    ///
+    /// The reported [RasterGlyph] then has `raster_scale > 1`: `dimensions()`
+    /// is still in bitmap pixels while `origin()` is in user-space units, so
+    /// callers must divide the size by `raster_scale()` before drawing.
+    pub fn draw_with_scale<F: FnMut(RasterGlyph)>(
+        &self,
+        font_size: f32,
+        text: &str,
+        origin: (f32, f32),
+        wrap: Option<(f32, WrapMode)>,
+        alignment: TextAlignment,
+        raster_scale: f32,
         mut draw_glyph: F,
     ) {
+        let raster_scale = if raster_scale.is_finite() && raster_scale > 0.0 {
+            raster_scale
+        } else {
+            1.0
+        };
         let lines = self.break_lines(font_size, text, wrap);
 
-        let ascent = self.rt().v_metrics(scale(font_size)).ascent;
+        // Layout happens in bitmap pixels so that glyphs are rasterised at the
+        // full resolution they will occupy on screen; the resulting positions
+        // are converted back to user-space units (by dividing by
+        // `raster_scale`) when the glyph is reported. With `raster_scale` of
+        // 1.0 this is exactly the old behaviour.
+        let layout_font_size = font_size * raster_scale;
+        let layout_ascent = self.rt().v_metrics(scale(layout_font_size)).ascent;
         let (line_height, line_gap) = self.line_height_and_gap(font_size);
 
         // RustType requires a "draw pixel" callback that will be called for
@@ -506,8 +750,6 @@ pub fn sans_bold_zh() -> Font {
         // a temporary bitmap for the glyph, and then the caller of this
         // function can provide a "draw glyph" callback that can do whatever it
         // wants with this bitmap.
-        // TODO: Do we need to increase the font size when scale transforms are
-        //       used, to avoid blurry text?
         let mut glyph_bitmap: Vec<f32> = Vec::new();
 
         for (line_idx, (line_width, line_text)) in lines.iter().enumerate() {
@@ -517,16 +759,17 @@ pub fn sans_bold_zh() -> Font {
                 TextAlignment::Right => -line_width,
             };
 
-            let baseline = origin.1 + ascent + line_idx as f32 * (line_gap + line_height);
+            let baseline = (origin.1 + line_idx as f32 * (line_gap + line_height)) * raster_scale
+                + layout_ascent;
 
             // Reshape/reorder Arabic text into visual order before layout.
             let shaped_line = arabic::shape_line_for_display(line_text);
 
             for glyph in self.rt().layout(
                 &shaped_line,
-                scale(font_size),
+                scale(layout_font_size),
                 Point {
-                    x: origin.0 + line_x_offset,
+                    x: (origin.0 + line_x_offset) * raster_scale,
                     y: baseline,
                 },
             ) {
@@ -538,7 +781,7 @@ pub fn sans_bold_zh() -> Font {
                 // It's not mandatory since the caller can do it, but it would
                 // be more efficient.
                 if let Some((wrap_width, _)) = wrap {
-                    if glyph_bounds.min.x as f32 > origin.0 + wrap_width {
+                    if glyph_bounds.min.x as f32 / raster_scale > origin.0 + wrap_width {
                         // Avoid wasting effort on glyphs that are entirely
                         // clipped. Partial clipping is the responsibility of
                         // the draw_glyph implementation.
@@ -558,9 +801,13 @@ pub fn sans_bold_zh() -> Font {
                 });
 
                 let raster_glyph = RasterGlyph {
-                    origin: (glyph_bounds.min.x as f32, glyph_bounds.min.y as f32),
+                    origin: (
+                        glyph_bounds.min.x as f32 / raster_scale,
+                        glyph_bounds.min.y as f32 / raster_scale,
+                    ),
                     dimensions: (glyph_bitmap_bounds.0 as i32, glyph_bitmap_bounds.1 as i32),
                     pixels: &glyph_bitmap,
+                    raster_scale,
                 };
 
                 draw_glyph(raster_glyph);
@@ -612,16 +859,15 @@ pub fn sans_bold_zh() -> Font {
             .max(1.0);
 
         let start = Point { x: 0.0, y: 0.0 };
+        let glyph_scale = self.em_scale(font_size * tmp_font_scale);
         // This code is adapted from documentation of [rusttype::Font::layout].
-        let iter = self.rt().glyphs_for(glyphs.into_iter())
+        let iter = glyphs
+            .into_iter()
+            .map(|glyph_id| self.glyph(glyph_id))
             .scan((None, 0.0), |(last, x), g| {
-                let g = g.scaled(scale(font_size * tmp_font_scale));
+                let g = g.scaled(glyph_scale);
                 if let Some(last) = last {
-                    *x += self.rt().pair_kerning(
-                        scale(font_size * tmp_font_scale),
-                        *last,
-                        g.id(),
-                    );
+                    *x += self.rt().pair_kerning(glyph_scale, *last, g.id());
                 }
                 let w = g.h_metrics().advance_width;
                 let next = g.positioned(start + vector(*x, 0.0));
@@ -715,6 +961,7 @@ pub fn sans_bold_zh() -> Font {
                 origin: (x_offset as f32, y_offset as f32),
                 dimensions: (glyph_bitmap_bounds.0 as _, glyph_bitmap_bounds.1 as _),
                 pixels: &glyph_bitmap,
+                raster_scale: 1.0,
             };
 
             draw_glyph(raster_glyph);
@@ -740,8 +987,9 @@ pub fn sans_bold_zh() -> Font {
             let x = origin.0 + pos.0;
             let y = origin.1 + pos.1;
 
-            let g = self.rt().glyph(*glyph_id)
-                .scaled(scale(font_size))
+            let g = self
+                .glyph(*glyph_id)
+                .scaled(self.em_scale(font_size))
                 .positioned(Point { x, y: 0.0 });
 
             let Some(glyph_bounds) = g.pixel_bounding_box() else {
@@ -767,6 +1015,7 @@ pub fn sans_bold_zh() -> Font {
                 origin: (x_offset as f32, y_offset as f32),
                 dimensions: (glyph_bitmap_bounds.0 as _, glyph_bitmap_bounds.1 as _),
                 pixels: &glyph_bitmap,
+                raster_scale: 1.0,
             };
 
             draw_glyph(raster_glyph);
@@ -791,8 +1040,9 @@ pub fn sans_bold_zh() -> Font {
         let mut current_y = origin.1;
 
         for (i, glyph_id) in glyphs.iter().enumerate() {
-            let g = self.rt().glyph(*glyph_id)
-                .scaled(scale(font_size))
+            let g = self
+                .glyph(*glyph_id)
+                .scaled(self.em_scale(font_size))
                 .positioned(Point {
                     x: current_x,
                     y: 0.0,
@@ -826,6 +1076,7 @@ pub fn sans_bold_zh() -> Font {
                 origin: (x_offset as f32, y_offset as f32),
                 dimensions: (glyph_bitmap_bounds.0 as _, glyph_bitmap_bounds.1 as _),
                 pixels: &glyph_bitmap,
+                raster_scale: 1.0,
             };
 
             draw_glyph(raster_glyph);
@@ -947,44 +1198,264 @@ fn parse_table_from_raw(data: &[u8], tag: u32) -> Option<Vec<u8>> {
 // Standard PostScript glyph names for glyph indices 0..257 (Macintosh
 // standard ordering) used by 'post' table format 1.0 and 2.0.
 const STANDARD_MAC_GLYPH_NAMES: &[&str] = &[
-    ".notdef", ".null", "nonmarkingreturn", "space", "exclam", "quotedbl",
-    "numbersign", "dollar", "percent", "ampersand", "quotesingle", "parenleft",
-    "parenright", "asterisk", "plus", "comma", "hyphen", "period", "slash",
-    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight",
-    "nine", "colon", "semicolon", "less", "equal", "greater", "question", "at",
-    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N",
-    "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
-    "bracketleft", "backslash", "bracketright", "asciicircum", "underscore",
-    "grave", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l",
-    "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
-    "braceleft", "bar", "braceright", "asciitilde", "Adieresis", "Aring",
-    "Ccedilla", "Eacute", "Ntilde", "Odieresis", "Udieresis", "aacute",
-    "agrave", "acircumflex", "adieresis", "atilde", "aring", "ccedilla",
-    "eacute", "egrave", "ecircumflex", "edieresis", "iacute", "igrave",
-    "icircumflex", "idieresis", "ntilde", "oacute", "ograve", "ocircumflex",
-    "odieresis", "otilde", "uacute", "ugrave", "ucircumflex", "udieresis",
-    "dagger", "degree", "cent", "sterling", "section", "bullet", "paragraph",
-    "germandbls", "registered", "copyright", "trademark", "acute", "dieresis",
-    "notequal", "AE", "Oslash", "infinity", "plusminus", "lessequal",
-    "greaterequal", "yen", "mu", "partialdiff", "summation", "product", "pi",
-    "integral", "ordfeminine", "ordmasculine", "Omega", "ae", "oslash",
-    "questiondown", "exclamdown", "logicalnot", "radical", "florin",
-    "approxequal", "Delta", "guillemotleft", "guillemotright", "ellipsis",
-    "nonbreakingspace", "Agrave", "Atilde", "Otilde", "OE", "oe", "endash",
-    "emdash", "quotedblleft", "quotedblright", "quoteleft", "quoteright",
-    "divide", "lozenge", "ydieresis", "Ydieresis", "fraction", "currency",
-    "guilsinglleft", "guilsinglright", "fi", "fl", "daggerdbl", "periodcentered",
-    "quotesinglbase", "quotedblbase", "perthousand", "Acircumflex",
-    "Ecircumflex", "Aacute", "Edieresis", "Egrave", "Iacute", "Icircumflex",
-    "Idieresis", "Igrave", "Oacute", "Ocircumflex", "apple", "Ograve",
-    "Uacute", "Ucircumflex", "Ugrave", "dotlessi", "circumflex", "tilde",
-    "macron", "breve", "dotaccent", "ring", "cedilla", "hungarumlaut",
-    "ogonek", "caron", "Lslash", "lslash", "Scaron", "scaron", "Zcaron",
-    "zcaron", "brokenbar", "Eth", "eth", "Yacute", "yacute", "Thorn",
-    "thorn", "minus", "multiply", "onesuperior", "twosuperior", "threesuperior",
-    "onehalf", "onequarter", "threequarters", "franc", "Gbreve", "gbreve",
-    "Idotaccent", "Scedilla", "scedilla", "Cacute", "cacute", "Ccaron",
-    "ccaron", "dcroat",
+    ".notdef",
+    ".null",
+    "nonmarkingreturn",
+    "space",
+    "exclam",
+    "quotedbl",
+    "numbersign",
+    "dollar",
+    "percent",
+    "ampersand",
+    "quotesingle",
+    "parenleft",
+    "parenright",
+    "asterisk",
+    "plus",
+    "comma",
+    "hyphen",
+    "period",
+    "slash",
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "colon",
+    "semicolon",
+    "less",
+    "equal",
+    "greater",
+    "question",
+    "at",
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "I",
+    "J",
+    "K",
+    "L",
+    "M",
+    "N",
+    "O",
+    "P",
+    "Q",
+    "R",
+    "S",
+    "T",
+    "U",
+    "V",
+    "W",
+    "X",
+    "Y",
+    "Z",
+    "bracketleft",
+    "backslash",
+    "bracketright",
+    "asciicircum",
+    "underscore",
+    "grave",
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "f",
+    "g",
+    "h",
+    "i",
+    "j",
+    "k",
+    "l",
+    "m",
+    "n",
+    "o",
+    "p",
+    "q",
+    "r",
+    "s",
+    "t",
+    "u",
+    "v",
+    "w",
+    "x",
+    "y",
+    "z",
+    "braceleft",
+    "bar",
+    "braceright",
+    "asciitilde",
+    "Adieresis",
+    "Aring",
+    "Ccedilla",
+    "Eacute",
+    "Ntilde",
+    "Odieresis",
+    "Udieresis",
+    "aacute",
+    "agrave",
+    "acircumflex",
+    "adieresis",
+    "atilde",
+    "aring",
+    "ccedilla",
+    "eacute",
+    "egrave",
+    "ecircumflex",
+    "edieresis",
+    "iacute",
+    "igrave",
+    "icircumflex",
+    "idieresis",
+    "ntilde",
+    "oacute",
+    "ograve",
+    "ocircumflex",
+    "odieresis",
+    "otilde",
+    "uacute",
+    "ugrave",
+    "ucircumflex",
+    "udieresis",
+    "dagger",
+    "degree",
+    "cent",
+    "sterling",
+    "section",
+    "bullet",
+    "paragraph",
+    "germandbls",
+    "registered",
+    "copyright",
+    "trademark",
+    "acute",
+    "dieresis",
+    "notequal",
+    "AE",
+    "Oslash",
+    "infinity",
+    "plusminus",
+    "lessequal",
+    "greaterequal",
+    "yen",
+    "mu",
+    "partialdiff",
+    "summation",
+    "product",
+    "pi",
+    "integral",
+    "ordfeminine",
+    "ordmasculine",
+    "Omega",
+    "ae",
+    "oslash",
+    "questiondown",
+    "exclamdown",
+    "logicalnot",
+    "radical",
+    "florin",
+    "approxequal",
+    "Delta",
+    "guillemotleft",
+    "guillemotright",
+    "ellipsis",
+    "nonbreakingspace",
+    "Agrave",
+    "Atilde",
+    "Otilde",
+    "OE",
+    "oe",
+    "endash",
+    "emdash",
+    "quotedblleft",
+    "quotedblright",
+    "quoteleft",
+    "quoteright",
+    "divide",
+    "lozenge",
+    "ydieresis",
+    "Ydieresis",
+    "fraction",
+    "currency",
+    "guilsinglleft",
+    "guilsinglright",
+    "fi",
+    "fl",
+    "daggerdbl",
+    "periodcentered",
+    "quotesinglbase",
+    "quotedblbase",
+    "perthousand",
+    "Acircumflex",
+    "Ecircumflex",
+    "Aacute",
+    "Edieresis",
+    "Egrave",
+    "Iacute",
+    "Icircumflex",
+    "Idieresis",
+    "Igrave",
+    "Oacute",
+    "Ocircumflex",
+    "apple",
+    "Ograve",
+    "Uacute",
+    "Ucircumflex",
+    "Ugrave",
+    "dotlessi",
+    "circumflex",
+    "tilde",
+    "macron",
+    "breve",
+    "dotaccent",
+    "ring",
+    "cedilla",
+    "hungarumlaut",
+    "ogonek",
+    "caron",
+    "Lslash",
+    "lslash",
+    "Scaron",
+    "scaron",
+    "Zcaron",
+    "zcaron",
+    "brokenbar",
+    "Eth",
+    "eth",
+    "Yacute",
+    "yacute",
+    "Thorn",
+    "thorn",
+    "minus",
+    "multiply",
+    "onesuperior",
+    "twosuperior",
+    "threesuperior",
+    "onehalf",
+    "onequarter",
+    "threequarters",
+    "franc",
+    "Gbreve",
+    "gbreve",
+    "Idotaccent",
+    "Scedilla",
+    "scedilla",
+    "Cacute",
+    "cacute",
+    "Ccaron",
+    "ccaron",
+    "dcroat",
 ];
 
 /// Look up a glyph index from a 'post' table by PostScript name.
@@ -1010,8 +1481,7 @@ fn glyph_id_from_post_table(post_data: &[u8], name: &str, _glyph_count: u32) -> 
             if post_data.len() < 34 {
                 return None;
             }
-            let num_glyphs =
-                u16::from_be_bytes([post_data[32], post_data[33]]) as usize;
+            let num_glyphs = u16::from_be_bytes([post_data[32], post_data[33]]) as usize;
             let indices_start = 34;
             let indices_end = indices_start + num_glyphs * 2;
             if post_data.len() < indices_end {
@@ -1034,10 +1504,8 @@ fn glyph_id_from_post_table(post_data: &[u8], name: &str, _glyph_count: u32) -> 
 
             for glyph_idx in 0..num_glyphs {
                 let idx_offset = indices_start + glyph_idx * 2;
-                let name_index = u16::from_be_bytes([
-                    post_data[idx_offset],
-                    post_data[idx_offset + 1],
-                ]) as usize;
+                let name_index =
+                    u16::from_be_bytes([post_data[idx_offset], post_data[idx_offset + 1]]) as usize;
 
                 let glyph_name = if name_index < 258 {
                     STANDARD_MAC_GLYPH_NAMES
@@ -1056,6 +1524,190 @@ fn glyph_id_from_post_table(post_data: &[u8], name: &str, _glyph_count: u32) -> 
             None
         }
         _ => None,
+    }
+}
+
+/// Extract a name record from a TrueType 'name' table.
+/// `name_id`: 1=family, 2=subfamily, 4=full name, 6=PostScript name
+fn name_from_table(data: &[u8], name_id: u16) -> Option<String> {
+    if data.len() < 6 {
+        return None;
+    }
+    let count = u16::from_be_bytes([data[2], data[3]]) as usize;
+    let string_offset = u16::from_be_bytes([data[4], data[5]]) as usize;
+
+    let mut best: Option<((u8, u8), String)> = None;
+    for i in 0..count {
+        let record_offset = 6 + i * 12;
+        if data.len() < record_offset + 12 {
+            break;
+        }
+        let platform_id = u16::from_be_bytes([data[record_offset], data[record_offset + 1]]);
+        let encoding_id = u16::from_be_bytes([data[record_offset + 2], data[record_offset + 3]]);
+        let language_id = u16::from_be_bytes([data[record_offset + 4], data[record_offset + 5]]);
+        let nid = u16::from_be_bytes([data[record_offset + 6], data[record_offset + 7]]);
+        let length =
+            u16::from_be_bytes([data[record_offset + 8], data[record_offset + 9]]) as usize;
+        let offset =
+            u16::from_be_bytes([data[record_offset + 10], data[record_offset + 11]]) as usize;
+
+        if nid != name_id {
+            continue;
+        }
+
+        let str_start = string_offset + offset;
+        if str_start + length > data.len() {
+            continue;
+        }
+
+        let raw = &data[str_start..str_start + length];
+
+        // OpenType Unicode and Windows names are UTF-16BE, including
+        // Windows full-repertoire (10) and symbol (0) encodings.
+        // https://learn.microsoft.com/en-us/typography/opentype/spec/name
+        let (decoded, unicode) =
+            if platform_id == 0 || (platform_id == 3 && matches!(encoding_id, 0 | 1 | 10)) {
+                if raw.len() % 2 != 0 {
+                    continue;
+                }
+                let chars: Vec<u16> = raw
+                    .chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect();
+                (String::from_utf16(&chars).ok(), true)
+            } else if platform_id == 1 && encoding_id == 0 {
+                (
+                    Some(encoding_rs::MACINTOSH.decode(raw).0.into_owned()),
+                    false,
+                )
+            } else {
+                continue;
+            };
+        let Some(decoded) = decoded.filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        let rank = (
+            u8::from(!matches!(language_id, 0 | 0x0409)),
+            u8::from(!unicode),
+        );
+        if best.as_ref().is_none_or(|(previous, _)| rank < *previous) {
+            best = Some((rank, decoded));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_glyph_metrics_use_notdef() {
+        let font = Font::sans_regular();
+        let count = font.glyph_count();
+        assert!(count > 0 && count < u16::MAX as u32);
+        for id in [0, 1, count as u16 - 1] {
+            assert_eq!(font.glyph(GlyphId(id)).id(), GlyphId(id));
+        }
+
+        let missing = GlyphId(0);
+        let valid = font.glyph_id_for_unicode('A');
+        for invalid in [GlyphId(count as u16), GlyphId(u16::MAX)] {
+            assert_eq!(font.glyph(invalid).id(), missing);
+            assert_eq!(font.glyph_advance(invalid), font.glyph_advance(missing));
+            assert_eq!(
+                font.glyph_left_side_bearing(invalid),
+                font.glyph_left_side_bearing(missing)
+            );
+            assert_eq!(font.glyph_bbox(invalid), font.glyph_bbox(missing));
+            assert_eq!(
+                font.glyph_advance_at_size(invalid, 20.0, true),
+                font.glyph_advance_at_size(missing, 20.0, true)
+            );
+            assert_eq!(
+                font.glyph_bbox_at_size(invalid, 20.0, true),
+                font.glyph_bbox_at_size(missing, 20.0, true)
+            );
+            // Exercise invalid IDs as both sides of a kerning pair.
+            assert_eq!(
+                font.glyph_positions_at_size(20.0, &[valid, invalid, invalid, valid], true),
+                font.glyph_positions_at_size(20.0, &[valid, missing, missing, valid], true)
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_glyph_rendering_matches_notdef_in_all_draw_paths() {
+        let font = Font::sans_regular();
+        let valid = font.glyph_id_for_unicode('A');
+        let render = |mode, glyphs: &[GlyphId]| {
+            let mut rasters = Vec::new();
+            let capture = |glyph: RasterGlyph<'_>| {
+                rasters.push((glyph.origin, glyph.dimensions, glyph.pixels.to_vec()));
+            };
+            match mode {
+                0 => font.draw_glyphs(
+                    20.0,
+                    glyphs.iter().copied(),
+                    (0.0, 0.0),
+                    CGAffineTransform {
+                        a: 1.0,
+                        d: 1.0,
+                        ..Default::default()
+                    },
+                    capture,
+                ),
+                1 => font.draw_glyphs_at_positions(
+                    20.0,
+                    glyphs,
+                    &[(0.0, 0.0), (20.0, 0.0), (40.0, 0.0), (60.0, 0.0)],
+                    (0.0, 0.0),
+                    capture,
+                ),
+                _ => font.draw_glyphs_with_advances(
+                    20.0,
+                    glyphs,
+                    &[(20.0, 0.0); 4],
+                    (0.0, 0.0),
+                    capture,
+                ),
+            }
+            rasters
+        };
+        for mode in 0..3 {
+            let expected = render(mode, &[valid, GlyphId(0), GlyphId(0), valid]);
+            assert!(!expected.is_empty());
+            for invalid in [GlyphId(font.glyph_count() as u16), GlyphId(u16::MAX)] {
+                assert_eq!(render(mode, &[valid, invalid, invalid, valid]), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn core_text_glyph_positions_match_raster_scale_and_kerning() {
+        let font = Font::sans_regular();
+        let font_size = 20.0;
+        let glyphs = [
+            font.glyph_id_for_char('A' as u16),
+            font.glyph_id_for_char('V' as u16),
+        ];
+        // Core Text uses the same em-based size as CGFont glyph drawing.
+        let font_scale = font.em_scale(font_size);
+        let first_advance = font
+            .rt()
+            .glyph(glyphs[0])
+            .scaled(font_scale)
+            .h_metrics()
+            .advance_width;
+        let kerning = font.rt().pair_kerning(font_scale, glyphs[0], glyphs[1]);
+        let positions = font.glyph_positions_at_size(font_size, &glyphs, true);
+        let legacy_positions = font.glyph_positions_at_size(font_size, &glyphs, false);
+
+        assert_eq!(positions[0], 0.0);
+        assert!(kerning < 0.0);
+        assert!((positions[1] - (first_advance + kerning)).abs() < 0.001);
+        // The legacy metric uses the historical 1.125x scale instead.
+        assert!((legacy_positions[1] - positions[1]).abs() > 0.001);
     }
 }
 
@@ -1081,8 +1733,7 @@ fn glyph_name_from_post_table(
             if post_data.len() < 34 {
                 return None;
             }
-            let num_glyphs =
-                u16::from_be_bytes([post_data[32], post_data[33]]) as usize;
+            let num_glyphs = u16::from_be_bytes([post_data[32], post_data[33]]) as usize;
             if glyph_index as usize >= num_glyphs {
                 return None;
             }
@@ -1093,10 +1744,8 @@ fn glyph_name_from_post_table(
             }
 
             let idx_offset = indices_start + glyph_index as usize * 2;
-            let name_index = u16::from_be_bytes([
-                post_data[idx_offset],
-                post_data[idx_offset + 1],
-            ]) as usize;
+            let name_index =
+                u16::from_be_bytes([post_data[idx_offset], post_data[idx_offset + 1]]) as usize;
 
             if name_index < 258 {
                 return STANDARD_MAC_GLYPH_NAMES

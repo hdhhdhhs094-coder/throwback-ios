@@ -11,16 +11,20 @@
 //!
 //! - Apple's [iOS Manual Pages](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/) (contains what would be `man` pages if iOS had a command line)
 
+use crate::mem::MutPtr;
+
 pub mod aio;
 pub mod arpa;
 pub mod asl;
 pub mod blocks;
 pub mod clocale;
+pub mod codesign;
 pub mod crypto;
 pub mod ctype;
 pub mod cxxabi;
 pub mod dirent;
 pub mod dispatch;
+pub mod dispatch_source;
 pub mod dlfcn;
 pub mod dns_sd;
 pub mod errno;
@@ -29,6 +33,7 @@ pub mod fnmatch;
 mod generic_char;
 pub mod glob;
 pub mod globals;
+pub mod hashtable;
 pub mod ifaddrs;
 pub mod keymgr;
 pub mod libkern;
@@ -39,8 +44,11 @@ pub mod math;
 pub mod mmap;
 pub mod net;
 pub mod netdb;
+pub mod notify;
 pub mod posix_io;
 pub mod pthread;
+pub mod pwd;
+pub mod resolv;
 pub mod sched;
 pub mod semaphore;
 pub mod setjmp;
@@ -52,6 +60,7 @@ pub mod string;
 pub mod sys;
 pub mod sysctl;
 pub mod time;
+pub mod tlv;
 pub mod unistd;
 pub mod uuid;
 pub mod wchar;
@@ -72,7 +81,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         "./libc.bundle",
         "libc",
     ],
-    class_exports: &[],
+    class_exports: &[dispatch::CLASSES],
     constant_exports: &[
         ctype::CONSTANTS,
         dispatch::CONSTANTS,
@@ -90,6 +99,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         asl::FUNCTIONS,
         blocks::FUNCTIONS,
         clocale::FUNCTIONS,
+        codesign::FUNCTIONS,
         ctype::FUNCTIONS,
         cxxabi::FUNCTIONS,
         crypto::FUNCTIONS,
@@ -101,11 +111,15 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         execinfo::FUNCTIONS,
         fnmatch::FUNCTIONS,
         glob::FUNCTIONS,
+        hashtable::FUNCTIONS,
         ifaddrs::FUNCTIONS,
         keymgr::FUNCTIONS,
         libkern::os_atomic::FUNCTIONS,
+        libkern::os_cache_control::FUNCTIONS,
         mach::arm::task::FUNCTIONS,
         mach::arm::thread_act::FUNCTIONS,
+        mach::error::FUNCTIONS,
+        mach::exception::FUNCTIONS,
         libkern::task::FUNCTIONS,
         mach::host::FUNCTIONS,
         mach::init::FUNCTIONS,
@@ -121,6 +135,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         mmap::FUNCTIONS,
         net::if_::FUNCTIONS,
         netdb::FUNCTIONS,
+        notify::FUNCTIONS,
         posix_io::FUNCTIONS,
         posix_io::stat::FUNCTIONS,
         posix_io::statvfs::FUNCTIONS,
@@ -130,6 +145,8 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         pthread::once::FUNCTIONS,
         pthread::rwlock::FUNCTIONS,
         pthread::thread::FUNCTIONS,
+        pwd::FUNCTIONS,
+        resolv::FUNCTIONS,
         sched::FUNCTIONS,
         semaphore::FUNCTIONS,
         setjmp::FUNCTIONS,
@@ -142,12 +159,14 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         string::FUNCTIONS,
         sys::mount::FUNCTIONS,
         sys::ptrace::FUNCTIONS,
+        sys::resource::FUNCTIONS,
         sys::timeb::FUNCTIONS,
         sys::socket::FUNCTIONS,
         sys::utsname::FUNCTIONS,
         sys::wait::FUNCTIONS,
         sysctl::FUNCTIONS,
         time::FUNCTIONS,
+        tlv::FUNCTIONS,
         unistd::FUNCTIONS,
         uuid::FUNCTIONS,
         wchar::FUNCTIONS,
@@ -160,6 +179,7 @@ pub struct State {
     aio: aio::State,
     dirent: dirent::State,
     dispatch: dispatch::State,
+    dlfcn: dlfcn::State,
     keymgr: keymgr::State,
     malloc: malloc::State,
     math: math::State,
@@ -168,6 +188,7 @@ pub struct State {
     pub pthread: pthread::State,
     pub semaphore: semaphore::State,
     pub socket: sys::socket::State,
+    resource: sys::resource::State,
     stdlib: stdlib::State,
     string: string::State,
     signal: signal::State,
@@ -175,7 +196,20 @@ pub struct State {
     time: time::State,
     errno: errno::State,
     clocale: clocale::State,
+    ctype: ctype::State,
     mach_o: mach_o::State,
     mach_vm: mach::vm_map::State,
+    mach_ports: mach::mach_port::State,
+    mach_error: mach::error::State,
     mmap: mmap::State,
+    hashtable: hashtable::State,
+    /// Guest copy of the program name returned by `getprogname()`.
+    getprogname_buf: Option<MutPtr<u8>>,
+}
+
+impl State {
+    /// Whether a guest thread waiting on KeyMgr can retry its acquisition.
+    pub(crate) fn keymgr_processwide_ptr_is_unlocked(&self, key: i32) -> bool {
+        self.keymgr.processwide_ptr_is_unlocked(key)
+    }
 }

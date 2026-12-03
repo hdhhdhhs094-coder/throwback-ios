@@ -6,7 +6,7 @@
 //! `wchar.h`
 
 use crate::dyld::{export_c_func, FunctionExports};
-use crate::mem::{ConstPtr, GuestUSize, MutPtr};
+use crate::mem::{ConstPtr, GuestUSize, MutPtr, MutVoidPtr};
 use crate::Environment;
 
 use super::generic_char::GenericChar;
@@ -22,24 +22,11 @@ const WEOF: wint_t = -1;
 // MARK: - Existing functions (unchanged)
 
 fn btowc(_env: &mut Environment, c: i32) -> wint_t {
-    let c = c as u8;
-    if c.is_ascii() {
-        c as wint_t
-    } else {
-        WEOF
-    }
+    u8::try_from(c).map_or(WEOF, |c| c as wint_t)
 }
 
 fn wctob(_env: &mut Environment, c: wint_t) -> i32 {
-    if u32::try_from(c)
-        .ok()
-        .and_then(char::from_u32)
-        .is_some_and(|c| c.is_ascii())
-    {
-        c
-    } else {
-        WEOF
-    }
+    u8::try_from(c).map_or(WEOF, |c| c as i32)
 }
 
 fn wmemset(
@@ -422,16 +409,12 @@ fn mbtowc(env: &mut Environment, pwc: MutPtr<wchar_t>, s: ConstPtr<u8>, n: Guest
     }
 }
 
-/// wctomb — convert wide char to multibyte (ASCII locale stub).
+/// wctomb — convert a wide character using Darwin's stateless C encoding.
 fn wctomb(env: &mut Environment, s: MutPtr<u8>, wc: wchar_t) -> i32 {
     if s.is_null() {
         return 0;
     }
-    if !(0..=0x7F).contains(&wc) {
-        return -1;
-    }
-    env.mem.write(s, wc as u8);
-    1
+    wcrtomb(env, s, wc, MutVoidPtr::null()) as i32
 }
 
 /// mbstowcs — convert multibyte string to wide string.
@@ -442,11 +425,9 @@ fn mbstowcs(
     n: GuestUSize,
 ) -> GuestUSize {
     let mut i: GuestUSize = 0;
-    loop {
+    let limit = if dest.is_null() { GuestUSize::MAX } else { n };
+    while i < limit {
         let byte = env.mem.read(src + i);
-        if i == n {
-            break;
-        }
         if !dest.is_null() {
             env.mem.write(dest + i, byte as wchar_t);
         }
@@ -466,16 +447,13 @@ fn wcstombs(
     n: GuestUSize,
 ) -> GuestUSize {
     let mut i: GuestUSize = 0;
-    loop {
+    let limit = if dest.is_null() { GuestUSize::MAX } else { n };
+    while i < limit {
         let wc = env.mem.read(src + i);
-        if i == n {
-            break;
-        }
-        if !(0..=0x7F).contains(&wc) {
+        let Ok(byte) = u8::try_from(wc) else {
+            super::errno::set_errno(env, super::errno::EILSEQ);
             return GuestUSize::MAX;
-            // encoding error
-        }
-        let byte = wc as u8;
+        };
         if !dest.is_null() {
             env.mem.write(dest + i, byte);
         }
@@ -487,14 +465,122 @@ fn wcstombs(
     i
 }
 
-/// wcstol — wide string to long.
+/// Parse the integer prefix, leaving endptr at the first unconsumed wchar.
+/// UE3 passes values such as L"4096,LODBias=1" here when reading texture LODs.
+/// <https://github.com/apple-oss-distributions/Libc/blob/main/locale/FreeBSD/wcstoul.c>
+/// <https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/wcstol.3.html>
+fn wide_integer(
+    env: &mut Environment,
+    s: ConstPtr<wchar_t>,
+    endptr: MutPtr<MutPtr<wchar_t>>,
+    base: i32,
+    signed: bool,
+) -> u32 {
+    use super::errno::{set_errno, EINVAL, ERANGE};
+    if base != 0 && !(2..=36).contains(&base) {
+        if !endptr.is_null() {
+            env.mem.write(endptr, s.cast_mut());
+        }
+        set_errno(env, EINVAL);
+        return 0;
+    }
+    let mut i: GuestUSize = 0;
+    while matches!(env.mem.read(s + i), 9..=13 | 32) {
+        i += 1;
+    }
+    let negative = env.mem.read(s + i) == b'-' as wchar_t;
+    if negative || env.mem.read(s + i) == b'+' as wchar_t {
+        i += 1;
+    }
+    let mut base = base as u32;
+    if (base == 0 || base == 16)
+        && env.mem.read(s + i) == b'0' as wchar_t
+        && matches!(env.mem.read(s + i + 1), 120 | 88)
+    {
+        base = 16;
+        i += 2;
+    }
+    if base == 0 {
+        base = if env.mem.read(s + i) == b'0' as wchar_t {
+            8
+        } else {
+            10
+        };
+    }
+    let limit = if signed {
+        i32::MAX as u32 + u32::from(negative)
+    } else {
+        u32::MAX
+    };
+    let first_digit = i;
+    let mut value = 0u32;
+    let mut overflow = false;
+    loop {
+        let c = env.mem.read(s + i);
+        let digit = match c {
+            48..=57 => (c - 48) as u32,
+            65..=90 => (c - 65 + 10) as u32,
+            97..=122 => (c - 97 + 10) as u32,
+            _ => break,
+        };
+        if digit >= base {
+            break;
+        }
+        if value > limit / base || (value == limit / base && digit > limit % base) {
+            overflow = true;
+        } else if !overflow {
+            value = value * base + digit;
+        }
+        i += 1;
+    }
+    if !endptr.is_null() {
+        let consumed = if i == first_digit { 0 } else { i };
+        env.mem.write(endptr, (s + consumed).cast_mut());
+    }
+    if overflow {
+        set_errno(env, ERANGE);
+        if signed && negative {
+            limit.wrapping_neg()
+        } else {
+            limit
+        }
+    } else if i == first_digit {
+        set_errno(env, EINVAL);
+        0
+    } else if negative {
+        value.wrapping_neg()
+    } else {
+        value
+    }
+}
+
+/// wcstol — wide string to signed 32-bit long (the guest's ABI).
 fn wcstol(
     env: &mut Environment,
     s: ConstPtr<wchar_t>,
     endptr: MutPtr<MutPtr<wchar_t>>,
     base: i32,
 ) -> i32 {
-    // Convert to a narrow string then parse.
+    wide_integer(env, s, endptr, base, true) as i32
+}
+
+/// wcstoul — wide string to unsigned 32-bit long.
+fn wcstoul(
+    env: &mut Environment,
+    s: ConstPtr<wchar_t>,
+    endptr: MutPtr<MutPtr<wchar_t>>,
+    base: i32,
+) -> u32 {
+    wide_integer(env, s, endptr, base, false)
+}
+
+/// wcstoll — wide string to signed 64-bit integer.
+fn wcstoll(
+    env: &mut Environment,
+    s: ConstPtr<wchar_t>,
+    endptr: MutPtr<MutPtr<wchar_t>>,
+    base: i32,
+) -> i64 {
     let mut buf = String::new();
     let mut i: GuestUSize = 0;
     loop {
@@ -507,11 +593,11 @@ fn wcstol(
     }
     let buf = buf.trim();
     let result = if base == 0 || base == 10 {
-        buf.parse::<i32>().unwrap_or(0)
+        buf.parse::<i64>().unwrap_or(0)
     } else if base == 16 {
-        i32::from_str_radix(buf.trim_start_matches("0x"), 16).unwrap_or(0)
+        i64::from_str_radix(buf.trim_start_matches("0x"), 16).unwrap_or(0)
     } else {
-        i32::from_str_radix(buf, base as u32).unwrap_or(0)
+        i64::from_str_radix(buf, base as u32).unwrap_or(0)
     };
     if !endptr.is_null() {
         env.mem.write(endptr, (s + i).cast_mut());
@@ -519,37 +605,300 @@ fn wcstol(
     result
 }
 
-/// wcstoul — wide string to unsigned long.
-fn wcstoul(
+/// wcstoull — wide string to unsigned 64-bit integer.
+fn wcstoull(
     env: &mut Environment,
     s: ConstPtr<wchar_t>,
     endptr: MutPtr<MutPtr<wchar_t>>,
     base: i32,
-) -> u32 {
-    wcstol(env, s, endptr, base) as u32
+) -> u64 {
+    wcstoll(env, s, endptr, base) as u64
 }
 
-/// wcstod — wide string to double.
+/// wcstold — wide string to long double (represented as f64).
+fn wcstold(env: &mut Environment, s: ConstPtr<wchar_t>, endptr: MutPtr<MutPtr<wchar_t>>) -> f64 {
+    wcstod(env, s, endptr)
+}
+
+/// wcstod — use the same numeric-prefix scanner as narrow strtod.
 fn wcstod(env: &mut Environment, s: ConstPtr<wchar_t>, endptr: MutPtr<MutPtr<wchar_t>>) -> f64 {
-    let mut buf = String::new();
-    let mut i: GuestUSize = 0;
-    loop {
-        let wc = env.mem.read(s + i);
-        if wc == 0 || wc > 0x7F {
-            break;
-        }
-        buf.push(wc as u8 as char);
-        i += 1;
-    }
+    let (result, consumed) = super::stdlib::atof_inner_generic(
+        env,
+        |env, s, index| {
+            let c: wchar_t = env.mem.read(s + index);
+            Ok(u8::try_from(c).ok().filter(u8::is_ascii).unwrap_or(0))
+        },
+        |_, _, _| (),
+        s.cast_mut(),
+        0,
+    )
+    .unwrap_or((0.0, 0));
     if !endptr.is_null() {
-        env.mem.write(endptr, (s + i).cast_mut());
+        env.mem.write(endptr, (s + consumed).cast_mut());
     }
-    buf.trim().parse::<f64>().unwrap_or(0.0)
+    result
 }
 
 /// wcstof — wide string to float.
 fn wcstof(env: &mut Environment, s: ConstPtr<wchar_t>, endptr: MutPtr<MutPtr<wchar_t>>) -> f32 {
     wcstod(env, s, endptr) as f32
+}
+
+// MARK: - xlocale.h wide-character variants
+// touchHLE models the C locale, so the locale argument is ignored.
+// Darwin's C locale maps every unsigned byte (not just ASCII) to a wchar.
+// https://github.com/apple-oss-distributions/Libc/blob/main/locale/FreeBSD/none.c
+
+fn wcrtomb_l(
+    env: &mut Environment,
+    s: MutPtr<u8>,
+    wc: wchar_t,
+    _ps: MutVoidPtr,
+    _loc: crate::libc::clocale::locale_t,
+) -> GuestUSize {
+    if s.is_null() {
+        return 1;
+    }
+    let Ok(byte) = u8::try_from(wc) else {
+        super::errno::set_errno(env, super::errno::EILSEQ);
+        return GuestUSize::MAX;
+    };
+    env.mem.write(s, byte);
+    1
+}
+
+fn mbrtowc_l(
+    env: &mut Environment,
+    pwc: MutPtr<wchar_t>,
+    s: ConstPtr<u8>,
+    n: GuestUSize,
+    _ps: MutVoidPtr,
+    _loc: crate::libc::clocale::locale_t,
+) -> GuestUSize {
+    if s.is_null() {
+        return 0; // Reset the stateless C encoding; do not touch pwc.
+    }
+    if n == 0 {
+        return GuestUSize::MAX - 1; // (size_t)-2: incomplete input
+    }
+    let c = env.mem.read(s);
+    if !pwc.is_null() {
+        env.mem.write(pwc, c as wchar_t);
+    }
+    if c == 0 {
+        0
+    } else {
+        1
+    }
+}
+
+fn wcrtomb(env: &mut Environment, s: MutPtr<u8>, wc: wchar_t, ps: MutVoidPtr) -> GuestUSize {
+    wcrtomb_l(env, s, wc, ps, MutVoidPtr::null())
+}
+
+fn mbrtowc(
+    env: &mut Environment,
+    pwc: MutPtr<wchar_t>,
+    s: ConstPtr<u8>,
+    n: GuestUSize,
+    ps: MutVoidPtr,
+) -> GuestUSize {
+    mbrtowc_l(env, pwc, s, n, ps, MutVoidPtr::null())
+}
+
+fn mbrlen(env: &mut Environment, s: ConstPtr<u8>, n: GuestUSize, ps: MutVoidPtr) -> GuestUSize {
+    mbrtowc(env, MutPtr::null(), s, n, ps)
+}
+
+fn mbsinit(_env: &mut Environment, _ps: MutVoidPtr) -> i32 {
+    1 // Darwin's _none_mbsinit: the C encoding is always in its initial state.
+}
+
+fn mbrlen_l(
+    env: &mut Environment,
+    s: ConstPtr<u8>,
+    n: GuestUSize,
+    ps: MutVoidPtr,
+    loc: crate::libc::clocale::locale_t,
+) -> GuestUSize {
+    mbrtowc_l(env, MutPtr::null(), s, n, ps, loc)
+}
+
+fn btowc_l(env: &mut Environment, c: i32, _loc: crate::libc::clocale::locale_t) -> wint_t {
+    btowc(env, c)
+}
+
+fn wctob_l(env: &mut Environment, c: wint_t, _loc: crate::libc::clocale::locale_t) -> i32 {
+    wctob(env, c)
+}
+
+// Darwin's counting calls ignore the output limit and leave *src unchanged.
+// Conversion calls write NUL and clear *src only when they consume that NUL.
+// https://github.com/apple-oss-distributions/Libc/blob/main/locale/FreeBSD/none.c
+fn mbsnrtowcs_l(
+    env: &mut Environment,
+    dest: MutPtr<wchar_t>,
+    src: MutPtr<ConstPtr<u8>>,
+    nms: GuestUSize,
+    len: GuestUSize,
+    _ps: MutVoidPtr,
+    _loc: crate::libc::clocale::locale_t,
+) -> GuestUSize {
+    let input = env.mem.read(src);
+    let limit = if dest.is_null() { nms } else { nms.min(len) };
+    for i in 0..limit {
+        let c = env.mem.read(input + i);
+        if !dest.is_null() {
+            env.mem.write(dest + i, c as wchar_t);
+        }
+        if c == 0 {
+            if !dest.is_null() {
+                env.mem.write(src, ConstPtr::null());
+            }
+            return i;
+        }
+    }
+    if !dest.is_null() {
+        env.mem.write(src, input + limit);
+    }
+    limit
+}
+
+fn wcsnrtombs_l(
+    env: &mut Environment,
+    dest: MutPtr<u8>,
+    src: MutPtr<ConstPtr<wchar_t>>,
+    nwc: GuestUSize,
+    len: GuestUSize,
+    _ps: MutVoidPtr,
+    _loc: crate::libc::clocale::locale_t,
+) -> GuestUSize {
+    let input = env.mem.read(src);
+    let limit = if dest.is_null() { nwc } else { nwc.min(len) };
+    for i in 0..limit {
+        let wc = env.mem.read(input + i);
+        let Ok(byte) = u8::try_from(wc) else {
+            if !dest.is_null() {
+                env.mem.write(src, input + i);
+            }
+            super::errno::set_errno(env, super::errno::EILSEQ);
+            return GuestUSize::MAX;
+        };
+        if !dest.is_null() {
+            env.mem.write(dest + i, byte);
+        }
+        if byte == 0 {
+            if !dest.is_null() {
+                env.mem.write(src, ConstPtr::null());
+            }
+            return i;
+        }
+    }
+    if !dest.is_null() {
+        env.mem.write(src, input + limit);
+    }
+    limit
+}
+
+fn wcscoll(env: &mut Environment, a: ConstPtr<wchar_t>, b: ConstPtr<wchar_t>) -> i32 {
+    wcscoll_l(env, a, b, MutVoidPtr::null())
+}
+
+fn wcsxfrm(
+    env: &mut Environment,
+    dest: MutPtr<wchar_t>,
+    src: ConstPtr<wchar_t>,
+    n: GuestUSize,
+) -> GuestUSize {
+    wcsxfrm_l(env, dest, src, n, MutVoidPtr::null())
+}
+
+// Follow Apple's implementation: convert the format, reuse strftime, then
+// widen the result. One byte per wchar suffices for the supported C locale.
+// https://github.com/apple-oss-distributions/Libc/blob/main/locale/FreeBSD/wcsftime.c
+fn wcsftime(
+    env: &mut Environment,
+    dest: MutPtr<wchar_t>,
+    max_size: GuestUSize,
+    format: ConstPtr<wchar_t>,
+    time: ConstPtr<super::time::tm>,
+) -> GuestUSize {
+    if max_size == 0 {
+        return 0;
+    }
+    let mut bytes = Vec::new();
+    let mut i = 0;
+    loop {
+        let wc = env.mem.read(format + i);
+        if wc == 0 {
+            break;
+        }
+        let Ok(byte) = u8::try_from(wc) else {
+            super::errno::set_errno(env, super::errno::EILSEQ);
+            return 0;
+        };
+        bytes.push(byte);
+        i += 1;
+    }
+    let narrow_format = env.mem.alloc_and_write_cstr(&bytes);
+    let output = env.mem.alloc(max_size).cast::<u8>();
+    if narrow_format.is_null() || output.is_null() {
+        if !narrow_format.is_null() {
+            env.mem.free(narrow_format.cast());
+        }
+        if !output.is_null() {
+            env.mem.free(output.cast());
+        }
+        super::errno::set_errno(env, super::errno::ENOMEM);
+        return 0;
+    }
+    let count = super::time::strftime(env, output, max_size, narrow_format.cast_const(), time);
+    if count != 0 {
+        for i in 0..=count {
+            let byte = env.mem.read(output + i);
+            env.mem.write(dest + i, byte as wchar_t);
+        }
+    }
+    env.mem.free(output.cast());
+    env.mem.free(narrow_format.cast());
+    count
+}
+
+fn wcscoll_l(
+    env: &mut Environment,
+    a: ConstPtr<wchar_t>,
+    b: ConstPtr<wchar_t>,
+    _loc: crate::libc::clocale::locale_t,
+) -> i32 {
+    let mut i: GuestUSize = 0;
+    loop {
+        let ca = env.mem.read(a + i);
+        let cb = env.mem.read(b + i);
+        if ca != cb || ca == 0 {
+            return ca.cmp(&cb) as i32;
+        }
+        i += 1;
+    }
+}
+
+fn wcsxfrm_l(
+    env: &mut Environment,
+    dest: MutPtr<wchar_t>,
+    src: ConstPtr<wchar_t>,
+    n: GuestUSize,
+    _loc: crate::libc::clocale::locale_t,
+) -> GuestUSize {
+    let mut i: GuestUSize = 0;
+    loop {
+        let c = env.mem.read(src + i);
+        if !dest.is_null() && i + 1 < n {
+            env.mem.write(dest + i, c);
+        }
+        if c == 0 {
+            return i;
+        }
+        i += 1;
+    }
 }
 
 /// iswspace — test if wide char is whitespace.
@@ -649,43 +998,21 @@ fn ungetwc(_env: &mut Environment, c: wint_t, _stream: crate::mem::MutVoidPtr) -
 fn mbsrtowcs(
     env: &mut Environment,
     dest: MutPtr<wchar_t>,
-    src: MutPtr<ConstPtr<u8>>, // const char**
+    src: MutPtr<ConstPtr<u8>>,
     len: GuestUSize,
-    _ps: crate::mem::MutVoidPtr, // mbstate_t* — ignored (stateless ASCII)
+    ps: MutVoidPtr,
 ) -> GuestUSize {
-    if src.is_null() {
-        return 0;
-    }
+    mbsnrtowcs_l(env, dest, src, GuestUSize::MAX, len, ps, MutVoidPtr::null())
+}
 
-    let src_ptr: ConstPtr<u8> = env.mem.read(src);
-    if src_ptr.is_null() {
-        return 0;
-    }
-
-    // Count or convert up to `len` wide chars.
-    let mut i: GuestUSize = 0;
-    loop {
-        if i == len {
-            break;
-        }
-        let byte = env.mem.read(src_ptr + i);
-        if !dest.is_null() {
-            env.mem.write(dest + i, byte as wchar_t);
-        }
-        if byte == 0 {
-            // Null terminator consumed — set *src to NULL per POSIX.
-            env.mem.write(src, ConstPtr::null());
-            return i; // not counting the null terminator
-        }
-        i += 1;
-    }
-
-    // Reached `len` without hitting null — update *src to point past converted
-    // chars.
-    if !dest.is_null() {
-        env.mem.write(src, src_ptr + i);
-    }
-    i
+fn wcsrtombs(
+    env: &mut Environment,
+    dest: MutPtr<u8>,
+    src: MutPtr<ConstPtr<wchar_t>>,
+    len: GuestUSize,
+    ps: MutVoidPtr,
+) -> GuestUSize {
+    wcsnrtombs_l(env, dest, src, GuestUSize::MAX, len, ps, MutVoidPtr::null())
 }
 
 /// `size_t mbsrtowcs_l(wchar_t *restrict dst, const char **restrict src,
@@ -748,6 +1075,26 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(wcstombs(_, _, _)),
     export_c_func!(wcstol(_, _, _)),
     export_c_func!(wcstoul(_, _, _)),
+    export_c_func!(wcstoll(_, _, _)),
+    export_c_func!(wcstoull(_, _, _)),
+    export_c_func!(wcstold(_, _)),
+    export_c_func!(wcrtomb(_, _, _)),
+    export_c_func!(mbrtowc(_, _, _, _)),
+    export_c_func!(mbrlen(_, _, _)),
+    export_c_func!(mbsinit(_)),
+    export_c_func!(wcscoll(_, _)),
+    export_c_func!(wcsxfrm(_, _, _)),
+    export_c_func!(wcsftime(_, _, _, _)),
+    export_c_func!(wcsrtombs(_, _, _, _)),
+    export_c_func!(wcrtomb_l(_, _, _, _)),
+    export_c_func!(mbrtowc_l(_, _, _, _, _)),
+    export_c_func!(mbrlen_l(_, _, _, _)),
+    export_c_func!(btowc_l(_, _)),
+    export_c_func!(wctob_l(_, _)),
+    export_c_func!(mbsnrtowcs_l(_, _, _, _, _, _)),
+    export_c_func!(wcsnrtombs_l(_, _, _, _, _, _)),
+    export_c_func!(wcscoll_l(_, _, _)),
+    export_c_func!(wcsxfrm_l(_, _, _, _)),
     export_c_func!(wcstod(_, _)),
     export_c_func!(wcstof(_, _)),
     // Classification

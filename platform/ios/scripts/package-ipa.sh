@@ -3,7 +3,7 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 REPO=$(CDPATH= cd -- "$ROOT/../.." && pwd)
-APP="$REPO/build/host-iphoneos/Build/Products/Release-iphoneos/Applesauce.app"
+APP="$REPO/build/host-iphoneos/Build/Products/Release-iphoneos/HyperHLE.app"
 
 # Packaging modes:
 #
@@ -60,15 +60,15 @@ done
 case "$MODE" in
     unsigned)
         ENTITLEMENTS=
-        DEFAULT_OUTPUT="$REPO/dist/Applesauce-iOS-unsigned.ipa"
+        DEFAULT_OUTPUT="$REPO/dist/HyperHLE-iOS-unsigned.ipa"
         ;;
     trollstore)
         ENTITLEMENTS="$ROOT/Config/TouchHLEHost-TrollStore.entitlements"
-        DEFAULT_OUTPUT="$REPO/dist/Applesauce-iOS-trollstore.ipa"
+        DEFAULT_OUTPUT="$REPO/dist/HyperHLE-iOS-trollstore.ipa"
         ;;
     permanent)
         ENTITLEMENTS="$ROOT/Config/TouchHLEHost-TrollStore-PermanentJIT.entitlements"
-        DEFAULT_OUTPUT="$REPO/dist/Applesauce-iOS-trollstore-permanent-jit.ipa"
+        DEFAULT_OUTPUT="$REPO/dist/HyperHLE-iOS-trollstore-permanent-jit.ipa"
         ;;
 esac
 
@@ -108,34 +108,27 @@ if codesign -dv "$APP" >/dev/null 2>&1; then
     exit 1
 fi
 
-STAGE=$(mktemp -d "${TMPDIR:-/tmp}/applesauce-ipa.XXXXXX")
+STAGE=$(mktemp -d "${TMPDIR:-/tmp}/hyperhle-ipa.XXXXXX")
 trap 'rm -rf "$STAGE"' EXIT HUP INT TERM
 
 mkdir -p "$STAGE/Payload" "$(dirname -- "$OUTPUT")"
-ditto "$APP" "$STAGE/Payload/Applesauce.app"
+ditto "$APP" "$STAGE/Payload/HyperHLE.app"
 STRIP_TOOL=$(xcrun --find strip)
-"$STRIP_TOOL" -S -x "$STAGE/Payload/Applesauce.app/Applesauce"
+"$STRIP_TOOL" -S -x "$STAGE/Payload/HyperHLE.app/HyperHLE"
 
 if [ -n "$ENTITLEMENTS" ]; then
-    ldid "-S$ENTITLEMENTS" "$STAGE/Payload/Applesauce.app/Applesauce"
+    ldid "-S$ENTITLEMENTS" "$STAGE/Payload/HyperHLE.app/HyperHLE"
     echo "Fakesigned with entitlements from $ENTITLEMENTS"
 fi
 
 (
     cd "$STAGE"
-    /usr/bin/zip -qry "$STAGE/Applesauce.ipa" Payload
+    /usr/bin/zip -qry "$STAGE/HyperHLE.ipa" Payload
 )
-mv -f "$STAGE/Applesauce.ipa" "$OUTPUT"
+mv -f "$STAGE/HyperHLE.ipa" "$OUTPUT"
 
 if [ -n "$ENTITLEMENTS" ]; then
     echo "Created fakesigned IPA: $OUTPUT"
 else
     echo "Created unsigned IPA: $OUTPUT"
 fi
-CHECKSUM="$OUTPUT.sha256"
-(
-    cd "$(dirname -- "$OUTPUT")"
-    shasum -a 256 "$(basename -- "$OUTPUT")" >"$(basename -- "$CHECKSUM")"
-)
-cat "$CHECKSUM"
-echo "Created checksum: $CHECKSUM"

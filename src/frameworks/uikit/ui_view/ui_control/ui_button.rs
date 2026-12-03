@@ -13,7 +13,7 @@ use crate::frameworks::foundation::{NSInteger, NSUInteger};
 use crate::frameworks::uikit::ui_font::{
     UITextAlignmentCenter, UITextAlignmentLeft, UITextAlignmentRight,
 };
-use crate::mem::SafeRead;
+use crate::frameworks::uikit::ui_geometry::UIEdgeInsets;
 use crate::objc::{
     autorelease, id, impl_HostObject_with_superclass, msg, msg_class, msg_super, nil, objc_classes,
     release, retain, ClassExports, HostObject, NSZonePtr,
@@ -42,18 +42,6 @@ const UIControlContentVerticalAlignmentCenter: UIControlContentVerticalAlignment
 const UIControlContentVerticalAlignmentTop: UIControlContentVerticalAlignment = 1;
 const UIControlContentVerticalAlignmentBottom: UIControlContentVerticalAlignment = 2;
 const UIControlContentVerticalAlignmentFill: UIControlContentVerticalAlignment = 3;
-
-// MARK: - Edge insets
-
-#[derive(Copy, Clone, Debug, Default)]
-#[repr(C, packed)]
-pub struct UIEdgeInsets {
-    pub top: CGFloat,
-    pub left: CGFloat,
-    pub bottom: CGFloat,
-    pub right: CGFloat,
-}
-unsafe impl SafeRead for UIEdgeInsets {}
 
 // MARK: - Host objects
 
@@ -148,6 +136,63 @@ fn update(env: &mut Environment, this: id) {
     // Without proper side-by-side layout the title would overlap the image.
     let hide_title = image != nil;
     () = msg![env; title_label setHidden:hide_title];
+
+    // The image view's frame depends on the current image's size.
+    () = msg![env; this layoutSubviews];
+}
+
+fn inset_rect(rect: CGRect, insets: UIEdgeInsets) -> CGRect {
+    CGRect {
+        origin: CGPoint {
+            x: rect.origin.x + insets.left,
+            y: rect.origin.y + insets.top,
+        },
+        size: CGSize {
+            width: (rect.size.width - insets.left - insets.right).max(0.0),
+            height: (rect.size.height - insets.top - insets.bottom).max(0.0),
+        },
+    }
+}
+
+/// Place an item of `size` in `area` the way UIButton aligns its content:
+/// centered by default, at an edge for Left/Right/Top/Bottom, and stretched
+/// to the whole area for Fill. An item larger than the area is shrunk to it.
+fn align_in_rect(
+    area: CGRect,
+    size: CGSize,
+    horizontal: UIControlContentHorizontalAlignment,
+    vertical: UIControlContentVerticalAlignment,
+) -> CGRect {
+    let (x, width) = match horizontal {
+        UIControlContentHorizontalAlignmentFill => (area.origin.x, area.size.width),
+        _ => {
+            let width = size.width.min(area.size.width);
+            let x = match horizontal {
+                UIControlContentHorizontalAlignmentLeft => area.origin.x,
+                UIControlContentHorizontalAlignmentRight => area.origin.x + area.size.width - width,
+                _ => area.origin.x + (area.size.width - width) / 2.0,
+            };
+            (x, width)
+        }
+    };
+    let (y, height) = match vertical {
+        UIControlContentVerticalAlignmentFill => (area.origin.y, area.size.height),
+        _ => {
+            let height = size.height.min(area.size.height);
+            let y = match vertical {
+                UIControlContentVerticalAlignmentTop => area.origin.y,
+                UIControlContentVerticalAlignmentBottom => {
+                    area.origin.y + area.size.height - height
+                }
+                _ => area.origin.y + (area.size.height - height) / 2.0,
+            };
+            (y, height)
+        }
+    };
+    CGRect {
+        origin: CGPoint { x, y },
+        size: CGSize { width, height },
+    }
 }
 
 fn init_common(env: &mut Environment, this: id) -> id {
@@ -199,7 +244,10 @@ fn set_type(env: &mut Environment, button: id, type_: UIButtonType) {
             // screen and can receive taps.
             let bounds = CGRect {
                 origin: CGPoint { x: 0.0, y: 0.0 },
-                size: CGSize { width: 18.0, height: 19.0 },
+                size: CGSize {
+                    width: 18.0,
+                    height: 19.0,
+                },
             };
             () = msg![env; button setBounds:bounds];
             let title = get_static_str(env, "i");
@@ -209,14 +257,20 @@ fn set_type(env: &mut Environment, button: id, type_: UIButtonType) {
             // System "+" button (type 5). Canonical iOS size is 29×29.
             let bounds = CGRect {
                 origin: CGPoint { x: 0.0, y: 0.0 },
-                size: CGSize { width: 29.0, height: 29.0 },
+                size: CGSize {
+                    width: 29.0,
+                    height: 29.0,
+                },
             };
             () = msg![env; button setBounds:bounds];
             let title = get_static_str(env, "+");
             () = msg![env; button setTitle:title forState:UIControlStateNormal];
         }
         _ => {
-            log!("Warning: Unhandled UIButtonType {} in set_type, treating as Custom", type_);
+            log!(
+                "Warning: Unhandled UIButtonType {} in set_type, treating as Custom",
+                type_
+            );
         }
     }
 }
@@ -263,43 +317,77 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     let key_ns_string = get_static_str(env, "UIButtonStatefulContent");
     let dict: id = msg![env; coder decodeObjectForKey:key_ns_string];
-    assert!(dict != nil);
-    log_dbg!("UIButtonStatefulContent dict: {}", {
-        let desc: id = msg![env; dict description];
-        to_rust_string(env, desc)
-    });
+    // `UIButtonStatefulContent` is absent (nil) for buttons archived without
+    // any per-state content (e.g. a plain custom button from a NIB/XIB, or
+    // one whose title/image were never set). Real UIKit simply has no
+    // stateful content to restore in that case, so skip the loop instead
+    // of panicking.
+    if dict != nil {
+        log_dbg!("UIButtonStatefulContent dict: {}", {
+            let desc: id = msg![env; dict description];
+            to_rust_string(env, desc)
+        });
 
-    // Iterate over all state keys in the stateful content dictionary
-    let all_keys: id = msg![env; dict allKeys];
-    let keys_count: NSUInteger = msg![env; all_keys count];
-    for i in 0..keys_count {
-        let key_obj: id = msg![env; all_keys objectAtIndex:i];
-        let state_val: i64 = msg![env; key_obj longLongValue];
-        let state = state_val as UIControlState;
-        let button_content: id = msg![env; dict objectForKey:key_obj];
-        if button_content == nil {
-            continue;
-        }
+        // Iterate over all state keys in the stateful content dictionary
+        let all_keys: id = msg![env; dict allKeys];
+        let keys_count: NSUInteger = msg![env; all_keys count];
+        for i in 0..keys_count {
+            let key_obj: id = msg![env; all_keys objectAtIndex:i];
+            let state_val: i64 = msg![env; key_obj longLongValue];
+            let state = state_val as UIControlState;
+            let button_content: id = msg![env; dict objectForKey:key_obj];
+            if button_content == nil {
+                continue;
+            }
 
-        let title: id = msg![env; button_content title];
-        if title != nil {
-            log_dbg!("UIButton initWithCoder: title {} for state {}", to_rust_string(env, title), state);
-            () = msg![env; this setTitle:title forState:state];
+            let title: id = msg![env; button_content title];
+            if title != nil {
+                log_dbg!("UIButton initWithCoder: title {} for state {}", to_rust_string(env, title), state);
+                () = msg![env; this setTitle:title forState:state];
+            }
+            let title_color: id = msg![env; button_content titleColor];
+            if title_color != nil {
+                () = msg![env; this setTitleColor:title_color forState:state];
+            }
+            let image: id = msg![env; button_content image];
+            if image != nil {
+                log_dbg!("UIButton initWithCoder: setting image {:?} for state {}", image, state);
+                () = msg![env; this setImage:image forState:state];
+            }
+            let bg_image: id = msg![env; button_content backgroundImage];
+            if bg_image != nil {
+                log_dbg!("UIButton initWithCoder: setting backgroundImage {:?} for state {}", bg_image, state);
+                () = msg![env; this setBackgroundImage:bg_image forState:state];
+            }
         }
-        let title_color: id = msg![env; button_content titleColor];
-        if title_color != nil {
-            () = msg![env; this setTitleColor:title_color forState:state];
-        }
-        let image: id = msg![env; button_content image];
-        if image != nil {
-            log_dbg!("UIButton initWithCoder: setting image {:?} for state {}", image, state);
-            () = msg![env; this setImage:image forState:state];
-        }
-        let bg_image: id = msg![env; button_content backgroundImage];
-        if bg_image != nil {
-            log_dbg!("UIButton initWithCoder: setting backgroundImage {:?} for state {}", bg_image, state);
-            () = msg![env; this setBackgroundImage:bg_image forState:state];
-        }
+    }
+
+    // Interface Builder's Control > Alignment and Edge settings. The insets
+    // are archived like UIBounds, as top, left, bottom, right.
+    let key = get_static_str(env, "UIContentHorizontalAlignment");
+    if msg![env; coder containsValueForKey:key] {
+        let alignment: NSInteger = msg![env; coder decodeIntegerForKey:key];
+        () = msg![env; this setContentHorizontalAlignment:alignment];
+    }
+    let key = get_static_str(env, "UIContentVerticalAlignment");
+    if msg![env; coder containsValueForKey:key] {
+        let alignment: NSInteger = msg![env; coder decodeIntegerForKey:key];
+        () = msg![env; this setContentVerticalAlignment:alignment];
+    }
+    let key = get_static_str(env, "UIContentEdgeInsets");
+    if msg![env; coder containsValueForKey:key] {
+        let insets: CGRect = msg![env; coder decodeCGRectForKey:key];
+        () = msg![env; this setContentEdgeInsets:insets];
+    }
+    let key = get_static_str(env, "UITitleEdgeInsets");
+    if msg![env; coder containsValueForKey:key] {
+        let insets: CGRect = msg![env; coder decodeCGRectForKey:key];
+        () = msg![env; this setTitleEdgeInsets:insets];
+    }
+    let key = get_static_str(env, "UIImageEdgeInsets");
+    if msg![env; coder containsValueForKey:key] {
+        let insets: CGRect = msg![env; coder decodeCGRectForKey:key];
+        () = msg![env; this setImageEdgeInsets:insets];
     }
 
     () = msg![env; this layoutSubviews];
@@ -322,30 +410,125 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 // MARK: - Layout
 
+// Apple: the image is drawn at its own size within the content rectangle
+// (bounds minus contentEdgeInsets), placed by contentHorizontalAlignment and
+// contentVerticalAlignment; only the background image fills the button.
+// Subclasses can override the ...RectFor... methods, so lay out through them.
+// https://developer.apple.com/documentation/uikit/uibutton/1624026-imagerectforcontentrect
 - (())layoutSubviews {
     let host_object = env.objc.borrow_mut::<UIButtonHostObject>(this);
     let title_label = host_object.title_label;
     let background_image_view = host_object.background_image_view;
     let image_view = host_object.image_view;
     let bounds: CGRect = msg![env; this bounds];
+    let content_rect: CGRect = msg![env; this contentRectForBounds:bounds];
+    let title_rect: CGRect = msg![env; this titleRectForContentRect:content_rect];
+    let image_rect: CGRect = msg![env; this imageRectForContentRect:content_rect];
+    let background_rect: CGRect = msg![env; this backgroundRectForBounds:bounds];
 
-    () = msg![env; title_label setFrame:bounds];
-    () = msg![env; background_image_view setFrame:bounds];
-    () = msg![env; image_view setFrame:bounds];
+    () = msg![env; title_label setFrame:title_rect];
+    () = msg![env; background_image_view setFrame:background_rect];
+    () = msg![env; image_view setFrame:image_rect];
+}
+
+// touchHLE has no deferred layout pass (setNeedsLayout is a no-op), so
+// re-layout the title/image/background subviews whenever the button is
+// resized. Buttons made with `buttonWithType:` get their real frame (often via
+// `sizeToFit`) only after init, and would otherwise keep zero-sized subviews.
+- (())setFrame:(CGRect)frame {
+    () = msg_super![env; this setFrame:frame];
+    () = msg![env; this layoutSubviews];
+}
+- (())setBounds:(CGRect)bounds {
+    () = msg_super![env; this setBounds:bounds];
+    () = msg![env; this layoutSubviews];
+}
+
+// A button's fitting size is the larger of its background image and its
+// content (image + title, plus contentEdgeInsets). Apps commonly size image
+// buttons with `[button sizeToFit]` or `sizeThatFits:`, so returning the
+// argument (UIView's behaviour) leaves them zero-sized and invisible.
+- (CGSize)sizeThatFits:(CGSize)_size {
+    let background: id = msg![env; this currentBackgroundImage];
+    let image: id = msg![env; this currentImage];
+    let title: id = msg![env; this currentTitle];
+    let insets = env.objc.borrow::<UIButtonHostObject>(this).content_edge_insets;
+
+    let image_size: CGSize = if image != nil {
+        msg![env; image size]
+    } else {
+        CGSize { width: 0.0, height: 0.0 }
+    };
+    let title_size: CGSize = if title != nil && to_rust_string(env, title).len() > 0 {
+        let label = env.objc.borrow::<UIButtonHostObject>(this).title_label;
+        let unbounded = CGSize { width: CGFloat::MAX, height: CGFloat::MAX };
+        msg![env; label sizeThatFits:unbounded]
+    } else {
+        CGSize { width: 0.0, height: 0.0 }
+    };
+    let content = CGSize {
+        width: image_size.width + title_size.width + insets.left + insets.right,
+        height: image_size.height.max(title_size.height) + insets.top + insets.bottom,
+    };
+
+    let background_size: CGSize = if background != nil {
+        msg![env; background size]
+    } else {
+        CGSize { width: 0.0, height: 0.0 }
+    };
+    CGSize {
+        width: content.width.max(background_size.width),
+        height: content.height.max(background_size.height),
+    }
+}
+
+// Not a UIKit selector: apps that ship a `UIButton` convenience category
+// (Dolphin's iPhone port is one) call this right after setting a localized
+// title, expecting the button box to shrink/grow to exactly fit the text.
+// Sizing it the way UIKit's own `-sizeThatFits:` would keeps the label
+// centred and the content insets intact.
+- (())buttonSizeFitText {
+    let title: id = msg![env; this titleForState:UIControlStateNormal];
+    if title == nil || to_rust_string(env, title).is_empty() {
+        return;
+    }
+    let label: id = env.objc.borrow::<UIButtonHostObject>(this).title_label;
+    if label == nil {
+        return;
+    }
+    let unbounded = CGSize { width: CGFloat::MAX, height: CGFloat::MAX };
+    let title_size: CGSize = msg![env; label sizeThatFits:unbounded];
+    let insets = env.objc.borrow::<UIButtonHostObject>(this).content_edge_insets;
+    let mut frame: CGRect = msg![env; this frame];
+    frame.size.width = title_size.width + insets.left + insets.right;
+    frame.size.height = title_size.height + insets.top + insets.bottom;
+    () = msg![env; this setFrame:frame];
 }
 
 - (CGRect)titleRectForContentRect:(CGRect)content_rect {
     content_rect
 }
 
-- (CGRect)imageRectForContentRect:(CGRect)_content_rect {
-    CGRect {
-        origin: CGPoint { x: 0.0, y: 0.0 },
-        size:   CGSize  { width: 0.0, height: 0.0 },
-    }
+- (CGRect)imageRectForContentRect:(CGRect)content_rect {
+    let image: id = msg![env; this currentImage];
+    let host = env.objc.borrow::<UIButtonHostObject>(this);
+    let (horizontal, vertical, insets) = (
+        host.content_horizontal_alignment,
+        host.content_vertical_alignment,
+        host.image_edge_insets,
+    );
+    let area = inset_rect(content_rect, insets);
+    let size: CGSize = if image != nil {
+        msg![env; image size]
+    } else {
+        CGSize { width: 0.0, height: 0.0 }
+    };
+    align_in_rect(area, size, horizontal, vertical)
 }
 
-- (CGRect)contentRectForBounds:(CGRect)bounds { bounds }
+- (CGRect)contentRectForBounds:(CGRect)bounds {
+    inset_rect(bounds, env.objc.borrow::<UIButtonHostObject>(this).content_edge_insets)
+}
 - (CGRect)backgroundRectForBounds:(CGRect)bounds { bounds }
 
 // MARK: - Type
@@ -398,6 +581,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         _                                        => UITextAlignmentCenter,
     };
     () = msg![env; label setTextAlignment:text_alignment];
+    () = msg![env; this layoutSubviews];
 }
 
 - (UIControlContentVerticalAlignment)contentVerticalAlignment {
@@ -406,6 +590,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())setContentVerticalAlignment:(UIControlContentVerticalAlignment)alignment {
     env.objc.borrow_mut::<UIButtonHostObject>(this).content_vertical_alignment = alignment;
+    () = msg![env; this layoutSubviews];
 }
 
 // MARK: - Edge insets (Hacked to use CGRect for GuestArg/GuestRet
@@ -426,6 +611,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         right: rect.size.height,
     };
     env.objc.borrow_mut::<UIButtonHostObject>(this).content_edge_insets = insets;
+    () = msg![env; this layoutSubviews];
 }
 
 - (CGRect)titleEdgeInsets {
@@ -443,6 +629,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         right: rect.size.height,
     };
     env.objc.borrow_mut::<UIButtonHostObject>(this).title_edge_insets = insets;
+    () = msg![env; this layoutSubviews];
 }
 
 - (CGRect)imageEdgeInsets {
@@ -460,6 +647,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         right: rect.size.height,
     };
     env.objc.borrow_mut::<UIButtonHostObject>(this).image_edge_insets = insets;
+    () = msg![env; this layoutSubviews];
 }
 
 // MARK: - Behaviour flags
@@ -602,6 +790,37 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)hitTest:(CGPoint)point withEvent:(id)event {
     if msg![env; this pointInside:point withEvent:event] { this } else { nil }
+}
+
+// Chrome for iOS extends UIButton with a category offering extra accessors.
+// These are benign no-ops / sensible defaults for an emulator.
+
+- (id)displayedText {
+    msg![env; this currentTitle]
+}
+
+- (id)text {
+    msg![env; this currentTitle]
+}
+
+- (())hidePlaceholderImage {
+    // Nothing to hide.
+}
+
+- (bool)isPreEditing {
+    false
+}
+
+- (bool)animatingEVCert {
+    false
+}
+
+- (id)rightView {
+    nil
+}
+
+- (id)leftView {
+    nil
 }
 
 @end

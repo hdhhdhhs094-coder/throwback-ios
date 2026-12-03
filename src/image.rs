@@ -18,7 +18,10 @@
 //! References:
 //! - "Supported Image Formats" in [Loading Images](https://developer.apple.com/library/archive/documentation/2DDrawing/Conceptual/DrawingPrintingiOS/LoadingImages/LoadingImages.html)
 
+use std::collections::hash_map::DefaultHasher;
 use std::ffi::{c_int, c_uchar, CStr};
+use std::hash::{Hash, Hasher};
+use std::io::{Read, Write};
 
 use touchHLE_pvrt_decompress_wrapper::*;
 use touchHLE_stb_image_wrapper::*;
@@ -169,6 +172,19 @@ impl Image {
         }
     }
 
+    /// Rounds off the corners and adds the gloss of an iOS app icon.
+    ///
+    /// Unlike [Self::round_corners], the corner radius follows the icon's
+    /// resolution: a 57×57 icon (the original iPhone size) gets a 12px
+    /// radius, an `@2x` 114×114 icon gets twice that, and a large iPad or
+    /// `@3x` icon gets proportionally more. A fixed radius makes
+    /// high-resolution icons look almost square.
+    pub fn round_icon_corners(&mut self, add_sheen: bool) {
+        let (width, height) = self.dimensions();
+        let radius = icon_corner_radius(width.min(height));
+        self.round_corners(radius, /* four_corners: */ true, add_sheen);
+    }
+
     // TODO: Eventually this should be in Core Animation instead?
     /// Modify the image to mask it with one to four anti-aliased rounded
     /// corners, and add sheen if desired.
@@ -305,6 +321,21 @@ impl Drop for Image {
     }
 }
 
+/// Side length of the original iPhone app icon, which the classic corner
+/// radius below is defined for.
+const CLASSIC_ICON_SIZE: f32 = 57.0;
+/// Corner radius of a classic 57×57 iOS app icon.
+const CLASSIC_ICON_CORNER_RADIUS: f32 = 12.0;
+
+/// Corner radius, in pixels, for a square app icon of the given side length.
+///
+/// iOS always rounds app icon corners by a fixed fraction of the icon size;
+/// touchHLE only used a fixed radius, which under-rounds high-resolution
+/// (`@2x`, `@3x`, iPad) icons.
+pub fn icon_corner_radius(icon_side: u32) -> f32 {
+    (CLASSIC_ICON_CORNER_RADIUS * icon_side as f32 / CLASSIC_ICON_SIZE).max(1.0)
+}
+
 /// Approximate implementation of sRGB gamma encoding.
 pub fn gamma_encode(intensity: f32) -> f32 {
     // TODO: This doesn't implement the linear section near zero.
@@ -318,7 +349,32 @@ pub fn gamma_decode(intensity: f32) -> f32 {
 
 /// Decodes Imagination Technologies' PVRTC texture compression format to
 /// RGBA (8 bits per channel).
+///
+/// `is_opaque` must be `true` for the `COMPRESSED_RGB_PVRTC_*` (no-alpha)
+/// internal formats and `false` for the `COMPRESSED_RGBA_PVRTC_*` variants.
+/// Per the `IMG_texture_compression_pvrtc` extension spec, the RGB variants
+/// have a base internal format of `RGB`, so sampling them must yield an alpha
+/// of 1.0 — exactly as real PowerVR / Apple hardware does. The underlying
+/// PVRTDecompress routine always produces a per-texel alpha value (PVRTC
+/// blocks can individually opt into a "transparent" colour mode regardless of
+/// the requested internal format), so for the opaque formats we overwrite the
+/// decoded alpha with 0xFF. Without this, opaque textures uploaded as GL_RGBA
+/// keep the decoder's stray sub-255 alpha and, when the app has GL_BLEND
+/// enabled with GL_SRC_ALPHA, blend away to nothing — producing a black screen
+/// while audio and input keep working.
 pub fn decode_pvrtc(pvrtc_data: &[u8], is_2bit: bool, width: u32, height: u32) -> Vec<u32> {
+    decode_pvrtc_with_alpha(pvrtc_data, is_2bit, width, height, false)
+}
+
+/// Like [decode_pvrtc], but lets the caller declare whether the source format
+/// is one of the opaque `COMPRESSED_RGB_PVRTC_*` variants (`is_opaque = true`).
+pub fn decode_pvrtc_with_alpha(
+    pvrtc_data: &[u8],
+    is_2bit: bool,
+    width: u32,
+    height: u32,
+    is_opaque: bool,
+) -> Vec<u32> {
     // This formula is from the IMG_texture_compression_pvrtc extension spec.
     let expected_size = if is_2bit {
         (width.max(16) as usize * height.max(8) as usize * 2).div_ceil(8)
@@ -342,5 +398,119 @@ pub fn decode_pvrtc(pvrtc_data: &[u8], is_2bit: bool, width: u32, height: u32) -
         assert_eq!(consumed_size as usize, expected_size);
         rgba8_data.set_len(rgba8_word_count);
     };
+
+    if is_opaque {
+        // Force alpha to fully opaque (the high byte of each little-endian
+        // RGBA8 word). The RGB-PVRTC base internal format is RGB, so the
+        // sampled alpha must be 1.0 on real hardware.
+        for word in rgba8_data.iter_mut() {
+            *word |= 0xFF00_0000;
+        }
+    }
+
     rgba8_data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_pvrtc_with_alpha, icon_corner_radius};
+
+    #[test]
+    fn icon_corner_radius_scales_with_resolution() {
+        // The classic 57×57 icon keeps the radius touchHLE always used.
+        assert_eq!(icon_corner_radius(57), 12.0);
+        // @2x and @3x icons get proportionally larger corners.
+        assert_eq!(icon_corner_radius(114), 24.0);
+        assert_eq!(icon_corner_radius(171), 36.0);
+        // Tiny placeholder icons still get a visible, non-zero radius.
+        assert!(icon_corner_radius(1) >= 1.0);
+    }
+
+    fn decode_checksum(width: u32, height: u32, is_2bit: bool) -> u64 {
+        let compressed_size = width as usize * height as usize / if is_2bit { 4 } else { 2 };
+        let mut state = 0x1234_5678u32;
+        let compressed: Vec<u8> = (0..compressed_size)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let pixels = decode_pvrtc_with_alpha(&compressed, is_2bit, width, height, false);
+
+        let mut checksum = 14_695_981_039_346_656_037u64;
+        for pixel in pixels {
+            for byte in pixel.to_le_bytes() {
+                checksum ^= u64::from(byte);
+                checksum = checksum.wrapping_mul(1_099_511_628_211);
+            }
+        }
+        checksum
+    }
+
+    #[test]
+    fn pvrtc_parallel_decoding_matches_reference_output() {
+        assert_eq!(decode_checksum(64, 64, false), 0x3d39_b466_115e_383c);
+        assert_eq!(decode_checksum(512, 512, false), 0xabfa_9dae_71e5_095d);
+        assert_eq!(decode_checksum(512, 512, true), 0xd44a_a11d_f63a_0446);
+        assert_eq!(decode_checksum(1024, 512, true), 0x99ac_697d_389a_6a2a);
+    }
+}
+
+/// Directory for cached decoded images, inside the user data directory.
+/// Avoids re-decoding PNGs and re-running the premultiply pass on every
+/// launch: once an image has been decoded, its raw RGBA is stored here and
+/// loaded directly next time.
+fn image_cache_dir() -> std::path::PathBuf {
+    crate::paths::user_data_base_path().join("image_cache")
+}
+
+/// Hash image bytes into a cache-file name. Different images get different
+/// files; the same image always maps to the same file (within one Rust
+/// toolchain release — a hash change just means a cache miss, not an error).
+fn image_cache_key(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Try to load a decoded image from the disk cache. Returns `None` when the
+/// cache file is missing, truncated, or unreadable.
+fn read_cached_image(key: u64) -> Option<Image> {
+    let path = image_cache_dir().join(format!("{key}.rgba"));
+    let mut file = std::fs::File::open(&path).ok()?;
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header).ok()?;
+    let width = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let height = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    let expected_len = width.checked_mul(height)? as usize * 4;
+    let mut pixels = vec![0u8; expected_len];
+    file.read_exact(&mut pixels).ok()?;
+    Some(Image::from_pixels(width, height, pixels))
+}
+
+/// Write a decoded image to the disk cache. Errors are ignored: the cache is
+/// purely an optimization, and a failed write just means decoding next time.
+fn write_cached_image(key: u64, image: &Image) {
+    let _ = std::fs::create_dir_all(&image_cache_dir());
+    let path = image_cache_dir().join(format!("{key}.rgba"));
+    let Ok(mut file) = std::fs::File::create(&path) else { return };
+    let (width, height) = image.dimensions();
+    let _ = file.write_all(&width.to_le_bytes());
+    let _ = file.write_all(&height.to_le_bytes());
+    let _ = file.write_all(image.pixels());
+}
+
+/// Decode an image, using the disk cache when possible.
+/// The first launch pays the full PNG decode + premultiply cost; every later
+/// launch loads the raw RGBA from disk instead.
+pub fn load_image_cached(bytes: &[u8]) -> Result<Image, String> {
+    let key = image_cache_key(bytes);
+    if let Some(cached) = read_cached_image(key) {
+        return Ok(cached);
+    }
+    let image = Image::from_bytes(bytes)?;
+    write_cached_image(key, &image);
+    Ok(image)
 }

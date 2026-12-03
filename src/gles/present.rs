@@ -11,10 +11,45 @@ use super::GLES;
 use crate::matrix::Matrix;
 use std::time::{Duration, Instant};
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 pub struct FpsCounter {
-    time: std::time::Instant,
+    time: Instant,
     frames: u32,
 }
+
+// DIAG (TOUCHHLE_STALL_DIAG): epoch-millis of the last window swap. The
+// main run loop reads this to detect a guest
+// hang (frames stop being presented while the guest keeps burning CPU) and dump
+// the spinning thread's stack. 0 = nothing presented yet.
+static LAST_PRESENT_MS: AtomicU64 = AtomicU64::new(0);
+
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Track every presentation backend, including the direct GLES2 path that
+/// does not use `present_frame`. Keep clock reads out of normal runs.
+pub fn note_window_swap() {
+    if crate::env_flag_cached!("TOUCHHLE_STALL_DIAG") {
+        LAST_PRESENT_MS.store(epoch_ms(), Ordering::Relaxed);
+    }
+}
+
+/// Milliseconds since the last presented frame, or `None` if no frame has been
+/// presented yet.
+pub fn ms_since_last_present() -> Option<u64> {
+    let last = LAST_PRESENT_MS.load(Ordering::Relaxed);
+    if last == 0 {
+        None
+    } else {
+        Some(epoch_ms().saturating_sub(last))
+    }
+}
+
 impl FpsCounter {
     pub fn start() -> Self {
         FpsCounter {
@@ -33,10 +68,18 @@ impl FpsCounter {
             #[cfg(target_os = "ios")]
             crate::report_host_fps(fps);
             if log_output {
-                echo!("touchHLE: {} FPS: {:.2}", label, fps);
+                echo!("HyperHLE: {} FPS: {:.2}", label, fps);
             }
         }
     }
+}
+
+pub fn onscreen_fps_enabled() -> bool {
+    crate::gles::perf_overlay::enabled()
+}
+
+pub fn cycle_onscreen_fps_corner() -> &'static str {
+    crate::gles::perf_overlay::cycle_corner()
 }
 
 /// Present the the latest frame (e.g. the app's splash screen or rendering
@@ -50,6 +93,7 @@ pub unsafe fn present_frame(
     viewport: (u32, u32, u32, u32),
     rotation_matrix: Matrix<2>,
     virtual_cursor_visible_at: Option<(f32, f32, bool)>,
+    context_token: usize,
 ) {
     // While this is a generic utility, it is closely tied to
     // crate::frameworks::opengles::eagl::present_renderbuffer, which handles
@@ -66,7 +110,17 @@ pub unsafe fn present_frame(
         viewport.3 as _,
     );
     gles.ClearColor(0.0, 0.0, 0.0, 1.0);
-    gles.Clear(gles11::COLOR_BUFFER_BIT | gles11::DEPTH_BUFFER_BIT | gles11::STENCIL_BUFFER_BIT);
+    // PERF: only the color buffer needs clearing here. The present quad runs
+    // with depth/stencil testing disabled (the caller disables caps before
+    // drawing), so clearing DEPTH|STENCIL is a wasted full-viewport pass —
+    // noticeable at scale-hack 4x on software rasterizers.
+    gles.Clear(gles11::COLOR_BUFFER_BIT);
+    // Keep the window's alpha channel at the 1.0 the clear just wrote. The
+    // frame texture's alpha is meaningless for an opaque CAEAGLLayer, but a
+    // window surface with an alpha channel may be blended by the OS
+    // compositor (Android's SurfaceFlinger), which would show through
+    // wherever the app left alpha < 1.
+    gles.ColorMask(gles11::TRUE, gles11::TRUE, gles11::TRUE, gles11::FALSE);
     gles.BindBuffer(gles11::ARRAY_BUFFER, 0);
     // Stretch the full rendered frame to fill the active host viewport.
     //
@@ -74,7 +128,8 @@ pub unsafe fn present_frame(
     // sampled from normal 0..1 texture coordinates and mapped to a full-screen
     // quad. This is the correct "fill the current window" behavior for
     // PotatoGold-style landscape tests.
-    if std::env::var_os("TOUCHHLE_PRESENT_STRETCH_TO_VIEWPORT").is_some() {
+    // PERF: cached read-once flag; present_frame runs every frame.
+    if crate::env_flag_cached!("TOUCHHLE_PRESENT_STRETCH_TO_VIEWPORT") {
         log_once!(
             "TOUCHHLE_PRESENT_STRETCH_TO_VIEWPORT=1: stretching full rendered frame to the active viewport [this log will only be shown once]"
         );
@@ -85,14 +140,8 @@ pub unsafe fn present_frame(
     ];
     gles.EnableClientState(gles11::VERTEX_ARRAY);
     gles.VertexPointer(2, gles11::FLOAT, 0, vertices.as_ptr() as *const GLvoid);
-    let mut tex_coords: [f32; 12] = [
-        0.0, 0.0,
-        0.0, 1.0,
-        1.0, 0.0,
-        1.0, 0.0,
-        0.0, 1.0,
-        1.0, 1.0,
-    ];
+    #[allow(unused_mut)]
+    let mut tex_coords: [f32; 12] = [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
     #[cfg(target_os = "ios")]
     for coords in tex_coords.chunks_exact_mut(2) {
         let transformed = rotation_matrix.transform([coords[0] - 0.5, coords[1] - 0.5]);
@@ -159,4 +208,18 @@ pub unsafe fn present_frame(
         gles.VertexPointer(2, gles11::FLOAT, 0, vertices.as_ptr() as *const GLvoid);
         gles.DrawArrays(gles11::TRIANGLES, 0, 6);
     }
+
+    if onscreen_fps_enabled() {
+        crate::gles::perf_overlay::draw(gles, viewport, context_token);
+    }
+
+    // Cheat Engine-style trainer overlay (floating button + panel). Drawn
+    // last so it sits on top of everything, including the performance display.
+    crate::trainer_ui::draw(gles, viewport);
+    // Quick menu button + panel (top-left corner).
+    crate::quick_menu::draw(gles, viewport);
+    // "Bind buttons" overlay (gamepad-to-touch markers and their menu).
+    crate::button_bind::draw(gles, viewport);
+
+    gles.ColorMask(gles11::TRUE, gles11::TRUE, gles11::TRUE, gles11::TRUE);
 }

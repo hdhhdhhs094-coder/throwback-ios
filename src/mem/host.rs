@@ -5,6 +5,87 @@
  */
 //! Cross-platform memory management wrappers using the host's system calls.
 
+/// Windows kernel I/O cannot invoke the user-mode fault handler that commits
+/// guest pages. Touch each page before passing a buffer to ReadFile/Winsock.
+/// Reading preserves its contents and is cheap for already committed pages.
+/// https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-readfile
+pub(super) fn prepare_for_host_io(bytes: &[u8]) {
+    #[cfg(windows)]
+    if !bytes.is_empty() {
+        let pointer = bytes.as_ptr();
+        let page = crate::mem::PAGE_SIZE as usize;
+        // SAFETY: All offsets are within the validated guest buffer. Access
+        // faults inside the guest mapping commit its reserved backing pages.
+        unsafe {
+            std::ptr::read_volatile(pointer);
+        }
+        let first_boundary = page - (pointer as usize & (page - 1));
+        for offset in (first_boundary..bytes.len()).step_by(page) {
+            unsafe {
+                std::ptr::read_volatile(pointer.add(offset));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = bytes;
+}
+
+/// Protects a guest memory segment from host reads and writes.
+///
+/// # Safety
+/// `address` must point to a mapped region at least `size` bytes long. Both
+/// `address` and `size` must be aligned to the host page size.
+#[cfg(unix)]
+pub(super) unsafe fn protect_guest_null_segment(
+    address: *mut core::ffi::c_void,
+    size: usize,
+) -> std::io::Result<()> {
+    let host_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if host_page_size <= 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let host_page_size = host_page_size as usize;
+    if address as usize % host_page_size != 0 || size == 0 || size % host_page_size != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("null segment must be aligned to the {host_page_size}-byte host page size"),
+        ));
+    }
+
+    if unsafe { libc::mprotect(address, size, libc::PROT_NONE) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+
+/// Windows counterpart of `protect_guest_null_segment`. Fails gracefully when
+/// the region has not been committed yet (lazy commit), in which case fastmem
+/// is simply disabled.
+#[cfg(windows)]
+pub(super) unsafe fn protect_guest_null_segment(
+    address: *mut core::ffi::c_void,
+    size: usize,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::System::Memory::{
+        VirtualProtect, PAGE_NOACCESS,
+    };
+    let host_page_size = crate::mem::PAGE_SIZE as usize;
+    if address as usize % host_page_size != 0 || size == 0 || size % host_page_size != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("null segment must be aligned to the {host_page_size}-byte host page size"),
+        ));
+    }
+    let mut old_protect: u32 = 0;
+    if unsafe { VirtualProtect(address, size, PAGE_NOACCESS, &mut old_protect) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// Cross-platform memory allocation using the host's system calls.
 /// Returns an address aligned to the guest's 4KB page boundaries.
 ///
@@ -99,9 +180,7 @@ pub(super) unsafe fn allocate_memory(size: usize) -> std::io::Result<*mut core::
 }
 
 #[cfg(windows)]
-pub(super) unsafe fn allocate_guest_memory(
-    size: usize,
-) -> std::io::Result<*mut core::ffi::c_void> {
+pub(super) unsafe fn allocate_guest_memory(size: usize) -> std::io::Result<*mut core::ffi::c_void> {
     use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_RESERVE, PAGE_READWRITE};
 
     let ptr = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_READWRITE) };
@@ -114,9 +193,7 @@ pub(super) unsafe fn allocate_guest_memory(
 }
 
 #[cfg(unix)]
-pub(super) unsafe fn allocate_guest_memory(
-    size: usize,
-) -> std::io::Result<*mut core::ffi::c_void> {
+pub(super) unsafe fn allocate_guest_memory(size: usize) -> std::io::Result<*mut core::ffi::c_void> {
     unsafe { allocate_memory(size) }
 }
 
@@ -243,14 +320,8 @@ mod lazy_commit {
         const PAGE_SIZE: usize = super::super::PAGE_SIZE as usize;
         let page_addr = fault_addr & !(PAGE_SIZE - 1);
 
-        let committed = unsafe {
-            VirtualAlloc(
-                page_addr as *const _,
-                PAGE_SIZE,
-                MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-        };
+        let committed =
+            unsafe { VirtualAlloc(page_addr as *const _, PAGE_SIZE, MEM_COMMIT, PAGE_READWRITE) };
         if committed.is_null() {
             return EXCEPTION_CONTINUE_SEARCH;
         }

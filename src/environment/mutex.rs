@@ -7,8 +7,9 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::time::Instant;
 
-use super::{Environment, ThreadId};
+use super::{Environment, ThreadBlock, ThreadId};
 use crate::libc::errno::{EBUSY, EDEADLK, EPERM};
 
 /// Stores and manages mutexes. Note that all the methods for locking and
@@ -36,6 +37,13 @@ struct Mutex {
     /// The `NonZeroU32` is the number of locks on this thread (if it's a
     /// recursive mutex).
     locked: Option<(ThreadId, NonZeroU32)>,
+    /// Counts of "phantom" no-op locks per thread, created when a NORMAL
+    /// mutex self-lock that would deadlock on real iOS is instead allowed to
+    /// succeed (see `Environment::lock_mutex`). Each phantom lock must be
+    /// paired with a matching unlock that releases nothing, so the guest's
+    /// lock/unlock bookkeeping stays consistent with the real lock held by
+    /// the original owner.
+    phantom_locks: HashMap<ThreadId, u32>,
 }
 
 #[repr(i32)]
@@ -62,6 +70,10 @@ impl TryFrom<i32> for MutexType {
 pub const PTHREAD_MUTEX_DEFAULT: MutexType = MutexType::PTHREAD_MUTEX_NORMAL;
 
 impl MutexState {
+    pub fn contains_mutex(&self, mutex_id: MutexId) -> bool {
+        self.mutexes.contains_key(&mutex_id)
+    }
+
     /// Initializes a mutex and returns a handle to it. Similar to
     /// `pthread_mutex_init`, but for host code.
     pub fn init_mutex(&mut self, mutex_type: MutexType) -> MutexId {
@@ -73,6 +85,7 @@ impl MutexState {
                 type_: mutex_type,
                 waiting_count: 0,
                 locked: None,
+                phantom_locks: HashMap::new(),
             },
         );
         log_dbg!("Created mutex #{}, type {:?}", mutex_id, mutex_type);
@@ -118,9 +131,40 @@ impl MutexState {
             }
         })
     }
+
+    /// Whether `thread` can take `mutex_id` without blocking: it is unlocked,
+    /// or it is a recursive mutex `thread` already holds. The latter happens
+    /// when a thread waits on a condition variable while holding a recursive
+    /// mutex more than once: the wait unlocks it only once, so the thread
+    /// still holds it when it wakes, and must not then wait for itself to
+    /// release it (Gangstar: Miami Vindication's loader threads).
+    pub fn mutex_can_be_locked_by(&self, mutex_id: MutexId, thread: ThreadId) -> bool {
+        !self.mutex_is_locked(mutex_id)
+            || (self.mutex_is_recursive(mutex_id) && self.mutex_is_locked_by(mutex_id, thread))
+    }
+
+    pub(super) fn cancel_mutex_wait(&mut self, mutex_id: MutexId) {
+        let mutex = self.mutexes.get_mut(&mutex_id).unwrap();
+        mutex.waiting_count = mutex.waiting_count.checked_sub(1).unwrap();
+    }
 }
 
 impl Environment {
+    /// Try immediately, then wait cooperatively for ownership or a guest
+    /// deadline. A timeout removes the waiter without acquiring the mutex.
+    pub fn lock_mutex_until(&mut self, mutex_id: MutexId, due: Instant) -> bool {
+        if self.mutex_state.mutex_can_be_locked_by(mutex_id, self.current_thread) {
+            return self.lock_mutex(mutex_id).is_ok();
+        }
+        if due <= self.guest_clock.now() {
+            return false;
+        }
+        self.mutex_state.mutexes.get_mut(&mutex_id).unwrap().waiting_count += 1;
+        self.threads[self.current_thread].timed_mutex_acquired = false;
+        self.yield_thread(ThreadBlock::TimedMutex(mutex_id, due));
+        self.threads[self.current_thread].timed_mutex_acquired
+    }
+
     /// Relock mutex that was just unblocked. This should probably only be used
     /// by the thread scheduler.
     pub fn relock_unblocked_mutex_for_thread(&mut self, thread_id: ThreadId, mutex_id: MutexId) {
@@ -135,8 +179,17 @@ impl Environment {
                 .waiting_count
         );
         let mutex: &mut _ = self.mutex_state.mutexes.get_mut(&mutex_id).unwrap();
-        assert!(mutex.locked.is_none());
-        mutex.locked = Some((thread_id, NonZeroU32::new(1).unwrap()));
+        mutex.locked = match mutex.locked {
+            None => Some((thread_id, NonZeroU32::new(1).unwrap())),
+            // See `mutex_can_be_locked_by`.
+            Some((locking_thread, lock_count))
+                if locking_thread == thread_id
+                    && mutex.type_ == MutexType::PTHREAD_MUTEX_RECURSIVE =>
+            {
+                Some((locking_thread, lock_count.checked_add(1).unwrap()))
+            }
+            Some(_) => panic!("Mutex #{mutex_id} is locked by another thread"),
+        };
         if self
             .mutex_state
             .mutexes
@@ -169,15 +222,34 @@ impl Environment {
             match mutex.type_ {
                 MutexType::PTHREAD_MUTEX_NORMAL => {
                     // POSIX says behaviour is undefined here; on real iOS the
-                    // guest deadlocks. We can't deadlock a single host thread
-                    // safely, and panicking tears the whole emulator down for
-                    // a guest bug. Treat it like an error-checking mutex and
-                    // surface EDEADLK so the guest at least has a chance to
-                    // notice rather than corrupting host state.
-                    log!(
-                        "Warning: pthread_mutex_lock: non-error-checking mutex #{mutex_id} would deadlock on thread {current_thread}; returning EDEADLK instead of panicking the host.",
-                    );
-                    return Err(EDEADLK);
+                    // guest would deadlock forever. We can't deadlock a single
+                    // host thread safely, and returning an error is actively
+                    // harmful: guests rarely check pthread_mutex_lock's return
+                    // value, and the failed lock sends them into corrupted
+                    // lock/unlock states that end in guest aborts (observed
+                    // with N.O.V.A. 3, which spun a mutex-unlock loop for
+                    // seconds after receiving EDEADLK here and then aborted).
+                    // We grant a "phantom" lock: it succeeds without changing
+                    // real ownership, and is consumed by a matching unlock
+                    // (see `unlock_mutex`), so the guest's lock/unlock pair
+                    // bookkeeping stays balanced without touching the lock
+                    // actually held by the other thread.
+                    static SELF_LOCK_LOGGED: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let bit = 1u64 << (mutex_id % 64);
+                    let logged =
+                        SELF_LOCK_LOGGED.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+                    if logged & bit == 0 {
+                        log!(
+                            "Warning: pthread_mutex_lock: non-error-checking mutex #{mutex_id} would deadlock on thread {current_thread}; granting phantom lock instead (real iOS would deadlock here).",
+                        );
+                    }
+                    *mutex
+                        .phantom_locks
+                        .entry(current_thread)
+                        .and_modify(|c| *c += 1)
+                        .or_insert(1);
+                    return Ok(1);
                 }
                 MutexType::PTHREAD_MUTEX_ERRORCHECK => {
                     log_dbg!("Attempted to lock error-checking mutex #{} for thread {}, already locked by same thread! Returning EDEADLK.", mutex_id, current_thread);
@@ -211,15 +283,31 @@ impl Environment {
         let current_thread = self.current_thread;
         let mutex: &mut _ = self.mutex_state.mutexes.get_mut(&mutex_id).unwrap();
 
+        // If this thread holds a phantom lock (granted when a NORMAL mutex
+        // self-lock that would deadlock was allowed to succeed instead), an
+        // unlock just consumes the phantom and releases nothing: the real
+        // lock belongs to whichever thread owns it.
+        if let Some(phantom_count) = mutex.phantom_locks.get_mut(&current_thread) {
+            if *phantom_count > 0 {
+                *phantom_count -= 1;
+                if *phantom_count == 0 {
+                    mutex.phantom_locks.remove(&current_thread);
+                }
+                log_dbg!(
+                    "Consumed phantom lock on mutex #{} for thread {}.",
+                    mutex_id,
+                    current_thread
+                );
+                return Ok(0);
+            }
+        }
+
         let Some((locking_thread, lock_count)) = mutex.locked else {
             match mutex.type_ {
                 MutexType::PTHREAD_MUTEX_NORMAL => {
-                    // Убираем panic!, так как реальные iOS-игры часто пытаются
-                    // разблокировать уже разблокированные мьютексы.
-                    log_dbg!(
-                        "Warning: Attempted to unlock non-error-checking mutex #{mutex_id} for thread {current_thread}, already unlocked! Ignoring and returning EPERM.",
-                    );
-                    return Err(EPERM);
+                    // The original Darwin normal mutex clears the owner even
+                    // when already unlocked. Other types check ownership.
+                    return Ok(0);
                 }
                 MutexType::PTHREAD_MUTEX_ERRORCHECK | MutexType::PTHREAD_MUTEX_RECURSIVE => {
                     log_dbg!(
@@ -236,9 +324,17 @@ impl Environment {
                 MutexType::PTHREAD_MUTEX_NORMAL => {
                     // This case is undefined,
                     // but tests on macOS/iOS shows it is allowed!
-                    log!(
-                        "Warning: Allowing to unlock non-error-checking mutex #{mutex_id} for thread {current_thread}, locked by different thread {locking_thread}!",
-                    );
+                    // Logging is capped: games like N.O.V.A. 3 unlock this mutex
+                    // from another thread every frame, flooding the log.
+                    static CROSS_UNLOCK_LOGGED: std::sync::atomic::AtomicU32 =
+                        std::sync::atomic::AtomicU32::new(0);
+                    let n = CROSS_UNLOCK_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 8 || n == 1000 {
+                        log!(
+                            "Warning: Allowing to unlock non-error-checking mutex #{mutex_id} for thread {current_thread}, locked by different thread {locking_thread}! (occurrence {})",
+                            n + 1
+                        );
+                    }
                 }
                 MutexType::PTHREAD_MUTEX_ERRORCHECK | MutexType::PTHREAD_MUTEX_RECURSIVE => {
                     log_dbg!(

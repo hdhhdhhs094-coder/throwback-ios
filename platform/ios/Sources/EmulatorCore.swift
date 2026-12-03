@@ -21,7 +21,7 @@ enum CoreKind: String, CaseIterable, Identifiable {
 
     var version: String {
         switch self {
-        case .hyperHLE: return "v1.0.6"
+        case .hyperHLE: return "(HyperHLE-Reborn)"
         case .touchHLE: return "0.2.3"
         }
     }

@@ -9,10 +9,11 @@ use crate::abi::DotDotDot;
 use crate::dyld::{export_c_func, FunctionExports};
 use crate::fs::{FsError, GuestPath};
 use crate::libc::errno::{
-    set_errno, EACCES, EEXIST, EINVAL, ENOENT, ENOSYS, ENOTDIR, ENOTEMPTY, ENOTSUP, EPERM, EROFS,
+    set_errno, EACCES, EEXIST, EFAULT, EINVAL, ENOENT, ENOSYS, ENOTDIR, ENOTEMPTY, ENOTSUP, ENOTTY,
+    EPERM,
 };
 use crate::libc::posix_io::{FileDescriptor, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO};
-use crate::mem::{ConstPtr, GuestISize, GuestUSize, MutPtr, PAGE_SIZE};
+use crate::mem::{ConstPtr, ConstVoidPtr, GuestISize, GuestUSize, MutPtr, PAGE_SIZE};
 use crate::Environment;
 use std::time::Duration;
 
@@ -23,12 +24,6 @@ const F_OK: i32 = 0; // file existence
 const X_OK: i32 = 1; // execute/search permission
 const W_OK: i32 = 2; // write permission
 const R_OK: i32 = 4; // read permission
-const B_OK: i32 = 5;
-const T_OK: i32 = 6;
-const P_OK: i32 = 7;
-const A_OK: i32 = 8;
-const C_OK: i32 = 9;
-const D_OK: i32 = 10;
 
 type SysConfName = i32;
 const _SC_ARG_MAX: SysConfName = 1;
@@ -58,6 +53,7 @@ const _SC_2_SW_DEV: SysConfName = 24;
 const _SC_2_UPE: SysConfName = 25;
 const _SC_STREAM_MAX: SysConfName = 26;
 const _SC_TZNAME_MAX: SysConfName = 27;
+const _SC_GETPW_R_SIZE_MAX: SysConfName = 71;
 const _SC_PAGESIZE: SysConfName = 29;
 const _SC_NPROCESSORS_CONF: SysConfName = 57;
 const _SC_NPROCESSORS_ONLN: SysConfName = 58;
@@ -66,7 +62,7 @@ const _SC_MONOTONIC_CLOCK: SysConfName = 201;
 const _SC_THREAD_SAFE_FUNCTIONS: SysConfName = 202;
 
 fn sleep(env: &mut Environment, seconds: u32) -> u32 {
-    env.sleep(Duration::from_secs(seconds.into()));
+    env.sleep_guest(Duration::from_secs(seconds.into()));
     // sleep() returns the amount of time remaining that should have been slept,
     // but wasn't, if the thread was woken up early by a signal.
     // touchHLE never does that currently, so 0 is always correct here.
@@ -74,10 +70,15 @@ fn sleep(env: &mut Environment, seconds: u32) -> u32 {
 }
 
 fn usleep(env: &mut Environment, useconds: useconds_t) -> i32 {
-    // TODO: handle errno properly
-    set_errno(env, 0);
+    // POSIX: an interval of one second or more is invalid and fails with
+    // EINVAL without sleeping. A valid interval must not clobber errno.
+    if useconds >= 1_000_000 {
+        log_dbg!("usleep({useconds}) -> -1, EINVAL (interval of 1s or more)");
+        set_errno(env, EINVAL);
+        return -1;
+    }
 
-    env.sleep(Duration::from_micros(useconds.into()));
+    env.sleep_guest(Duration::from_micros(useconds.into()));
     0 // success
 }
 
@@ -85,7 +86,7 @@ fn alarm(_env: &mut Environment, seconds: u32) -> u32 {
     // touchHLE does not currently deliver Unix signals. These games use alarm
     // only around best-effort network/service checks, so accepting/cancelling
     // it without a pending signal matches the non-blocking path they need.
-    log_dbg!("TODO: alarm({seconds}) -> 0 (signals are not emulated)");
+    log_dbg!("alarm({seconds}) -> 0 (signals are not emulated)");
     0
 }
 
@@ -121,20 +122,25 @@ fn geteuid(env: &mut Environment) -> gid_t {
 }
 
 fn isatty(env: &mut Environment, fd: FileDescriptor) -> i32 {
-    // TODO: handle errno properly
-    set_errno(env, 0);
-
     if [STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO].contains(&fd) {
         1
     } else {
+        // POSIX: isatty() on a non-terminal descriptor returns 0 with errno
+        // ENOTTY. Our std streams are pipes rather than ttys, but reporting
+        // them as ttys is harmless and keeps line-buffered logging sane.
+        set_errno(env, ENOTTY);
         0
     }
 }
 
-fn access(env: &mut Environment, path: ConstPtr<u8>, mode: i32) -> i32 {
-    // TODO: handle errno properly
-    set_errno(env, 0);
+/// Whether `mode` is a valid `access()` mode: `F_OK`, or any combination of
+/// `R_OK`, `W_OK` and `X_OK`. Anything else fails with `EINVAL`.
+/// https://pubs.opengroup.org/onlinepubs/9699919799/functions/access.html
+fn access_mode_is_valid(mode: i32) -> bool {
+    mode & !(R_OK | W_OK | X_OK) == 0
+}
 
+fn access(env: &mut Environment, path: ConstPtr<u8>, mode: i32) -> i32 {
     let binding = match env.mem.cstr_at_utf8(path) {
         Ok(s) => s.to_owned(),
         Err(bytes) => {
@@ -147,119 +153,54 @@ fn access(env: &mut Environment, path: ConstPtr<u8>, mode: i32) -> i32 {
             return -1;
         }
     };
-    let resolved_binding = if !binding.starts_with('/') && !env.fs.exists(GuestPath::new(&binding)) {
-        let bundle_root = env.bundle.bundle_path().as_str().trim_end_matches('/');
-        let relative = binding.strip_prefix("Data/").unwrap_or(&binding);
-        let relative = relative.strip_prefix("Data/").unwrap_or(relative);
-        let candidate = format!("{bundle_root}/Data/{relative}");
-        if env.fs.exists(GuestPath::new(&candidate)) {
-            candidate
-        } else {
-            binding.clone()
-        }
-    } else {
-        binding.clone()
+    // Keep `access` in lockstep with stat/open.  Unity uses access() as an
+    // existence probe for Data/data.unity3d on some player versions, so a
+    // case-only or stale-bundle-path mismatch must not make it reject a file
+    // that open() would successfully load.
+    let Some(resolved_binding) =
+        crate::libc::posix_io::resolve_existing_guest_path(env, &binding)
+    else {
+        env.note_missing_unity_player_archive(&binding);
+        set_errno(env, ENOENT);
+        return -1;
     };
     let guest_path = GuestPath::new(&resolved_binding);
     let (exists, read, write, execute) = env.fs.access(guest_path);
-    // TODO: support ORing
-    match mode {
-        F_OK => {
-            if exists {
-                0
-            } else {
-                set_errno(env, ENOENT);
-                -1
-            }
+    // POSIX access() takes a bitmask: modes can be ORed together
+    // (e.g. R_OK | W_OK). Check every requested bit; all must pass.
+    if mode == F_OK {
+        if exists {
+            0
+        } else {
+            set_errno(env, ENOENT);
+            -1
         }
-        X_OK => {
-            if execute {
-                0
-            } else {
-                set_errno(env, EACCES);
-                -1
-            }
-        }
-        W_OK => {
-            if write {
-                0
-            } else {
-                set_errno(env, EROFS);
-                -1
-            }
-        }
-        R_OK => {
-            if read {
-                0
-            } else {
-                // TODO: is it the correct error?
-                set_errno(env, EACCES);
-                -1
-            }
-        }
-        B_OK => {
-            if read {
-                0
-            } else {
-                // TODO: is it the correct error?
-                set_errno(env, EACCES);
-                -1
-            }
-        }
-        T_OK => {
-            if read {
-                0
-            } else {
-                // TODO: is it the correct error?
-                set_errno(env, EACCES);
-                -1
-            }
-        }
-        P_OK => {
-            if read {
-                0
-            } else {
-                // TODO: is it the correct error?
-                set_errno(env, EACCES);
-                -1
-            }
-        }
-        A_OK => {
-            if read {
-                0
-            } else {
-                // TODO: is it the correct error?
-                set_errno(env, EACCES);
-                -1
-            }
-        }
-        C_OK => {
-            if read {
-                0
-            } else {
-                // TODO: is it the correct error?
-                set_errno(env, EACCES);
-                -1
-            }
-        }
-        D_OK => {
-            if read {
-                0
-            } else {
-                // TODO: is it the correct error?
-                set_errno(env, EACCES);
-                -1
-            }
-        }
-        _ => {
-            // Real access() returns -1 with EINVAL for unknown modes. Match
-            // that instead of crashing the host on a malformed guest call.
+    } else {
+        // POSIX access() accepts any combination of F_OK/R_OK/W_OK/X_OK;
+        // reject unknown mode bits with EINVAL.
+        if !access_mode_is_valid(mode) {
+            // Unknown mode bits: real access() returns -1 with EINVAL.
             log!(
                 "Warning: access(): unknown mode {:#x}; returning EINVAL.",
                 mode
             );
             set_errno(env, EINVAL);
             -1
+        } else {
+            let mut result = 0;
+            if mode & R_OK != 0 && !read {
+                set_errno(env, EACCES);
+                result = -1;
+            }
+            if result == 0 && mode & W_OK != 0 && !write {
+                set_errno(env, EACCES);
+                result = -1;
+            }
+            if result == 0 && mode & X_OK != 0 && !execute {
+                set_errno(env, EACCES);
+                result = -1;
+            }
+            result
         }
     }
 }
@@ -267,12 +208,14 @@ fn access(env: &mut Environment, path: ConstPtr<u8>, mode: i32) -> i32 {
 fn fork(env: &mut Environment) -> i32 {
     // fork() is not supported in touchHLE — iOS does not support forking
     // Return -1 and set errno to ENOSYS
-    log!("Warning: fork() called but is not supported on iOS, returning -1");
+    // Real iOS never allows fork(), and games calling it on-device would get
+    // the same failure, so this warning is once-per-process noise reduction.
+    log_once!("fork() called: not supported on iOS (returns -1/ENOSYS)");
     set_errno(env, ENOSYS);
     -1
 }
 
-fn unlink(env: &mut Environment, path: ConstPtr<u8>) -> i32 {
+pub(crate) fn unlink(env: &mut Environment, path: ConstPtr<u8>) -> i32 {
     set_errno(env, 0);
 
     let Ok(path_str) = env.mem.cstr_at_utf8(path) else {
@@ -290,7 +233,10 @@ fn unlink(env: &mut Environment, path: ConstPtr<u8>) -> i32 {
     // fail with EPERM (Apple) / EISDIR (Linux). We map that to EPERM, the
     // documented Darwin behaviour.
     if env.fs.is_dir(guest_path) {
-        log_dbg!("unlink('{}') => -1, EPERM (path is a directory)", path_owned);
+        log_dbg!(
+            "unlink('{}') => -1, EPERM (path is a directory)",
+            path_owned
+        );
         set_errno(env, EPERM);
         return -1;
     }
@@ -434,7 +380,11 @@ fn link(env: &mut Environment, path1: ConstPtr<u8>, path2: ConstPtr<u8>) -> i32 
         set_errno(env, EACCES);
         return -1;
     }
-    log_dbg!("link('{}', '{}') => 0 (copy emulation)", src_owned, dst_owned);
+    log_dbg!(
+        "link('{}', '{}') => 0 (copy emulation)",
+        src_owned,
+        dst_owned
+    );
     0
 }
 
@@ -449,8 +399,16 @@ fn link(env: &mut Environment, path1: ConstPtr<u8>, path2: ConstPtr<u8>) -> i32 
 /// on a FAT/MS-DOS volume.
 fn symlink(env: &mut Environment, path1: ConstPtr<u8>, path2: ConstPtr<u8>) -> i32 {
     set_errno(env, 0);
-    let src = env.mem.cstr_at_utf8(path1).unwrap_or("<bad utf-8>").to_owned();
-    let dst = env.mem.cstr_at_utf8(path2).unwrap_or("<bad utf-8>").to_owned();
+    let src = env
+        .mem
+        .cstr_at_utf8(path1)
+        .unwrap_or("<bad utf-8>")
+        .to_owned();
+    let dst = env
+        .mem
+        .cstr_at_utf8(path2)
+        .unwrap_or("<bad utf-8>")
+        .to_owned();
     log_dbg!(
         "symlink('{}', '{}') => -1, ENOTSUP (guest fs has no symlinks)",
         src,
@@ -461,7 +419,8 @@ fn symlink(env: &mut Environment, path1: ConstPtr<u8>, path2: ConstPtr<u8>) -> i
 }
 
 fn gethostname(env: &mut Environment, name: MutPtr<u8>, namelen: GuestUSize) -> i32 {
-    // TODO: define unique hostname once networking is supported
+    // A unique per-device hostname needs networking support; until then
+    // this hardcoded name matches the emulator's advertised identity.
     let hostname = "touchHLE";
     let len: GuestUSize = hostname.len().try_into().unwrap();
     if namelen <= len {
@@ -515,13 +474,15 @@ fn readlink(
 }
 
 fn getdtablesize(_env: &mut Environment) -> i32 {
-    // Both macOS 15.7.4 and iOS 4.0.1 reports same dtable size.
-    // TODO: Issue an error on `open` if table is full.
+    // Both macOS 15.7.4 and iOS 4.0.1 report the same dtable size. The
+    // matching EMFILE check on open() lives with the descriptor table in
+    // posix_io.rs.
     256
 }
 
 fn sysconf(_env: &mut Environment, name: SysConfName) -> i32 {
     match name {
+        _SC_GETPW_R_SIZE_MAX => 1024,
         _SC_PAGESIZE => PAGE_SIZE.try_into().unwrap(),
         _SC_NPROCESSORS_CONF | _SC_NPROCESSORS_ONLN => 1,
         _SC_PHYS_PAGES => 131072, // ~512 MiB / 4 KiB pages
@@ -548,10 +509,54 @@ fn sysconf(_env: &mut Environment, name: SysConfName) -> i32 {
     }
 }
 
-fn pipe(env: &mut Environment, _fds: MutPtr<FileDescriptor>) -> i32 {
-    log!("pipe(): stubbed, returning -1");
+/// `int execl(const char *path, const char *arg, ...)`
+///
+/// touchHLE cannot start a new process, so report ENOSYS. The variadic
+/// arguments are deliberately not inspected.
+fn execl(
+    env: &mut Environment,
+    path: ConstPtr<u8>,
+    _arg0: ConstPtr<u8>,
+    _args: DotDotDot,
+) -> i32 {
+    log!(
+        "Warning: execl({:?}) unsupported; returning -1/ENOSYS",
+        env.mem.cstr_at_utf8(path).unwrap_or_default()
+    );
     set_errno(env, ENOSYS);
     -1
+}
+
+/// `int kill(pid_t pid, int sig)` — there is only one guest process, so
+/// signal delivery is a successful no-op.
+fn kill(_env: &mut Environment, _pid: i32, _sig: i32) -> i32 {
+    0
+}
+
+/// `int utimes(const char *path, const struct timeval times[2])` — the guest
+/// filesystem is virtual and timestamps are not persisted.
+fn utimes(env: &mut Environment, path: ConstPtr<u8>, _times: ConstVoidPtr) -> i32 {
+    if path.is_null() {
+        set_errno(env, EFAULT);
+        return -1;
+    }
+    0
+}
+
+fn pipe(env: &mut Environment, fds: MutPtr<FileDescriptor>) -> i32 {
+    if fds.is_null() {
+        set_errno(env, EFAULT);
+        return -1;
+    }
+
+    let buffer = std::rc::Rc::new(std::cell::RefCell::new(crate::fs::PipeBuffer::new()));
+    let read_fd = crate::libc::posix_io::find_or_create_pipe_read_fd(env, buffer.clone());
+    let write_fd = crate::libc::posix_io::find_or_create_pipe_write_fd(env, buffer);
+    env.mem.write(fds, read_fd);
+    env.mem.write(fds + 1, write_fd);
+    set_errno(env, 0);
+    log_dbg!("pipe({:?}) => [{}, {}]", fds, read_fd, write_fd);
+    0
 }
 
 fn sbrk(env: &mut Environment, increment: GuestISize) -> GuestISize {
@@ -586,6 +591,9 @@ fn fchmod(_env: &mut Environment, _fd: i32, _mode: u32) -> i32 {
 // Darwin/XNU `<sys/syscall.h>` selector numbers used by the few syscalls
 // touchHLE knows how to implement directly. The full list is enormous; we
 // only enumerate the ones we resolve here.
+const SYS_FORK: i32 = 2;
+const SYS_PTRACE: i32 = 26;
+const SYS_STAT: i32 = 188;
 const SYS_THREAD_SELFID: i32 = 372;
 const SYS_GETPID: i32 = 20;
 const SYS_GETPPID: i32 = 39;
@@ -611,9 +619,24 @@ const SYS_GETEGID: i32 = 43;
 /// `syscall(SYS_thread_selfid)` etc, and return `-1` with `errno = ENOSYS`
 /// for every other selector, which is exactly the contract Apple's
 /// kernel uses for selectors the host doesn't implement.
-fn syscall(env: &mut Environment, number: i32, _args: DotDotDot) -> i32 {
+fn syscall(env: &mut Environment, number: i32, args: DotDotDot) -> i32 {
     log_dbg!("syscall({}) called", number);
     match number {
+        SYS_FORK => self::fork(env),
+        SYS_PTRACE => {
+            let mut args = args.start();
+            let request: i32 = args.next(env);
+            let pid: pid_t = args.next(env);
+            let address: MutPtr<u8> = args.next(env);
+            let data: i32 = args.next(env);
+            crate::libc::sys::ptrace::ptrace(env, request, pid, address, data)
+        }
+        SYS_STAT => {
+            let mut args = args.start();
+            let path: ConstPtr<u8> = args.next(env);
+            let buffer: MutPtr<crate::libc::posix_io::stat::stat> = args.next(env);
+            crate::libc::posix_io::stat::stat(env, path, buffer)
+        }
         SYS_GETPID => self::getpid(env),
         SYS_GETPPID => self::getppid(env),
         SYS_GETUID => self::getuid(env) as i32,
@@ -627,7 +650,10 @@ fn syscall(env: &mut Environment, number: i32, _args: DotDotDot) -> i32 {
             (env.current_thread as i32) + 1
         }
         _ => {
-            log!("Warning: syscall({}) unimplemented; returning -1/ENOSYS", number);
+            log!(
+                "Warning: syscall({}) unimplemented; returning -1/ENOSYS",
+                number
+            );
             set_errno(env, ENOSYS);
             -1
         }
@@ -649,6 +675,110 @@ fn syscall(env: &mut Environment, number: i32, _args: DotDotDot) -> i32 {
 fn sync(_env: &mut Environment) {}
 
 fn setpriority(_env: &mut Environment, _which: i32, _who: i32, _priority: i32) -> i32 {
+    0
+}
+
+/// I/O policy types (`sys/iopolicy.h`). Only `IOPOL_TYPE_DISK` is meaningful
+/// to guest apps; the VFS knobs are accepted for compatibility.
+const IOPOL_TYPE_DISK: i32 = 0;
+const IOPOL_TYPE_VFS_ATIME_UPDATES: i32 = 2;
+const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES: i32 = 3;
+
+const IOPOL_SCOPE_PROCESS: i32 = 0;
+const IOPOL_SCOPE_THREAD: i32 = 1;
+
+/// Disk I/O priority tiers. `IOPOL_DEFAULT` behaves as `IOPOL_IMPORTANT`
+/// (Darwin's default for new threads), so report that from `getiopolicy_np`
+/// until the guest has set something else.
+const IOPOL_DEFAULT: i32 = 0;
+const IOPOL_IMPORTANT: i32 = 1;
+const IOPOL_PASSIVE: i32 = 2;
+const IOPOL_THROTTLE: i32 = 3;
+const IOPOL_UTILITY: i32 = 4;
+const IOPOL_STANDARD: i32 = 5;
+
+/// Per-thread I/O policy for `IOPOL_TYPE_DISK`, mirroring the kernel's
+/// thread-scope state. The emulator performs all I/O directly on the host
+/// without tiering, so policies are tracked for fidelity but never acted on.
+static IOPOL_THREAD_DISK: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(IOPOL_DEFAULT);
+
+/// `int getiopolicy_np(int iotype, int scope)` — Darwin's non-POSIX I/O
+/// policy getter (`libsyscall/wrappers/getiopolicy_np.c`). Returns the
+/// current policy, or -1 with `errno` set for unsupported type/scope pairs.
+fn getiopolicy_np(env: &mut Environment, iotype: i32, scope: i32) -> i32 {
+    let valid_type = iotype == IOPOL_TYPE_DISK
+        || iotype == IOPOL_TYPE_VFS_ATIME_UPDATES
+        || iotype == IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES;
+    let valid_scope = scope == IOPOL_SCOPE_PROCESS || scope == IOPOL_SCOPE_THREAD;
+    if !valid_type || !valid_scope {
+        set_errno(env, EINVAL);
+        return -1;
+    }
+    if iotype == IOPOL_TYPE_DISK && scope == IOPOL_SCOPE_THREAD {
+        IOPOL_THREAD_DISK.load(std::sync::atomic::Ordering::Relaxed)
+    } else {
+        IOPOL_DEFAULT
+    }
+}
+
+/// `int setiopolicy_np(int iotype, int scope, int policy)` — Darwin's
+/// non-POSIX I/O policy setter. The emulator never throttles I/O, so this
+/// records the requested tier (for later `getiopolicy_np` calls) and
+/// returns success, exactly as the kernel does for an unthrottled process.
+fn setiopolicy_np(env: &mut Environment, iotype: i32, scope: i32, policy: i32) -> i32 {
+    let valid_type = iotype == IOPOL_TYPE_DISK
+        || iotype == IOPOL_TYPE_VFS_ATIME_UPDATES
+        || iotype == IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES;
+    let valid_scope = scope == IOPOL_SCOPE_PROCESS || scope == IOPOL_SCOPE_THREAD;
+    let valid_policy = (IOPOL_DEFAULT..=IOPOL_STANDARD).contains(&policy);
+    if !valid_type || !valid_scope || !valid_policy {
+        set_errno(env, EINVAL);
+        return -1;
+    }
+    if iotype == IOPOL_TYPE_DISK && scope == IOPOL_SCOPE_THREAD {
+        IOPOL_THREAD_DISK.store(
+            policy,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    0
+}
+
+/// `const char *getprogname(void)` — Darwin's process name. The emulator's
+/// own name is a stable, non-NULL answer; the buffer is allocated once and
+/// cached so repeated calls return the same pointer, as on Darwin.
+fn getprogname(env: &mut Environment) -> MutPtr<u8> {
+    if let Some(buf) = env.libc_state.getprogname_buf {
+        return buf;
+    }
+    const NAME: &[u8] = b"HyperHLE\0";
+    let buf: MutPtr<u8> = env.mem.alloc(NAME.len() as GuestUSize).cast();
+    env.mem
+        .bytes_at_mut(buf.cast(), NAME.len() as GuestUSize)
+        .copy_from_slice(NAME);
+    env.libc_state.getprogname_buf = Some(buf);
+    buf
+}
+
+/// Darwin `struct termios` is 44 bytes (four 32-bit flags, 20 control
+/// characters and two 32-bit speeds). Nothing in HyperHLE is attached to a
+/// real terminal, so report a deterministic zeroed configuration instead of
+/// leaking uninitialised guest memory.
+fn tcgetattr(env: &mut Environment, _fd: i32, termios_p: MutPtr<u8>) -> i32 {
+    if termios_p.is_null() {
+        return -1;
+    }
+    for i in 0..44u32 {
+        env.mem.write(termios_p + i as GuestUSize, 0u8);
+    }
+    0
+}
+
+fn tcsetattr(_env: &mut Environment, _fd: i32, _optional_actions: i32, _termios_p: MutPtr<u8>) -> i32 {
+    0
+}
+
+fn tcflush(_env: &mut Environment, _fd: i32, _queue_selector: i32) -> i32 {
     0
 }
 
@@ -675,10 +805,41 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(getdtablesize()),
     export_c_func!(sysconf(_)),
     export_c_func!(pipe(_)),
+    export_c_func!(execl(_, _, _)),
+    export_c_func!(kill(_, _)),
+    export_c_func!(utimes(_, _)),
     export_c_func!(fork()),
     export_c_func!(sbrk(_)),
     export_c_func!(chmod(_, _)),
     export_c_func!(fchmod(_, _)),
     export_c_func!(sync()),
     export_c_func!(setpriority(_, _, _)),
+    export_c_func!(getiopolicy_np(_, _)),
+    export_c_func!(setiopolicy_np(_, _, _)),
+    export_c_func!(getprogname()),
+    export_c_func!(tcgetattr(_, _)),
+    export_c_func!(tcsetattr(_, _, _)),
+    export_c_func!(tcflush(_, _)),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_accepts_every_combination_of_permission_bits() {
+        // SQLite's unixTempFileDir() probes candidate directories with
+        // access(dir, 07); rejecting it made SQLite fall back to the
+        // read-only app bundle for its temporary files.
+        for mode in [F_OK, R_OK, W_OK, X_OK, R_OK | W_OK, W_OK | X_OK, 7] {
+            assert!(access_mode_is_valid(mode), "mode {mode:#x}");
+        }
+    }
+
+    #[test]
+    fn access_rejects_unknown_mode_bits() {
+        for mode in [8, 0x10, 7 | 8, -1] {
+            assert!(!access_mode_is_valid(mode), "mode {mode:#x}");
+        }
+    }
+}

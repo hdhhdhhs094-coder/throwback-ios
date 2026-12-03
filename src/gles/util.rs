@@ -9,6 +9,151 @@ use super::gles11_raw as gles11; // constants only
 use super::gles11_raw::types::{GLenum, GLfixed, GLfloat, GLint, GLsizei};
 use super::GLES;
 
+/// ES 2.0's OES half-float token differs from the ES 3.0/desktop token.
+/// Preserve the OES value on ES 2.0 drivers and translate it only where
+/// the host API uses the core enum.
+/// <https://registry.khronos.org/OpenGL/extensions/OES/OES_vertex_half_float.txt>
+pub(crate) fn core_vertex_attrib_type(type_: GLenum) -> GLenum {
+    if type_ == 0x8d61 {
+        0x140b
+    } else {
+        type_
+    }
+}
+
+#[cfg(test)]
+mod pvrtc_payload_size_tests {
+    use super::pvrtc_payload_size;
+    use crate::gles::gles11_raw as gles11;
+
+    #[test]
+    fn computes_full_size_for_pvrtc_formats() {
+        assert_eq!(
+            pvrtc_payload_size(gles11::COMPRESSED_RGBA_PVRTC_4BPPV1_IMG, 2048, 2048),
+            Some(2_097_152)
+        );
+        assert_eq!(
+            pvrtc_payload_size(gles11::COMPRESSED_RGBA_PVRTC_2BPPV1_IMG, 2048, 2048),
+            Some(1_048_576)
+        );
+    }
+
+    #[test]
+    fn enforces_pvrtc_minimum_block_dimensions() {
+        assert_eq!(
+            pvrtc_payload_size(gles11::COMPRESSED_RGBA_PVRTC_4BPPV1_IMG, 1, 1),
+            Some(32)
+        );
+        assert_eq!(
+            pvrtc_payload_size(gles11::COMPRESSED_RGBA_PVRTC_2BPPV1_IMG, 1, 1),
+            Some(32)
+        );
+    }
+
+    #[test]
+    fn rejects_non_pvrtc_formats_and_negative_dimensions() {
+        assert_eq!(pvrtc_payload_size(gles11::RGBA, 32, 32), None);
+        assert_eq!(
+            pvrtc_payload_size(gles11::COMPRESSED_RGBA_PVRTC_4BPPV1_IMG, -1, 32),
+            None
+        );
+    }
+}
+
+/// Return `(is_2bit, is_opaque)` for a PVRTC v1 internal format.
+pub fn pvrtc_format_properties(internalformat: GLenum) -> Option<(bool, bool)> {
+    match internalformat {
+        gles11::COMPRESSED_RGB_PVRTC_2BPPV1_IMG => Some((true, true)),
+        gles11::COMPRESSED_RGBA_PVRTC_2BPPV1_IMG => Some((true, false)),
+        gles11::COMPRESSED_RGB_PVRTC_4BPPV1_IMG => Some((false, true)),
+        gles11::COMPRESSED_RGBA_PVRTC_4BPPV1_IMG => Some((false, false)),
+        _ => None,
+    }
+}
+
+/// Compute the compressed byte size for a PVRTC v1 level without overflowing.
+pub fn pvrtc_payload_size(
+    internalformat: GLenum,
+    width: GLsizei,
+    height: GLsizei,
+) -> Option<usize> {
+    let (is_2bit, _) = pvrtc_format_properties(internalformat)?;
+    let width = usize::try_from(width).ok()?;
+    let height = usize::try_from(height).ok()?;
+    width
+        .max(if is_2bit { 16 } else { 8 })
+        .checked_mul(height.max(8))?
+        .checked_mul(if is_2bit { 2 } else { 4 })?
+        .checked_add(7)
+        .map(|bits| bits / 8)
+}
+
+/// Vertex array state overwritten by an internal ES2 draw. Each attribute
+/// captures its own buffer binding when VertexAttribPointer is called.
+/// <https://registry.khronos.org/OpenGL-Refpages/es2.0/xhtml/glVertexAttribPointer.xml>
+#[derive(Debug, PartialEq)]
+pub(crate) struct VertexAttribState {
+    index: u32,
+    enabled: i32,
+    buffer: i32,
+    size: i32,
+    stride: i32,
+    type_: i32,
+    normalized: i32,
+    pointer: *mut std::ffi::c_void,
+}
+
+impl VertexAttribState {
+    pub(crate) unsafe fn capture(gles: &mut dyn GLES, index: u32) -> Self {
+        use super::gles2_raw as gl;
+        let mut state = Self {
+            index,
+            enabled: 0,
+            buffer: 0,
+            size: 0,
+            stride: 0,
+            type_: 0,
+            normalized: 0,
+            pointer: std::ptr::null_mut(),
+        };
+        gles.GetVertexAttribiv(index, gl::VERTEX_ATTRIB_ARRAY_ENABLED, &mut state.enabled);
+        gles.GetVertexAttribiv(
+            index,
+            gl::VERTEX_ATTRIB_ARRAY_BUFFER_BINDING,
+            &mut state.buffer,
+        );
+        gles.GetVertexAttribiv(index, gl::VERTEX_ATTRIB_ARRAY_SIZE, &mut state.size);
+        gles.GetVertexAttribiv(index, gl::VERTEX_ATTRIB_ARRAY_STRIDE, &mut state.stride);
+        gles.GetVertexAttribiv(index, gl::VERTEX_ATTRIB_ARRAY_TYPE, &mut state.type_);
+        gles.GetVertexAttribiv(
+            index,
+            gl::VERTEX_ATTRIB_ARRAY_NORMALIZED,
+            &mut state.normalized,
+        );
+        gles.GetVertexAttribPointerv(index, gl::VERTEX_ATTRIB_ARRAY_POINTER, &mut state.pointer);
+        state
+    }
+
+    /// The caller restores the global ARRAY_BUFFER binding after all attributes.
+    pub(crate) unsafe fn restore(&self, gles: &mut dyn GLES) {
+        use super::gles2_raw as gl;
+        gles.BindBuffer(gl::ARRAY_BUFFER, self.buffer as _);
+        gles.VertexAttribPointer(
+            self.index,
+            self.size,
+            self.type_ as _,
+            self.normalized as _,
+            self.stride,
+            self.pointer.cast_const(),
+        );
+        if self.enabled != 0 {
+            gles.EnableVertexAttribArray(self.index);
+        } else {
+            gles.DisableVertexAttribArray(self.index);
+        }
+    }
+}
+
 /// Convert a fixed-point scalar to a floating-point scalar.
 ///
 /// Beware: Rust's type checker won't complain if you mix up [GLfixed] with
@@ -51,6 +196,13 @@ pub enum ParamType {
     Float,
     /// `GLint`
     Int,
+    /// Normalized floating-point color components (RGBA in [0, 1]).
+    ///
+    /// Per the GLES 1.1 spec (Table 6.1, type "C"), color state is clamped
+    /// to [0, 1] on set; when queried with an integer getter the components
+    /// are scaled to the full integer range (see [ParamTable::get_type_info]
+    /// users), unlike plain `Float` state which is rounded to nearest.
+    Color,
     /// Placeholder type for things like colors which are floating-point
     /// but don't have the usual conversion behavior to/from integers etc.
     /// [ParamTable] will accept it for floating-point inputs only.
@@ -125,7 +277,9 @@ impl ParamTable {
         // On the other hand, fixed-to-float/float-to-fixed conversion is always
         // the same even for the weird float-ish values.
         match type_ {
-            ParamType::Float | ParamType::FloatSpecial => setf(fixed_to_float(param)),
+            ParamType::Float | ParamType::Color | ParamType::FloatSpecial => {
+                setf(fixed_to_float(param))
+            }
             _ => seti(param),
         }
     }
@@ -150,7 +304,7 @@ impl ParamTable {
         match type_ {
             // Fixed-to-float/float-to-fixed conversion is always the same even
             // for the weird float-ish values.
-            ParamType::Float | ParamType::FloatSpecial => {
+            ParamType::Float | ParamType::Color | ParamType::FloatSpecial => {
                 let mut params_float = [0.0; 16]; // probably the max?
                 let params_float = &mut params_float[..usize::from(count)];
                 for (i, param_float) in params_float.iter_mut().enumerate() {
@@ -194,10 +348,8 @@ pub fn try_decode_pvrtc(
     border: GLint,
     pvrtc_data: &[u8],
 ) -> bool {
-    let is_2bit = match internalformat {
-        gles11::COMPRESSED_RGB_PVRTC_4BPPV1_IMG | gles11::COMPRESSED_RGBA_PVRTC_4BPPV1_IMG => false,
-        gles11::COMPRESSED_RGB_PVRTC_2BPPV1_IMG | gles11::COMPRESSED_RGBA_PVRTC_2BPPV1_IMG => true,
-        _ => return false,
+    let Some((is_2bit, is_opaque)) = pvrtc_format_properties(internalformat) else {
+        return false;
     };
 
     if border != 0 {
@@ -230,10 +382,12 @@ pub fn try_decode_pvrtc(
     // PVRTC decoder. (`decode_pvrtc` itself still asserts internally as
     // a defence-in-depth measure, but we shouldn't rely on that — see the
     // function-level doc comment.)
-    let expected_size = if is_2bit {
-        (width_u.max(16) as usize * height_u.max(8) as usize * 2).div_ceil(8)
-    } else {
-        (width_u.max(8) as usize * height_u.max(8) as usize * 4).div_ceil(8)
+    let Some(expected_size) = pvrtc_payload_size(internalformat, width, height) else {
+        log!(
+            "Warning: try_decode_pvrtc: payload size overflows for {width}x{height} \
+             (level {level}, format {internalformat:#x}); skipping upload."
+        );
+        return true;
     };
     if pvrtc_data.len() != expected_size {
         log!(
@@ -246,21 +400,122 @@ pub fn try_decode_pvrtc(
         return true;
     }
 
-    let pixels = crate::image::decode_pvrtc(pvrtc_data, is_2bit, width_u, height_u);
+    let upload_format = gles11::RGBA;
+
+    let pixels =
+        crate::image::decode_pvrtc_with_alpha(pvrtc_data, is_2bit, width_u, height_u, is_opaque);
     unsafe {
         gles.TexImage2D(
             target,
             level,
-            gles11::RGBA as _,
+            upload_format as _,
             width,
             height,
             border,
-            gles11::RGBA,
+            upload_format,
             gles11::UNSIGNED_BYTE,
             pixels.as_ptr() as *const _,
         )
     };
     true
+}
+
+/// Convert an uncompressed guest texture to RGBA8888 so GLES backends do not
+/// depend on optional BGRA or packed-pixel upload support.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn decode_texture_to_rgba8(
+    width: GLsizei,
+    height: GLsizei,
+    format: GLenum,
+    type_: GLenum,
+    pixels: *const std::ffi::c_void,
+    unpack_alignment: GLint,
+) -> Option<Vec<u8>> {
+    if pixels.is_null() || width < 0 || height < 0 {
+        return None;
+    }
+    let width = width as usize;
+    let height = height as usize;
+    let bytes_per_pixel = match type_ {
+        gles11::UNSIGNED_BYTE => match format {
+            gles11::ALPHA | gles11::LUMINANCE => 1,
+            gles11::LUMINANCE_ALPHA => 2,
+            gles11::RGB => 3,
+            gles11::RGBA | gles11::BGRA_EXT => 4,
+            _ => return None,
+        },
+        gles11::UNSIGNED_SHORT_5_6_5
+        | gles11::UNSIGNED_SHORT_4_4_4_4
+        | gles11::UNSIGNED_SHORT_5_5_5_1 => 2,
+        _ => return None,
+    };
+    let alignment = unpack_alignment.max(1) as usize;
+    let row_bytes = width.checked_mul(bytes_per_pixel)?;
+    let row_stride = row_bytes.checked_add(alignment - 1)? / alignment * alignment;
+    let output_len = width.checked_mul(height)?.checked_mul(4)?;
+    let mut output = vec![0u8; output_len];
+    for y in 0..height {
+        let row = (pixels as *const u8).add(y * row_stride);
+        for x in 0..width {
+            let src = row.add(x * bytes_per_pixel);
+            let dst = output.as_mut_ptr().add((y * width + x) * 4);
+            let (r, g, b, a) = match type_ {
+                gles11::UNSIGNED_BYTE => match format {
+                    gles11::ALPHA => (255, 255, 255, src.read()),
+                    gles11::LUMINANCE => {
+                        let l = src.read();
+                        (l, l, l, 255)
+                    }
+                    gles11::LUMINANCE_ALPHA => {
+                        let l = src.read();
+                        (l, l, l, src.add(1).read())
+                    }
+                    gles11::RGB => (src.read(), src.add(1).read(), src.add(2).read(), 255),
+                    gles11::RGBA => (
+                        src.read(),
+                        src.add(1).read(),
+                        src.add(2).read(),
+                        src.add(3).read(),
+                    ),
+                    gles11::BGRA_EXT => (
+                        src.add(2).read(),
+                        src.add(1).read(),
+                        src.read(),
+                        src.add(3).read(),
+                    ),
+                    _ => return None,
+                },
+                gles11::UNSIGNED_SHORT_5_6_5
+                | gles11::UNSIGNED_SHORT_4_4_4_4
+                | gles11::UNSIGNED_SHORT_5_5_5_1 => {
+                    let value = (src as *const u16).read_unaligned();
+                    match type_ {
+                        gles11::UNSIGNED_SHORT_5_6_5 => (
+                            ((((value >> 11) & 0x1f) as u32 * 255 / 31) as u8),
+                            ((((value >> 5) & 0x3f) as u32 * 255 / 63) as u8),
+                            (((value & 0x1f) as u32 * 255 / 31) as u8),
+                            255,
+                        ),
+                        gles11::UNSIGNED_SHORT_4_4_4_4 => (
+                            ((((value >> 12) & 0xf) as u8) * 17),
+                            ((((value >> 8) & 0xf) as u8) * 17),
+                            ((((value >> 4) & 0xf) as u8) * 17),
+                            (((value & 0xf) as u8) * 17),
+                        ),
+                        _ => (
+                            ((((value >> 11) & 0x1f) as u32 * 255 / 31) as u8),
+                            ((((value >> 6) & 0x1f) as u32 * 255 / 31) as u8),
+                            ((((value >> 1) & 0x1f) as u32 * 255 / 31) as u8),
+                            if value & 1 == 0 { 0 } else { 255 },
+                        ),
+                    }
+                }
+                _ => return None,
+            };
+            std::slice::from_raw_parts_mut(dst, 4).copy_from_slice(&[r, g, b, a]);
+        }
+    }
+    Some(output)
 }
 
 pub struct PalettedTextureFormat {
@@ -274,6 +529,91 @@ pub struct PalettedTextureFormat {
     pub palette_entry_type: GLenum,
 }
 impl PalettedTextureFormat {
+    pub fn decode_rgba8(
+        internalformat: GLenum,
+        width: GLsizei,
+        height: GLsizei,
+        payload: &[u8],
+    ) -> Option<Vec<u8>> {
+        let info = Self::get_info(internalformat)?;
+        let width = usize::try_from(width).ok()?;
+        let height = usize::try_from(height).ok()?;
+        let entry_size = match info.palette_entry_type {
+            gles11::UNSIGNED_BYTE => {
+                if info.palette_entry_format == gles11::RGB {
+                    3
+                } else {
+                    4
+                }
+            }
+            gles11::UNSIGNED_SHORT_5_6_5
+            | gles11::UNSIGNED_SHORT_4_4_4_4
+            | gles11::UNSIGNED_SHORT_5_5_5_1 => 2,
+            _ => return None,
+        };
+        let palette_count: usize = if info.index_is_nibble { 16 } else { 256 };
+        let palette_size = palette_count.checked_mul(entry_size)?;
+        let pixel_count = width.checked_mul(height)?;
+        let index_size = if info.index_is_nibble {
+            pixel_count.checked_add(1)? / 2
+        } else {
+            pixel_count
+        };
+        let total_size = palette_size.checked_add(index_size)?;
+        if payload.len() < total_size {
+            return None;
+        }
+        let (palette, indices) = payload.split_at(palette_size);
+        let mut output = Vec::with_capacity(pixel_count.checked_mul(4)?);
+        for pixel in 0..pixel_count {
+            let index = if info.index_is_nibble {
+                let byte = indices[pixel / 2];
+                if pixel % 2 == 0 {
+                    byte >> 4
+                } else {
+                    byte & 0xf
+                }
+            } else {
+                indices[pixel]
+            } as usize;
+            let entry = &palette[index * entry_size..][..entry_size];
+            let (r, g, b, a) = match info.palette_entry_type {
+                gles11::UNSIGNED_BYTE if entry_size == 3 => (entry[0], entry[1], entry[2], 255),
+                gles11::UNSIGNED_BYTE => (entry[0], entry[1], entry[2], entry[3]),
+                gles11::UNSIGNED_SHORT_5_6_5 => {
+                    let value = u16::from_ne_bytes([entry[0], entry[1]]);
+                    (
+                        (((value >> 11) & 31) as u32 * 255 / 31) as u8,
+                        (((value >> 5) & 63) as u32 * 255 / 63) as u8,
+                        ((value & 31) as u32 * 255 / 31) as u8,
+                        255,
+                    )
+                }
+                gles11::UNSIGNED_SHORT_4_4_4_4 => {
+                    let value = u16::from_ne_bytes([entry[0], entry[1]]);
+                    (
+                        (((value >> 12) & 15) as u8) * 17,
+                        (((value >> 8) & 15) as u8) * 17,
+                        (((value >> 4) & 15) as u8) * 17,
+                        ((value & 15) as u8) * 17,
+                    )
+                }
+                gles11::UNSIGNED_SHORT_5_5_5_1 => {
+                    let value = u16::from_ne_bytes([entry[0], entry[1]]);
+                    (
+                        (((value >> 11) & 31) as u32 * 255 / 31) as u8,
+                        (((value >> 6) & 31) as u32 * 255 / 31) as u8,
+                        (((value >> 1) & 31) as u32 * 255 / 31) as u8,
+                        if value & 1 == 0 { 0 } else { 255 },
+                    )
+                }
+                _ => return None,
+            };
+            output.extend_from_slice(&[r, g, b, a]);
+        }
+        Some(output)
+    }
+
     /// If the provided format is from `OES_compressed_paletted_texture`,
     /// return [Some] with information about it, or [None] otherwise.
     pub fn get_info(internalformat: GLenum) -> Option<Self> {
@@ -329,6 +669,116 @@ impl PalettedTextureFormat {
                 palette_entry_type: gles11::UNSIGNED_SHORT_5_5_5_1,
             }),
             _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod vertex_attrib_state_tests {
+    use super::VertexAttribState;
+    use crate::gles::gles11_raw::types::*;
+    use crate::gles::gles2_raw as gl;
+    use crate::gles::GLES;
+
+    // Models GL's per-attribute buffer capture, rather than treating the
+    // global ARRAY_BUFFER binding as the source for every attribute.
+    struct ArrayDriver {
+        buffer: GLuint,
+        arrays: [VertexAttribState; 2],
+    }
+
+    impl GLES for ArrayDriver {
+        unsafe fn GetVertexAttribiv(&mut self, index: GLuint, pname: GLenum, value: *mut GLint) {
+            let a = &self.arrays[index as usize];
+            *value = match pname {
+                gl::VERTEX_ATTRIB_ARRAY_ENABLED => a.enabled,
+                gl::VERTEX_ATTRIB_ARRAY_BUFFER_BINDING => a.buffer,
+                gl::VERTEX_ATTRIB_ARRAY_SIZE => a.size,
+                gl::VERTEX_ATTRIB_ARRAY_STRIDE => a.stride,
+                gl::VERTEX_ATTRIB_ARRAY_TYPE => a.type_,
+                gl::VERTEX_ATTRIB_ARRAY_NORMALIZED => a.normalized,
+                _ => panic!("unexpected attribute query"),
+            };
+        }
+        unsafe fn GetVertexAttribPointerv(
+            &mut self,
+            index: GLuint,
+            pname: GLenum,
+            pointer: *mut *mut GLvoid,
+        ) {
+            assert_eq!(pname, gl::VERTEX_ATTRIB_ARRAY_POINTER);
+            *pointer = self.arrays[index as usize].pointer;
+        }
+        unsafe fn BindBuffer(&mut self, target: GLenum, buffer: GLuint) {
+            assert_eq!(target, gl::ARRAY_BUFFER);
+            self.buffer = buffer;
+        }
+        unsafe fn VertexAttribPointer(
+            &mut self,
+            index: GLuint,
+            size: GLint,
+            type_: GLenum,
+            normalized: GLboolean,
+            stride: GLsizei,
+            pointer: *const GLvoid,
+        ) {
+            let a = &mut self.arrays[index as usize];
+            a.buffer = self.buffer as GLint;
+            a.size = size;
+            a.type_ = type_ as GLint;
+            a.normalized = normalized as GLint;
+            a.stride = stride;
+            a.pointer = pointer.cast_mut();
+        }
+        unsafe fn EnableVertexAttribArray(&mut self, index: GLuint) {
+            self.arrays[index as usize].enabled = 1;
+        }
+        unsafe fn DisableVertexAttribArray(&mut self, index: GLuint) {
+            self.arrays[index as usize].enabled = 0;
+        }
+    }
+
+    #[test]
+    fn internal_quad_preserves_cached_mesh_and_uv_arrays() {
+        let mut driver = ArrayDriver {
+            buffer: 99,
+            arrays: [
+                VertexAttribState {
+                    index: 0,
+                    enabled: 1,
+                    buffer: 7,
+                    size: 3,
+                    stride: 32,
+                    type_: gl::FLOAT as _,
+                    normalized: 0,
+                    pointer: 12usize as _,
+                },
+                VertexAttribState {
+                    index: 1,
+                    enabled: 0,
+                    buffer: 0,
+                    size: 2,
+                    stride: 8,
+                    type_: gl::UNSIGNED_SHORT as _,
+                    normalized: 1,
+                    pointer: 0x1234usize as _,
+                },
+            ],
+        };
+        unsafe {
+            let saved = [0, 1].map(|index| VertexAttribState::capture(&mut driver, index));
+            driver.BindBuffer(gl::ARRAY_BUFFER, 55);
+            for index in [0, 1] {
+                driver.EnableVertexAttribArray(index);
+                driver.VertexAttribPointer(index, 2, gl::FLOAT, gl::FALSE, 16, std::ptr::null());
+            }
+            assert_ne!(driver.arrays, saved);
+            for array in &saved {
+                array.restore(&mut driver);
+            }
+            driver.BindBuffer(gl::ARRAY_BUFFER, 99);
+            assert_eq!(driver.arrays, saved);
+            assert_eq!(driver.buffer, 99);
         }
     }
 }

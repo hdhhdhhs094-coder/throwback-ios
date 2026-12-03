@@ -9,15 +9,15 @@
 //! Resources:
 //! - [View Controller Programming Guide for iOS (Legacy)](https://developer.apple.com/library/archive/documentation/WindowsViews/Conceptual/ViewControllerPGforiOSLegacy/BasicViewControllers/BasicViewControllers.html)
 
-use crate::frameworks::core_graphics::{CGRect, CGSize};
+use crate::frameworks::core_graphics::{CGFloat, CGRect, CGSize};
 use crate::frameworks::foundation::ns_objc_runtime::NSStringFromClass;
 use crate::frameworks::foundation::ns_string::{from_rust_string, get_static_str, to_rust_string};
 use crate::frameworks::foundation::NSUInteger;
-use crate::frameworks::uikit::ui_application::UIInterfaceOrientation;
+use crate::frameworks::uikit::ui_application::{UIInterfaceOrientation, UIInterfaceOrientationPortrait};
 use crate::frameworks::uikit::ui_view::set_view_controller;
 use crate::objc::{
-    autorelease, id, msg, msg_class, msg_super, nil, objc_classes, release, retain,
-    Class, ClassExports, HostObject, NSZonePtr,
+    autorelease, id, msg, msg_class, msg_super, nil, objc_classes, release, retain, Class,
+    ClassExports, HostObject, NSZonePtr,
 };
 use crate::Environment;
 
@@ -25,6 +25,23 @@ pub mod ui_navigation_controller;
 
 pub type UIModalTransitionStyle = i32;
 pub type UIModalPresentationStyle = i32;
+
+fn invoke_void_block(env: &mut Environment, block: id) {
+    if block == nil {
+        return;
+    }
+    let invoke_addr: u32 = env.mem.read(block.cast::<u32>() + 3u32);
+    if invoke_addr == 0 {
+        log!(
+            "Warning: UIViewController completion block {:?} has NULL invoke pointer; skipping.",
+            block
+        );
+        return;
+    }
+    use crate::abi::{CallFromHost, GuestFunction};
+    let invoke = GuestFunction::from_addr_with_thumb_bit(invoke_addr);
+    let _: () = invoke.call_from_host(env, (block,));
+}
 
 #[derive(Default)]
 pub(crate) struct UIViewControllerHostObject {
@@ -52,10 +69,21 @@ pub(crate) struct UIViewControllerHostObject {
     /// Lazily-created `UINavigationItem` returned by `-navigationItem`.
     /// Retained while it lives in this slot.
     navigation_item: id,
+    /// `UIRefreshControl*` from the iOS 6 `-refreshControl` property, or
+    /// `nil`. Stored for round-tripping only: pull-to-refresh gestures are
+    /// not simulated, so the control never fires.
+    refresh_control: id,
+    /// `-hidesBottomBarWhenPushed` flag, stored for round-tripping.
+    hides_bottom_bar_when_pushed: bool,
+    /// Lazily-created `UITabBarItem` returned by `-tabBarItem`, or `nil`.
+    /// Retained while it lives in this slot.
+    tab_bar_item: id,
     // ---------------------------
     modal_transition_style: UIModalTransitionStyle,
     modal_presentation_style: UIModalPresentationStyle,
     editing: bool,
+    wants_full_screen_layout: bool,
+    is_being_presented: bool,
     /// When non-empty, the path (relative to the bundle resource path)
     /// at which the storyboardc directory lives. Storyboard-instantiated
     /// view controllers store the path so `-loadView` knows to load the
@@ -73,11 +101,26 @@ pub(crate) struct UIViewControllerHostObject {
     /// `UIRectEdgeAll` = 0xF on iOS 7+). See
     /// <https://developer.apple.com/documentation/uikit/uiviewcontroller/1621515-edgesforextendedlayout>.
     edges_for_extended_layout: NSUInteger,
+    /// Non-retained delegate for the game-side `-mDelegate`/`-setMDelegate:`
+    /// pair (see the Rockstar account hooks below).
+    m_delegate: id,
 }
 impl HostObject for UIViewControllerHostObject {}
 
 // Apple's UIRectEdgeAll = UIRectEdgeTop|UIRectEdgeLeft|UIRectEdgeBottom|UIRectEdgeRight = 15
 const UI_RECT_EDGE_ALL: NSUInteger = 15;
+
+/// The view that view-geometry messages forwarded from the controller should
+/// act on. Returns [nil] when the controller has no usable view, and never
+/// returns the controller itself (which would recurse).
+fn geometry_target_view(env: &mut Environment, this: id) -> id {
+    let view: id = msg![env; this view];
+    if view == this {
+        nil
+    } else {
+        view
+    }
+}
 
 pub const CLASSES: ClassExports = objc_classes! {
 
@@ -88,6 +131,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 + (id)allocWithZone:(NSZonePtr)_zone {
     let mut host_object = Box::<UIViewControllerHostObject>::default();
     host_object.edges_for_extended_layout = UI_RECT_EDGE_ALL;
+    host_object.tab_bar_item = crate::objc::nil;
     env.objc.alloc_object(this, host_object, &mut env.mem)
 }
 
@@ -114,6 +158,23 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)navigationController {
     env.objc.borrow::<UIViewControllerHostObject>(this).navigation_controller
+}
+
+- (id)refreshControl {
+    env.objc.borrow::<UIViewControllerHostObject>(this).refresh_control
+}
+
+- (())setRefreshControl:(id)refresh_control {
+    let old = std::mem::replace(
+        &mut env.objc.borrow_mut::<UIViewControllerHostObject>(this).refresh_control,
+        refresh_control,
+    );
+    if refresh_control != nil {
+        retain(env, refresh_control);
+    }
+    if old != nil {
+        release(env, old);
+    }
 }
 
 - (id)parentViewController {
@@ -174,6 +235,13 @@ pub const CLASSES: ClassExports = objc_classes! {
         release(env, old_bundle);
     }
 
+    // View controllers inside a UITabBarController archive their tab item.
+    let tab_bar_item_key = get_static_str(env, "UITabBarItem");
+    let tab_bar_item: id = msg![env; coder decodeObjectForKey:tab_bar_item_key];
+    if tab_bar_item != nil {
+        () = msg![env; this setTabBarItem:tab_bar_item];
+    }
+
     this
 }
 
@@ -186,11 +254,22 @@ pub const CLASSES: ClassExports = objc_classes! {
     if nib_name != nil { release(env, nib_name); }
     if bundle != nil { release(env, bundle); }
     if title != nil { release(env, title); }
-    if presented != nil { release(env, presented); }
+    if presented != nil {
+        let presented_host = env.objc.borrow_mut::<UIViewControllerHostObject>(presented);
+        if presented_host.presenting_view_controller == this {
+            presented_host.presenting_view_controller = nil;
+        }
+        release(env, presented);
+    }
     // presenting_view_controller is a non-retained back-pointer; do not
     // release.
-    let navigation_item = env.objc.borrow::<UIViewControllerHostObject>(this).navigation_item;
+    let (navigation_item, refresh_control, tab_bar_item) = {
+        let h = env.objc.borrow::<UIViewControllerHostObject>(this);
+        (h.navigation_item, h.refresh_control, h.tab_bar_item)
+    };
     if navigation_item != nil { release(env, navigation_item); }
+    if refresh_control != nil { release(env, refresh_control); }
+    if tab_bar_item != nil { release(env, tab_bar_item); }
     if storyboard != nil { release(env, storyboard); }
 
     env.objc.dealloc_object(this, &mut env.mem);
@@ -382,13 +461,17 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())setTitle:(id)title {
     let old_title = env.objc.borrow::<UIViewControllerHostObject>(this).title;
-    if old_title != nil {
-        release(env, old_title);
-    }
     if title != nil {
         retain(env, title);
     }
+    if old_title != nil {
+        release(env, old_title);
+    }
     env.objc.borrow_mut::<UIViewControllerHostObject>(this).title = title;
+    let item = env.objc.borrow::<UIViewControllerHostObject>(this).navigation_item;
+    if item != nil {
+        () = msg![env; item setTitle:title];
+    }
 }
 
 - (())setEditing:(bool)editing {
@@ -397,15 +480,17 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (bool)isEditing {
     env.objc.borrow::<UIViewControllerHostObject>(this).editing
 }
-- (())setWantsFullScreenLayout:(bool)_wants {
-    // Apple docs: When set to YES, the view controller's view extends
-    // underneath the status bar and navigation bar. On real iOS this
-    // affects layout insets. In touchHLE we always render full-screen,
-    // so this is effectively a no-op but we accept it silently.
+- (bool)isBeingPresented {
+    env.objc.borrow::<UIViewControllerHostObject>(this).is_being_presented
+}
+
+- (())setWantsFullScreenLayout:(bool)wants {
+    // Legacy UIKit's default is NO. Containers also consider bar opacity
+    // before extending the content view under their bars.
+    env.objc.borrow_mut::<UIViewControllerHostObject>(this).wants_full_screen_layout = wants;
 }
 - (bool)wantsFullScreenLayout {
-    // Always report YES since touchHLE renders games full-screen.
-    true
+    env.objc.borrow::<UIViewControllerHostObject>(this).wants_full_screen_layout
 }
 - (())setExtendedLayoutIncludesOpaqueBars:(bool)value {
     // iOS 7+ layout hint: whether the extended layout includes the area
@@ -444,35 +529,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())dismissModalViewControllerAnimated:(bool)animated {
-    // Apple docs: "If you call this method on the modal view controller
-    // itself, it automatically forwards the message to the presenting view
-    // controller." Forward the call up the chain when `self` does not own a
-    // presented view controller.
-    let presented = env.objc.borrow::<UIViewControllerHostObject>(this).presented_view_controller;
-    if presented == nil {
-        let presenter = env.objc.borrow::<UIViewControllerHostObject>(this).presenting_view_controller;
-        if presenter != nil {
-            return msg![env; presenter dismissModalViewControllerAnimated:animated];
-        }
-        log_dbg!(
-            "[(UIViewController*){:?} dismissModalViewControllerAnimated:{}] no presented vc",
-            this, animated
-        );
-        return;
-    }
-
-    () = msg![env; presented viewWillDisappear:animated];
-
-    let presented_view: id = msg![env; presented view];
-    if presented_view != nil {
-        () = msg![env; presented_view removeFromSuperview];
-    }
-
-    () = msg![env; presented viewDidDisappear:animated];
-
-    env.objc.borrow_mut::<UIViewControllerHostObject>(presented).presenting_view_controller = nil;
-    env.objc.borrow_mut::<UIViewControllerHostObject>(this).presented_view_controller = nil;
-    release(env, presented);
+    () = msg![env; this dismissViewControllerAnimated:animated completion:nil];
 }
 // Presents an MPMoviePlayerViewController modally.
 // https://developer.apple.com/documentation/mediaplayer/uiviewcontroller/1619166-presentmovieplayerviewcontroller
@@ -480,13 +537,25 @@ pub const CLASSES: ClassExports = objc_classes! {
     () = msg![env; this presentModalViewController:moviePlayerViewController animated:false];
 }
 
+// Apple's documentation: "Dismisses a movie player view controller using
+// the standard movie player transition."
+// https://developer.apple.com/documentation/uikit/uiviewcontroller/1619163-dismissmovieplayerviewcontroller
 - (())dismissMoviePlayerViewControllerAnimated {
-    log!("TODO: [(UIViewController*){:?} dismissMoviePlayerViewControllerAnimated]", this);
-    // TODO
+    () = msg![env; this dismissModalViewControllerAnimated:true];
 }
 
 - (bool)shouldAutorotateToInterfaceOrientation:(UIInterfaceOrientation)interface_orientation {
-    interface_orientation == 3 || interface_orientation == 4
+    // An old portrait application can rotate its own content after moving
+    // the status bar. Rotating its controller as well clips and turns the UI.
+    // An explicit launch orientation or supported landscape declaration still
+    // allows UIKit to lay out the root view in landscape.
+    if env.bins.first().is_some_and(|app| app.linked_before_ios_4)
+        && env.options.initial_orientation == crate::window::DeviceOrientation::Portrait
+        && env.bundle.supported_interface_orientations() == ["UIInterfaceOrientationPortrait"]
+    {
+        return interface_orientation == UIInterfaceOrientationPortrait;
+    }
+    interface_orientation != 2
 }
 
 - (id)nextResponder {
@@ -497,13 +566,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)title {
-    let stored_title = env.objc.borrow::<UIViewControllerHostObject>(this).title;
-    if stored_title != nil {
-        stored_title
-    } else {
-        let class: Class = msg![env; this class];
-        NSStringFromClass(env, class)
-    }
+    env.objc.borrow::<UIViewControllerHostObject>(this).title
 }
 
 - (bool)isViewLoaded {
@@ -587,13 +650,18 @@ pub const CLASSES: ClassExports = objc_classes! {
     let host_obj = env.objc.borrow_mut::<UIViewControllerHostObject>(this);
     let old_modal = std::mem::replace(&mut host_obj.presented_view_controller, modal_vc);
     if old_modal != nil {
-        // Stack-on-stack presentation is not supported here; just drop the
-        // previous reference cleanly. Apps that need this should be fixed up
-        // separately.
         log!(
             "WARNING: presentModalViewController: replacing existing presented vc {:?} on {:?}",
             old_modal, this
         );
+        let old_view = env.objc.borrow::<UIViewControllerHostObject>(old_modal).view;
+        if old_view != nil {
+            () = msg![env; old_view removeFromSuperview];
+        }
+        let old_host = env.objc.borrow_mut::<UIViewControllerHostObject>(old_modal);
+        if old_host.presenting_view_controller == this {
+            old_host.presenting_view_controller = nil;
+        }
         release(env, old_modal);
     }
     env.objc.borrow_mut::<UIViewControllerHostObject>(modal_vc).presenting_view_controller = this;
@@ -612,9 +680,53 @@ pub const CLASSES: ClassExports = objc_classes! {
         if let Some(callback) = env.objc.lookup_selector("ageGateDidCompleted") {
             let app: id = msg_class![env; UIApplication sharedApplication];
             let delegate: id = msg![env; app delegate];
-            log!("AgeGateView detected: completing age gate automatically on app delegate {:?}", delegate);
-            if delegate != nil {
+            if delegate != nil
+                && env
+                    .objc
+                    .object_has_method_named(&env.mem, delegate, "ageGateDidCompleted")
+            {
+                log!("AgeGateView detected: completing age gate automatically on app delegate {:?}", delegate);
+                // The app hosts its age gate in a dedicated UIWindow which it
+                // makes key *before* presenting the gate. Because we complete
+                // the gate synchronously instead of running the real
+                // present/dismiss cycle, that helper window would otherwise
+                // stay key, visible and empty on top of the game window,
+                // swallowing every touch forever. Capture it first, run the
+                // completion callback, then hide it and hand key back to the
+                // presenter's (game) window so the UI underneath is reachable.
+                let gate_window: id = msg![env; app keyWindow];
+                let presenter_view: id = msg![env; this view];
+                let presenter_window: id = if presenter_view != nil {
+                    msg![env; presenter_view window]
+                } else {
+                    nil
+                };
                 let _: () = crate::objc::msg_send_no_type_checking(env, (delegate, callback));
+                if gate_window != nil && gate_window != presenter_window {
+                    () = msg![env; gate_window setHidden:true];
+                    let restore: id = if presenter_window != nil {
+                        presenter_window
+                    } else {
+                        // Fall back to the first other visible window.
+                        let windows: id = msg![env; app windows];
+                        let count: NSUInteger = msg![env; windows count];
+                        let mut found: id = nil;
+                        let mut idx: NSUInteger = 0;
+                        while idx < count {
+                            let candidate: id = msg![env; windows objectAtIndex:idx];
+                            let hidden: bool = msg![env; candidate isHidden];
+                            if !hidden && candidate != gate_window {
+                                found = candidate;
+                                break;
+                            }
+                            idx += 1;
+                        }
+                        found
+                    };
+                    if restore != nil {
+                        () = msg![env; restore makeKeyWindow];
+                    }
+                }
                 return;
             }
             log!("WARNING: UIApplication delegate is nil; cannot complete age gate");
@@ -658,13 +770,40 @@ pub const CLASSES: ClassExports = objc_classes! {
         return;
     }
 
+    env.objc
+        .borrow_mut::<UIViewControllerHostObject>(modal_vc)
+        .is_being_presented = true;
+    // UIKit sizes a full-screen modal to its presentation container, not to
+    // the design-time frame in its nib. UIWindow applies orientation below.
+    // https://developer.apple.com/library/archive/featuredarticles/ViewControllerPGforiPhoneOS/PresentingaViewController.html
+    let style: UIModalPresentationStyle = msg![env; modal_vc modalPresentationStyle];
+    if style == 0 {
+        let bounds: CGRect = msg![env; window bounds];
+        () = msg![env; modal_view setFrame:bounds];
+    }
     () = msg![env; modal_vc viewWillAppear:animated];
     // UIWindow's -addSubview: applies the auto-rotation transform when the
     // view has an associated UIViewController and posts the appropriate
     // appearance hooks for the new view, so we route through the window
     // directly instead of adding the view to the presenter's view.
     () = msg![env; window addSubview:modal_view];
+    () = msg![env; modal_vc viewWillLayoutSubviews];
+    () = msg![env; modal_view layoutSubviews];
+    () = msg![env; modal_vc viewDidLayoutSubviews];
     () = msg![env; modal_vc viewDidAppear:animated];
+    env.objc
+        .borrow_mut::<UIViewControllerHostObject>(modal_vc)
+        .is_being_presented = false;
+
+
+    // The modal hierarchy is now fully attached to a window. Any UIWebView
+    // load deferred because the view had no on-screen extent yet (e.g.
+    // Chrome's ToS screen, whose webview never receives -setFrame: again)
+    // gets another chance right now, synchronously — the NSTimer-based
+    // poll has never been observed to fire on Android.
+    crate::frameworks::uikit::ui_view::ui_web_view::retry_pending_loads_in_subtree(
+        env, modal_view,
+    );
 }
 
 - (id)modalViewController {
@@ -681,13 +820,56 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())presentViewController:(id)vc
                   animated:(bool)animated
-                completion:(id)_completion {
-    msg![env; this presentModalViewController:vc animated:animated]
+                completion:(id)completion {
+    () = msg![env; this presentModalViewController:vc animated:animated];
+    if vc != nil {
+        invoke_void_block(env, completion);
+    }
 }
 
 - (())dismissViewControllerAnimated:(bool)animated
-                         completion:(id)_completion {
-    msg![env; this dismissModalViewControllerAnimated:animated]
+                         completion:(id)completion {
+    // Apple docs: "If you call this method on the modal view controller
+    // itself, it automatically forwards the message to the presenting view
+    // controller."
+    let presented = env
+        .objc
+        .borrow::<UIViewControllerHostObject>(this)
+        .presented_view_controller;
+    if presented == nil {
+        let presenter = env
+            .objc
+            .borrow::<UIViewControllerHostObject>(this)
+            .presenting_view_controller;
+        if presenter != nil {
+            () = msg![env; presenter dismissViewControllerAnimated:animated completion:completion];
+            return;
+        }
+        log_dbg!(
+            "[(UIViewController*){:?} dismissViewControllerAnimated:{}] no presented vc",
+            this,
+            animated
+        );
+        return;
+    }
+
+    () = msg![env; presented viewWillDisappear:animated];
+
+    let presented_view: id = msg![env; presented view];
+    if presented_view != nil {
+        () = msg![env; presented_view removeFromSuperview];
+    }
+
+    () = msg![env; presented viewDidDisappear:animated];
+
+    env.objc
+        .borrow_mut::<UIViewControllerHostObject>(presented)
+        .presenting_view_controller = nil;
+    env.objc
+        .borrow_mut::<UIViewControllerHostObject>(this)
+        .presented_view_controller = nil;
+    release(env, presented);
+    invoke_void_block(env, completion);
 }
 
 // Apple docs: The style used to transition the receiver's modal view controller
@@ -732,19 +914,43 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (bool)hidesBottomBarWhenPushed {
-    false
+    env.objc
+        .borrow::<UIViewControllerHostObject>(this)
+        .hides_bottom_bar_when_pushed
 }
 
-- (())setHidesBottomBarWhenPushed:(bool)_value {
-    // TODO
+- (())setHidesBottomBarWhenPushed:(bool)value {
+    env.objc
+        .borrow_mut::<UIViewControllerHostObject>(this)
+        .hides_bottom_bar_when_pushed = value;
 }
 
 - (id)tabBarItem {
-    msg_class![env; UITabBarItem new]
+    let item = env.objc.borrow::<UIViewControllerHostObject>(this).tab_bar_item;
+    if item != crate::objc::nil {
+        return item;
+    }
+    // Like UIKit, create the item lazily on first access and keep it around
+    // for subsequent queries.
+    let new_item: id = msg_class![env; UITabBarItem new];
+    // The slot owns the +1 from -new; the getter returns +0, matching
+    // Apple's autoreleased lazy item.
+    env.objc.borrow_mut::<UIViewControllerHostObject>(this).tab_bar_item = new_item;
+    new_item
 }
 
-- (())setTabBarItem:(id)_item {
-    // TODO
+- (())setTabBarItem:(id)item {
+    let slot = &mut env
+        .objc
+        .borrow_mut::<UIViewControllerHostObject>(this)
+        .tab_bar_item;
+    let old = std::mem::replace(slot, item);
+    if old != crate::objc::nil {
+        release(env, old);
+    }
+    if item != crate::objc::nil {
+        retain(env, item);
+    }
 }
 
 - (id)tabBarController {
@@ -767,18 +973,12 @@ pub const CLASSES: ClassExports = objc_classes! {
         return existing;
     }
     // Match Apple: lazily create an item whose title is the controller's
-    // current `title` (falling back to the class name when unset). Retain it
+    // current `title`, initially nil. Retain it
     // on the host object so subsequent property writes (e.g.
     // `self.navigationItem.rightBarButtonItem = ...`) are not lost.
     let title: id = msg![env; this title];
-    let init_title = if title != nil {
-        title
-    } else {
-        let class: Class = msg![env; this class];
-        NSStringFromClass(env, class)
-    };
     let item: id = msg_class![env; UINavigationItem alloc];
-    let item: id = msg![env; item initWithTitle:init_title];
+    let item: id = msg![env; item initWithTitle:title];
     env.objc.borrow_mut::<UIViewControllerHostObject>(this).navigation_item = item;
     item
 }
@@ -808,6 +1008,21 @@ pub const CLASSES: ClassExports = objc_classes! {
     3
 }
 
+// Rotation notifications. The defaults do nothing, but they must exist:
+// Unity's trampoline (ObjCSetKnownInstanceMethod) asserts that the method it
+// overrides is already there, so a missing one ends the app at launch.
+- (())willRotateToInterfaceOrientation:(UIInterfaceOrientation)_orientation
+                              duration:(f64)_duration {
+}
+
+- (())didRotateFromInterfaceOrientation:(UIInterfaceOrientation)_orientation {
+}
+
+// UIContentContainer (iOS 8+).
+- (())viewWillTransitionToSize:(CGSize)_size
+     withTransitionCoordinator:(id)_coordinator {
+}
+
 - (id)childViewControllers {
     msg_class![env; NSArray new]
 }
@@ -820,20 +1035,47 @@ pub const CLASSES: ClassExports = objc_classes! {
     log_dbg!("[(UIViewController*){:?} removeFromParentViewController]", this);
 }
 
-- (())willMoveToParentViewController:(id)_parent {
-    // TODO
+- (())willMoveToParentViewController:(id)parent {
+    // UIKit only allows nil (removal) or an actual view controller here.
+    // touchHLE has no public way to query an object's class here, so trust
+    // the caller (containers always pass a UIViewController subclass).
+    env.objc
+        .borrow_mut::<UIViewControllerHostObject>(this)
+        .parent_view_controller = parent;
 }
 
-- (())didMoveToParentViewController:(id)_parent {
-    // TODO
+- (())didMoveToParentViewController:(id)parent {
+    // Per Apple's docs the parent pointer passed here is informational;
+    // -willMoveToParentViewController: already stored it. If a container
+    // skips the will-move call, honour the parent given here instead.
+    if parent != crate::objc::nil {
+        let current = env
+            .objc
+            .borrow::<UIViewControllerHostObject>(this)
+            .parent_view_controller;
+        if current == crate::objc::nil {
+            env.objc
+                .borrow_mut::<UIViewControllerHostObject>(this)
+                .parent_view_controller = parent;
+        }
+    }
 }
 
-- (())beginAppearanceTransition:(bool)_appearing animated:(bool)_animated {
-    // TODO
+- (())beginAppearanceTransition:(bool)appearing animated:(bool)_animated {
+    // Forward the transition to the view's `isHidden` state, which drives
+    // the appearance callbacks elsewhere in touchHLE's UIView
+    // implementation. `appearing == true` means the views are about to
+    // become visible.
+    let view: id = env.objc.borrow::<UIViewControllerHostObject>(this).view;
+    if view != crate::objc::nil {
+        let hidden: bool = !appearing;
+        () = msg![env; view setHidden:hidden];
+    }
 }
 
 - (())endAppearanceTransition {
-    // TODO
+    // The transition was already applied in
+    // -beginAppearanceTransition:animated:, so nothing to do here.
 }
 
 - (bool)automaticallyForwardAppearanceAndRotationMethodsToChildViewControllers {
@@ -876,6 +1118,101 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 }
 
+// MARK: - View geometry sent to a controller
+//
+// A handful of apps keep a view controller and a view in the same variable and
+// then treat the value as a view: GTA: San Andreas lays out its Rockstar Social
+// Club screen that way (it asks for `isHidden`/`alpha`, sets a frame, removes
+// the object from its superview and reads its autoresizing mask). On iOS those
+// messages belong to the view, so forward them to this controller's view
+// instead of answering every call with "does not respond to selector".
+//
+// https://developer.apple.com/documentation/uikit/uiviewcontroller/1621460-view
+
+- (bool)isHidden {
+    let view = geometry_target_view(env, this);
+    if view == nil { return false; }
+    msg![env; view isHidden]
+}
+
+- (())setHidden:(bool)hidden {
+    let view = geometry_target_view(env, this);
+    if view == nil { return; }
+    () = msg![env; view setHidden:hidden];
+}
+
+- (CGFloat)alpha {
+    let view = geometry_target_view(env, this);
+    if view == nil { return 1.0; }
+    msg![env; view alpha]
+}
+
+- (())setAlpha:(CGFloat)alpha {
+    let view = geometry_target_view(env, this);
+    if view == nil { return; }
+    () = msg![env; view setAlpha:alpha];
+}
+
+- (CGRect)frame {
+    let view = geometry_target_view(env, this);
+    if view == nil { return CGRect::default(); }
+    msg![env; view frame]
+}
+
+- (())setFrame:(CGRect)frame {
+    let view = geometry_target_view(env, this);
+    if view == nil { return; }
+    () = msg![env; view setFrame:frame];
+}
+
+- (())removeFromSuperview {
+    let view = geometry_target_view(env, this);
+    if view == nil { return; }
+    () = msg![env; view removeFromSuperview];
+}
+
+- (NSUInteger)autoresizingMask {
+    let view = geometry_target_view(env, this);
+    if view == nil { return 0; }
+    msg![env; view autoresizingMask]
+}
+
+- (())setAutoresizingMask:(NSUInteger)mask {
+    let view = geometry_target_view(env, this);
+    if view == nil { return; }
+    () = msg![env; view setAutoresizingMask:mask];
+}
+
+// MARK: - Rockstar Social Club account hooks
+//
+// GTA: San Andreas drives its Social Club sign-in through
+// `SocialClubViewController`, a plain `UIViewController` subclass, and sends it
+// these selectors. They are not UIKit API, but the app treats them as part of
+// the object's contract, and every one of them used to end in a "does not
+// respond to selector" warning. Keep the sign-in offline: the SDK has no
+// network backend here, so the hooks are no-ops and the game falls back to its
+// signed-out path.
+
+- (())startRunningInBackground {
+    log_dbg!("[(UIViewController*){:?} startRunningInBackground] (stubbed: Social Club is offline)", this);
+}
+
+- (())stopRunningInBackground {
+}
+
+- (())attemptAutoSignIn {
+    log_dbg!("[(UIViewController*){:?} attemptAutoSignIn] (stubbed: Social Club is offline)", this);
+}
+
+- (id)mDelegate {
+    env.objc.borrow::<UIViewControllerHostObject>(this).m_delegate
+}
+
+- (())setMDelegate:(id)delegate {
+    // UIKit convention: delegates are not retained.
+    env.objc.borrow_mut::<UIViewControllerHostObject>(this).m_delegate = delegate;
+}
+
 @end
 
 };
@@ -886,25 +1223,14 @@ fn check_and_resolve_nib(env: &mut Environment, bundle: id, base_name: id) -> id
     }
     let type_: id = get_static_str(env, "nib");
     let base_name_str = to_rust_string(env, base_name);
-    // Перебираем варианты регистра и суффиксов
-    let bases = [base_name_str.to_string(), base_name_str.to_lowercase()];
-    let suffixes = [
-        "", "~iphone", "~ipad", "-iPhone", "-iPad", "_iPhone", "_iPad",
-    ];
-    for base in &bases {
-        for suffix in &suffixes {
-            let candidate = format!("{}{}", base, suffix);
-            let candidate_ns: id = from_rust_string(env, candidate);
-
-            // Проверяем существование файла
-            let path: id = msg![env; bundle pathForResource:candidate_ns ofType:type_];
-            if path != nil {
-                release(env, path);
-                return autorelease(env, candidate_ns);
-            }
-            release(env, candidate_ns);
-        }
+    let candidate_ns = from_rust_string(env, base_name_str.into_owned());
+    // NSBundle handles localization and the current device's ~iphone/~ipad
+    // resource variant. Do not load the other device's nib as a fallback.
+    let path: id = msg![env; bundle pathForResource:candidate_ns ofType:type_];
+    if path != nil {
+        return autorelease(env, candidate_ns);
     }
+    release(env, candidate_ns);
     nil
 }
 
@@ -913,13 +1239,10 @@ fn resolve_nib_name_from_class(env: &mut Environment, bundle: id, class_name: id
         return nil;
     }
 
-    // 1. Пробуем полное имя класса (напр. MainViewController)
-    let res = check_and_resolve_nib(env, bundle, class_name);
-    if res != nil {
-        return res;
-    }
-
-    // 2. Пробуем имя без суффикса "Controller" (напр. MainView)
+    // UIKit checks the class name without "Controller" first, then the full
+    // class name. Choosing the full name first can load an unrelated nib.
+    // https://developer.apple.com/documentation/uikit/uiviewcontroller/nibname
+    // https://github.com/touchHLE/touchHLE/blob/trunk/src/frameworks/uikit/ui_view_controller.rs
     let class_str = to_rust_string(env, class_name);
     if let Some(short_name) = class_str.strip_suffix("Controller") {
         let short_ns = from_rust_string(env, short_name.to_string());
@@ -930,7 +1253,7 @@ fn resolve_nib_name_from_class(env: &mut Environment, bundle: id, class_name: id
         }
     }
 
-    nil
+    check_and_resolve_nib(env, bundle, class_name)
 }
 
 // Helpers used by `ui_storyboard.rs` to attach storyboard state to a
@@ -956,9 +1279,13 @@ pub(crate) fn promote_storyboard_placeholder(
 /// storyboard is retained so the view controller can be returned without
 /// the user having to keep a reference to it themselves.
 pub(crate) fn set_storyboard(env: &mut Environment, vc: id, storyboard: id) {
-    if storyboard != nil { retain(env, storyboard); }
+    if storyboard != nil {
+        retain(env, storyboard);
+    }
     let host = env.objc.borrow_mut::<UIViewControllerHostObject>(vc);
     let old = host.storyboard;
     host.storyboard = storyboard;
-    if old != nil { release(env, old); }
+    if old != nil {
+        release(env, old);
+    }
 }

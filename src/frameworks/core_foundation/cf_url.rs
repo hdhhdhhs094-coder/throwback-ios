@@ -12,19 +12,23 @@
 use super::cf_allocator::{kCFAllocatorDefault, CFAllocatorRef};
 use super::{CFIndex, CFRelease, CFRetain};
 use crate::dyld::{export_c_func, ConstantExports, FunctionExports, HostConstant};
+use crate::frameworks::core_foundation::cf_data;
 use crate::frameworks::core_foundation::cf_string::{
-    kCFStringEncodingUTF8, CFStringConvertEncodingToNSStringEncoding,
-    CFStringEncoding, CFStringRef,
+    kCFStringEncodingUTF8, CFStringConvertEncodingToNSStringEncoding, CFStringEncoding, CFStringRef,
 };
 use crate::frameworks::foundation::ns_string::{
     from_rust_string, get_static_str, to_rust_string, NSUTF8StringEncoding,
 };
 use crate::frameworks::foundation::NSUInteger;
-use crate::mem::{ConstPtr, MutPtr};
+use crate::frameworks::foundation::{ns_array, ns_property_list_serialization, ns_url};
+use crate::fs::{GuestPath, GuestPathBuf};
+use crate::mem::{ConstPtr, GuestUSize, MutPtr};
 use crate::objc::{id, msg, msg_class, nil, release, retain};
 use crate::Environment;
 
 pub type CFURLRef = super::CFTypeRef;
+
+type SInt32 = i32;
 
 // Path styles
 type CFURLPathStyle = CFIndex;
@@ -818,26 +822,26 @@ fn CFURLGetBytes(
         return -1;
     }
 
-    // Calculate length
-    let mut length: CFIndex = 0;
-    loop {
-        // Приведение типа к u32
-        if env.mem.read(c_string + (length as u32)) == 0 {
-            break;
-        }
-        length += 1;
-    }
+    // Get the UTF-8 byte count from the string itself instead of scanning
+    // guest memory byte by byte for the NUL terminator, which could run away
+    // if the terminator were ever missing.
+    let length: NSUInteger = msg![env; url_string lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    // Keep room for the NUL terminator within CFIndex (i32) arithmetic.
+    let length: CFIndex = length.min((CFIndex::MAX - 1) as NSUInteger) as CFIndex;
 
-    if !buffer.is_null() && buffer_length > 0 {
-        let copy_length = length.min(buffer_length - 1);
-        for i in 0..copy_length {
-            // Разделение read/write во избежание двойного заимствования
-            let byte = env.mem.read(c_string + (i as u32));
-            env.mem.write(buffer + (i as u32), byte);
+    // Apple's CFURL.h: if `buffer` is non-NULL but too small to hold the
+    // bytes plus a NUL terminator, the function must return -1 rather than
+    // silently truncating. Callers pass a NULL buffer (or length 0) to query
+    // the required size.
+    if !buffer.is_null() {
+        if buffer_length < length + 1 {
+            return -1;
         }
-        // Приведение типа к u32
-        env.mem.write(buffer + (copy_length as u32), 0);
-        // Null terminate
+        let src = env.mem.bytes_at(c_string, length as GuestUSize).to_vec();
+        env.mem
+            .bytes_at_mut(buffer, length as GuestUSize)
+            .copy_from_slice(&src);
+        env.mem.write(buffer + length as GuestUSize, 0u8);
     }
 
     length
@@ -920,22 +924,62 @@ fn CFURLGetByteRangeForComponent(
 
 // MARK: - Percent Escaping
 
-fn CFURLCreateStringByReplacingPercentEscapes(
-    env: &mut Environment,
-    allocator: CFAllocatorRef,
-    original_string: CFStringRef,
-    _characters_to_leave_escaped: CFStringRef,
-) -> CFStringRef {
-    if !validate_allocator(env, allocator) {
-        return nil;
+// Decodes every `%XX` percent escape in `original`, per the documented
+// behaviour of `CFURLCreateStringByReplacingPercentEscapesUsingEncoding`:
+// each escape is replaced by the corresponding character, escapes for
+// characters listed in `characters_to_leave_escaped` are left intact, and
+// invalid or incomplete escape sequences make the function return NULL.
+// Passing an empty string as `characters_to_leave_escaped` removes all
+// percent escapes.
+// https://developer.apple.com/documentation/corefoundation/1541961-cfurlcreatestringbyreplacingpercente
+fn decode_percent_escapes(original: &str, leave_escaped: Option<&str>) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(original.len());
+    let src = original.as_bytes();
+    let mut i = 0;
+    while i < src.len() {
+        if src[i] != b'%' {
+            out.push(src[i]);
+            i += 1;
+            continue;
+        }
+        let (Some(&high), Some(&low)) = (src.get(i + 1), src.get(i + 2)) else {
+            log_dbg!(
+                "CFURLCreateStringByReplacingPercentEscapesUsingEncoding: {:?} has an \
+                 incomplete percent escape at byte {}",
+                original,
+                i
+            );
+            return None;
+        };
+        let hex_value = |digit: u8| -> Option<u8> {
+            match digit {
+                b'0'..=b'9' => Some(digit - b'0'),
+                b'a'..=b'f' => Some(digit - b'a' + 10),
+                b'A'..=b'F' => Some(digit - b'A' + 10),
+                _ => None,
+            }
+        };
+        let (Some(high), Some(low)) = (hex_value(high), hex_value(low)) else {
+            log_dbg!(
+                "CFURLCreateStringByReplacingPercentEscapesUsingEncoding: {:?} has an \
+                 invalid percent escape at byte {}",
+                original,
+                i
+            );
+            return None;
+        };
+        let decoded = (high << 4) | low;
+        let should_leave = leave_escaped.is_some_and(|chars| chars.contains(decoded as char));
+        if should_leave {
+            out.push(b'%');
+            out.push(src[i + 1]);
+            out.push(src[i + 2]);
+        } else {
+            out.push(decoded);
+        }
+        i += 3;
     }
-
-    if original_string.is_null() {
-        return nil;
-    }
-
-    log!("TODO: CFURLCreateStringByReplacingPercentEscapes is stubbed to prevent crash");
-    msg![env; original_string copy]
+    Some(out)
 }
 
 fn CFURLCreateStringByReplacingPercentEscapesUsingEncoding(
@@ -949,24 +993,55 @@ fn CFURLCreateStringByReplacingPercentEscapesUsingEncoding(
         return nil;
     }
 
-    if encoding == kCFStringEncodingUTF8 {
-        return CFURLCreateStringByReplacingPercentEscapes(
-            env,
-            allocator,
-            original_string,
-            characters_to_leave_escaped,
-        );
+    if original_string.is_null() {
+        return nil;
     }
 
-    log!(
-        "TODO: Percent escape replacement with encoding {:#x}",
+    let original = to_rust_string(env, original_string);
+    let leave_escaped = if characters_to_leave_escaped.is_null() {
+        None
+    } else {
+        Some(to_rust_string(env, characters_to_leave_escaped).into_owned())
+    };
+
+    let Some(decoded) = decode_percent_escapes(&original, leave_escaped.as_deref()) else {
+        return nil;
+    };
+
+    if encoding == kCFStringEncodingUTF8 {
+        let Ok(decoded) = String::from_utf8(decoded) else {
+            log_dbg!(
+                "CFURLCreateStringByReplacingPercentEscapesUsingEncoding: decoded bytes are \
+                 not valid UTF-8, returning NULL"
+            );
+            return nil;
+        };
+        return from_rust_string(env, decoded);
+    }
+
+    // For the single-byte CFString encodings of the iPhone OS era (MacRoman,
+    // Windows Latin 1, ISO Latin 1) each decoded byte maps directly to the
+    // character it names in that encoding.
+    log_dbg!(
+        "CFURLCreateStringByReplacingPercentEscapesUsingEncoding: treating decoded bytes \
+         as single-byte encoding {:#x}",
         encoding
     );
-    CFURLCreateStringByReplacingPercentEscapes(
+    from_rust_string(env, decoded.into_iter().map(|byte| byte as char).collect())
+}
+
+fn CFURLCreateStringByReplacingPercentEscapes(
+    env: &mut Environment,
+    allocator: CFAllocatorRef,
+    original_string: CFStringRef,
+    characters_to_leave_escaped: CFStringRef,
+) -> CFStringRef {
+    CFURLCreateStringByReplacingPercentEscapesUsingEncoding(
         env,
         allocator,
         original_string,
         characters_to_leave_escaped,
+        kCFStringEncodingUTF8,
     )
 }
 
@@ -1062,7 +1137,6 @@ fn CFURLCreateStringByAddingPercentEscapes(
         }
     }
 
-    
     from_rust_string(env, result)
 }
 
@@ -1073,12 +1147,277 @@ fn CFURLGetTypeID(_env: &mut Environment) -> u32 {
     0x4346554C // 'CFUL' in hex
 }
 
+// MARK: - Resource access (CFURLAccess.h)
+
+// CFURLError values from CFURLAccess.h.
+const kCFURLUnknownError: SInt32 = -10;
+const kCFURLResourceNotFoundError: SInt32 = -12;
+const kCFURLUnknownPropertyKeyError: SInt32 = -16;
+
+// Property names from CFURLAccess.h. Apple's CFURLAccess.c defines each one
+// as a CFString whose contents equal the constant's name.
+const FILE_EXISTS: &str = "kCFURLFileExists";
+const FILE_DIRECTORY_CONTENTS: &str = "kCFURLFileDirectoryContents";
+const FILE_LENGTH: &str = "kCFURLFileLength";
+const FILE_LAST_MODIFICATION_TIME: &str = "kCFURLFileLastModificationTime";
+const FILE_POSIX_MODE: &str = "kCFURLFilePOSIXMode";
+const FILE_PROPERTIES: [&str; 5] = [
+    FILE_EXISTS,
+    FILE_DIRECTORY_CONTENTS,
+    FILE_LENGTH,
+    FILE_LAST_MODIFICATION_TIME,
+    FILE_POSIX_MODE,
+];
+
+fn write_error_code(env: &mut Environment, error_code: MutPtr<SInt32>, code: SInt32) {
+    if !error_code.is_null() {
+        env.mem.write(error_code, code);
+    }
+}
+
+/// Guest file system path of a `file:` URL, or [None] for other schemes.
+fn resource_path(env: &mut Environment, url: CFURLRef) -> Option<GuestPathBuf> {
+    if url.is_null() {
+        return None;
+    }
+    let is_file_url: bool = msg![env; url isFileURL];
+    if !is_file_url {
+        return None;
+    }
+    Some(ns_url::to_rust_path(env, url).into_owned())
+}
+
+/// Creates the value of a file property (one of [FILE_PROPERTIES]) for the
+/// file at `path`, following the CFFileURL property types documented in
+/// CFURLAccess.h. The returned object is owned by the caller. Returns [nil]
+/// if the property doesn't apply, e.g. the file doesn't exist.
+fn create_file_property(env: &mut Environment, path: &GuestPath, property: &str) -> id {
+    let exists = env.fs.exists(path);
+    if property == FILE_EXISTS {
+        let value: id = msg_class![env; NSNumber numberWithBool:exists];
+        return retain(env, value);
+    }
+    if !exists {
+        return nil;
+    }
+    match property {
+        FILE_LENGTH => {
+            let Ok(size) = env.fs.size(path) else {
+                return nil;
+            };
+            let value: id = msg_class![env; NSNumber numberWithLongLong:(size as i64)];
+            retain(env, value)
+        }
+        FILE_LAST_MODIFICATION_TIME => {
+            let Ok(secs) = env.fs.modified(path) else {
+                return nil;
+            };
+            let value: id = msg_class![env; NSDate dateWithTimeIntervalSince1970:(secs as f64)];
+            retain(env, value)
+        }
+        FILE_POSIX_MODE => {
+            let (_, readable, writable, executable) = env.fs.access(path);
+            let mut mode: i32 = if env.fs.is_dir(path) {
+                0o040000
+            } else {
+                0o100000
+            };
+            if readable {
+                mode |= 0o444;
+            }
+            if writable {
+                mode |= 0o200;
+            }
+            if executable {
+                mode |= 0o111;
+            }
+            let value: id = msg_class![env; NSNumber numberWithInt:mode];
+            retain(env, value)
+        }
+        FILE_DIRECTORY_CONTENTS => {
+            let Ok(names) = env.fs.enumerate(path) else {
+                return nil;
+            };
+            let children: Vec<GuestPathBuf> = names.map(|name| path.join(name)).collect();
+            let urls = children
+                .into_iter()
+                .map(|child| {
+                    let child_str = from_rust_string(env, child.as_str().to_string());
+                    let url: id = msg_class![env; NSURL fileURLWithPath:child_str];
+                    release(env, child_str);
+                    retain(env, url)
+                })
+                .collect();
+            ns_array::from_vec(env, urls)
+        }
+        _ => nil,
+    }
+}
+
+/// `CFTypeRef CFURLCreatePropertyFromResource(CFAllocatorRef alloc,
+///     CFURLRef url, CFStringRef property, SInt32 *errorCode)`
+///
+/// Legacy CFURLAccess API that returns one property of the resource at `url`,
+/// or NULL on failure. See CFURLAccess.h in the iOS SDK and Apple's
+/// documentation:
+/// https://developer.apple.com/documentation/corefoundation/1543376-cfurlcreatepropertyfromresource
+///
+/// Gamevil's MC_knl runtime (Illusia) sizes every resource it loads with
+/// `kCFURLFileLength`.
+fn CFURLCreatePropertyFromResource(
+    env: &mut Environment,
+    _allocator: CFAllocatorRef,
+    url: CFURLRef,
+    property: CFStringRef,
+    error_code: MutPtr<SInt32>,
+) -> super::CFTypeRef {
+    let Some(path) = resource_path(env, url) else {
+        write_error_code(env, error_code, kCFURLUnknownError);
+        return nil;
+    };
+    if property == nil {
+        write_error_code(env, error_code, kCFURLUnknownPropertyKeyError);
+        return nil;
+    }
+    let property = to_rust_string(env, property).into_owned();
+    let Some(property) = FILE_PROPERTIES.into_iter().find(|&p| p == property) else {
+        log!(
+            "CFURLCreatePropertyFromResource: unsupported property {:?}",
+            property
+        );
+        write_error_code(env, error_code, kCFURLUnknownPropertyKeyError);
+        return nil;
+    };
+    let value = create_file_property(env, &path, property);
+    if value == nil {
+        write_error_code(env, error_code, kCFURLResourceNotFoundError);
+    } else {
+        write_error_code(env, error_code, 0);
+    }
+    value
+}
+
+/// `Boolean CFURLCreateDataAndPropertiesFromResource(CFAllocatorRef alloc,
+///     CFURLRef url, CFDataRef *data, CFDictionaryRef *properties,
+///     CFArrayRef desiredProperties, SInt32 *errorCode)`
+///
+/// Legacy CFURLAccess API: loads a resource's bytes and/or a dictionary of
+/// its properties. Chrome uses it (via its plist/XML glue) to read local
+/// files referenced by `file://` URLs.
+///
+/// - `data` (optional) receives the resource contents as a CFData.
+/// - `properties` (optional) receives a dictionary with the properties named
+///   in `desiredProperties`, or all known ones when it is NULL.
+/// - `errorCode` (optional) receives `kCFURLSuccess` (0) or a CFURLError.
+#[allow(clippy::too_many_arguments)]
+fn CFURLCreateDataAndPropertiesFromResource(
+    env: &mut Environment,
+    _allocator: CFAllocatorRef,
+    url: CFURLRef,
+    data: MutPtr<cf_data::CFDataRef>,
+    properties: MutPtr<id>,
+    desired_properties: super::CFTypeRef,
+    error_code: MutPtr<SInt32>,
+) -> bool {
+    let Some(path) = resource_path(env, url) else {
+        write_error_code(env, error_code, kCFURLUnknownError);
+        return false;
+    };
+
+    if !data.is_null() {
+        let Ok(bytes) = env.fs.read(&path) else {
+            log_dbg!(
+                "CFURLCreateDataAndPropertiesFromResource: couldn't read {:?}",
+                path
+            );
+            write_error_code(env, error_code, kCFURLResourceNotFoundError);
+            return false;
+        };
+        let length: CFIndex = bytes.len() as CFIndex;
+        let bytes_ptr = env.mem.alloc(bytes.len().max(1) as GuestUSize);
+        env.mem
+            .bytes_at_mut(bytes_ptr.cast(), bytes.len() as GuestUSize)
+            .copy_from_slice(&bytes);
+        let cf_data = cf_data::CFDataCreate(
+            env,
+            kCFAllocatorDefault,
+            bytes_ptr.cast::<u8>().cast_const(),
+            length,
+        );
+        env.mem.free(bytes_ptr);
+        env.mem.write(data, cf_data);
+    }
+
+    if !properties.is_null() {
+        let wanted: Vec<&'static str> = if desired_properties == nil {
+            FILE_PROPERTIES.to_vec()
+        } else {
+            let count: NSUInteger = msg![env; desired_properties count];
+            let mut wanted = Vec::new();
+            for i in 0..count {
+                let name: id = msg![env; desired_properties objectAtIndex:i];
+                let name = to_rust_string(env, name);
+                if let Some(p) = FILE_PROPERTIES.into_iter().find(|&p| p == name) {
+                    wanted.push(p);
+                }
+            }
+            wanted
+        };
+        let dict: id = msg_class![env; NSMutableDictionary new];
+        for property in wanted {
+            let value = create_file_property(env, &path, property);
+            if value != nil {
+                let key = get_static_str(env, property);
+                let _: () = msg![env; dict setObject:value forKey:key];
+                release(env, value);
+            }
+        }
+        env.mem.write(properties, dict);
+    }
+
+    write_error_code(env, error_code, 0);
+    true
+}
+
+// MARK: - CFPropertyList (CFPropertyList.h subset)
+
+/// `CFPropertyListRef CFPropertyListCreateFromXMLData(CFAllocatorRef allocator,
+///     CFDataRef xmlData, CFOptionFlags options, CFStringRef *errorString)`
+///
+/// Legacy CoreFoundation API: deserialize XML plist bytes into a property
+/// list object. Chrome calls this while parsing local files (via the
+/// CFURLAccess path). `options` uses the CF mutability flags, which have the
+/// same numeric values as `NSPropertyListMutabilityOptions`.
+fn CFPropertyListCreateFromXMLData(
+    env: &mut Environment,
+    _allocator: crate::frameworks::core_foundation::cf_allocator::CFAllocatorRef,
+    xml_data: crate::frameworks::core_foundation::cf_data::CFDataRef,
+    options: crate::frameworks::foundation::NSUInteger,
+    error_string: MutPtr<id>,
+) -> id {
+    let result = ns_property_list_serialization::cf_property_list_create_from_xml_data(
+        env,
+        xml_data,
+        options,
+    );
+    // Apple leaves the error string untouched on success, and callers may
+    // pass an uninitialized pointer.
+    if result == nil && !error_string.is_null() {
+        env.mem.write(error_string, nil);
+    }
+    result
+}
+
 // MARK: - Exports
 
 pub const FUNCTIONS: FunctionExports = &[
     // Retain/Release
     export_c_func!(CFURLRetain(_)),
     export_c_func!(CFURLRelease(_)),
+    // Resource access (CFURLAccess.h, deprecated by Apple but used by apps)
+    export_c_func!(CFURLCreatePropertyFromResource(_, _, _, _)),
+    export_c_func!(CFURLCreateDataAndPropertiesFromResource(_, _, _, _, _, _)),
+    export_c_func!(CFPropertyListCreateFromXMLData(_, _, _, _)),
     // File System Representation
     export_c_func!(CFURLGetFileSystemRepresentation(_, _, _, _)),
     export_c_func!(CFURLCreateFromFileSystemRepresentation(_, _, _, _)),
@@ -1143,7 +1482,21 @@ pub const FUNCTIONS: FunctionExports = &[
 // that link with `-framework CoreFoundation` and reference (but don't call)
 // the keys can load.
 pub const CONSTANTS: ConstantExports = &[
-    ("_kCFURLFileLength", HostConstant::NSString("NSURLFileSize")),
+    // CFURLAccess.h property names (see FILE_PROPERTIES).
+    ("_kCFURLFileExists", HostConstant::NSString(FILE_EXISTS)),
+    (
+        "_kCFURLFileDirectoryContents",
+        HostConstant::NSString(FILE_DIRECTORY_CONTENTS),
+    ),
+    ("_kCFURLFileLength", HostConstant::NSString(FILE_LENGTH)),
+    (
+        "_kCFURLFileLastModificationTime",
+        HostConstant::NSString(FILE_LAST_MODIFICATION_TIME),
+    ),
+    (
+        "_kCFURLFilePOSIXMode",
+        HostConstant::NSString(FILE_POSIX_MODE),
+    ),
     ("_kCFURLFileSize", HostConstant::NSString("NSURLFileSize")),
     (
         "_kCFURLFileSizeKey",

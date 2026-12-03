@@ -8,24 +8,26 @@
 
 use super::cg_affine_transform::{CGAffineTransform, CGAffineTransformIdentity};
 use super::cg_color_space::{
-    kCGColorSpaceGenericGray, kCGColorSpaceGenericRGB, CGColorSpaceHostObject, CGColorSpaceRef,
+    kCGColorSpaceGenericCMYK, kCGColorSpaceGenericGray, kCGColorSpaceGenericRGB,
+    kCGColorSpaceModelCMYK, kCGColorSpaceModelMonochrome, kCGColorSpaceModelRGB,
+    CGColorSpaceHostObject, CGColorSpaceRef,
 };
 use super::cg_context::{CGContextHostObject, CGContextRef, CGContextSubclass};
 use super::cg_image::{
     self, kCGBitmapAlphaInfoMask, kCGBitmapByteOrderMask, kCGImageAlphaFirst, kCGImageAlphaLast,
     kCGImageAlphaNone, kCGImageAlphaNoneSkipFirst, kCGImageAlphaNoneSkipLast, kCGImageAlphaOnly,
-    kCGImageAlphaPremultipliedFirst, kCGImageAlphaPremultipliedLast, kCGImageByteOrder32Big,
+    kCGImageAlphaPremultipliedFirst, kCGImageAlphaPremultipliedLast, kCGImageByteOrder16Big,
+    kCGImageByteOrder16Little, kCGImageByteOrder32Big, kCGImageByteOrder32Little,
     kCGImageByteOrderDefault, CGBitmapInfo, CGImageAlphaInfo, CGImageRef,
 };
-use super::{CGFloat, CGPoint, CGRect};
+use super::{CGFloat, CGPoint, CGRect, CGSize};
 use crate::dyld::{export_c_func, FunctionExports};
 use crate::image::{gamma_decode, gamma_encode, Image};
 use crate::mem::{GuestUSize, Mem, MutVoidPtr};
 use crate::objc::ObjC;
 use crate::Environment;
 
-#[derive(Copy, Clone)]
-#[derive(Default)]
+#[derive(Copy, Clone, Default)]
 pub(super) struct CGBitmapContextData {
     pub(super) data: MutVoidPtr,
     pub(super) data_is_owned: bool,
@@ -35,6 +37,8 @@ pub(super) struct CGBitmapContextData {
     bytes_per_row: GuestUSize,
     color_space: &'static str,
     alpha_info: CGImageAlphaInfo,
+    /// `bitmap_info & kCGBitmapByteOrderMask`.
+    byte_order: CGBitmapInfo,
 }
 
 pub fn CGBitmapContextCreate(
@@ -69,7 +73,12 @@ pub fn CGBitmapContextCreate(
 
     let (data, data_is_owned, bytes_per_row) = if data.is_null() {
         let bytes_per_row = if bytes_per_row == 0 {
-            width.checked_mul(component_count).unwrap()
+            let bytes_per_pixel = if bits_per_component == 5 {
+                2
+            } else {
+                component_count
+            };
+            width.checked_mul(bytes_per_pixel).unwrap()
         } else {
             bytes_per_row
         };
@@ -90,10 +99,16 @@ pub fn CGBitmapContextCreate(
             bytes_per_row,
             color_space,
             alpha_info: bitmap_info & kCGBitmapAlphaInfoMask,
+            byte_order: bitmap_info & kCGBitmapByteOrderMask,
         }),
         transform: CGAffineTransformIdentity,
         text_transform: None,
         rgb_fill_color: (0.0, 0.0, 0.0, 1.0),
+        fill_color_space_model: match color_space_name {
+            kCGColorSpaceGenericGray => kCGColorSpaceModelMonochrome,
+            kCGColorSpaceGenericCMYK => kCGColorSpaceModelCMYK,
+            _ => kCGColorSpaceModelRGB,
+        },
         rgb_stroke_color: (0.0, 0.0, 0.0, 1.0),
         alpha: 1.0,
         line_width: 1.0,
@@ -107,7 +122,7 @@ pub fn CGBitmapContextCreate(
         font: crate::mem::Ptr::null(),
         font_size: 17.0,
         state_stack: Vec::new(),
-        path_points: Vec::new(),
+        path_elements: Vec::new(),
         // Apple defaults: rendering intent unspecified = `kCGRenderingIntentDefault` (0).
         rendering_intent: 0,
         shadow: crate::frameworks::core_graphics::cg_context::CGShadowState::default(),
@@ -148,7 +163,7 @@ pub fn CGBitmapContextCreateImage(env: &mut Environment, context: CGContextRef) 
     let host_obj = env.objc.borrow::<CGContextHostObject>(context);
     let CGContextSubclass::CGBitmapContext(bitmap_data) = host_obj.subclass;
 
-    if bitmap_data.bits_per_component != 8 {
+    if !matches!(bitmap_data.bits_per_component, 5 | 8) {
         log!("Warning: CGBitmapContextCreateImage called with bits_per_component = {}, which is not fully supported yet.", bitmap_data.bits_per_component);
     }
 
@@ -172,6 +187,12 @@ pub fn CGBitmapContextCreateImage(env: &mut Environment, context: CGContextRef) 
                 continue;
             }
 
+            if is_rgb555(&bitmap_data) {
+                let (r, g, b) = read_rgb555(&bitmap_data, raw_pixels, pixel_start);
+                normalized_pixels.extend_from_slice(&[r, g, b, 255]);
+                continue;
+            }
+
             let r = raw_pixels.get(pixel_start + r_offset).copied().unwrap_or(0);
             let g = raw_pixels.get(pixel_start + g_offset).copied().unwrap_or(0);
             let b = raw_pixels.get(pixel_start + b_offset).copied().unwrap_or(0);
@@ -189,15 +210,20 @@ pub fn CGBitmapContextCreateImage(env: &mut Environment, context: CGContextRef) 
         }
     }
 
-    cg_image::from_image(
-        env,
-        Image::from_pixel_vec(normalized_pixels, (bitmap_data.width, bitmap_data.height)),
-    )
+    let image = Image::from_pixel_vec(normalized_pixels, (bitmap_data.width, bitmap_data.height));
+    if is_rgb555(&bitmap_data) {
+        cg_image::from_rgb555_image(env, image)
+    } else {
+        cg_image::from_image(env, image)
+    }
 }
 
 fn components_for_rgb(bitmap_info: CGBitmapInfo) -> Result<GuestUSize, ()> {
     let byte_order = bitmap_info & kCGBitmapByteOrderMask;
-    if byte_order != kCGImageByteOrderDefault && byte_order != kCGImageByteOrder32Big {
+    if !matches!(
+        byte_order,
+        kCGImageByteOrderDefault | kCGImageByteOrder32Big | kCGImageByteOrder32Little
+    ) {
         return Err(());
     }
 
@@ -220,7 +246,13 @@ fn components_for_rgb(bitmap_info: CGBitmapInfo) -> Result<GuestUSize, ()> {
 
 fn components_for_gray(bitmap_info: CGBitmapInfo) -> Result<GuestUSize, ()> {
     let byte_order = bitmap_info & kCGBitmapByteOrderMask;
-    if byte_order != kCGImageByteOrderDefault && byte_order != kCGImageByteOrder32Big {
+    if !matches!(
+        byte_order,
+        kCGImageByteOrderDefault
+            | kCGImageByteOrder32Big
+            | kCGImageByteOrder16Big
+            | kCGImageByteOrder16Little
+    ) {
         return Err(());
     }
 
@@ -248,6 +280,9 @@ fn bytes_per_pixel(data: &CGBitmapContextData) -> GuestUSize {
         alpha_info,
         ..
     } = data;
+    if is_rgb555(data) {
+        return 2;
+    }
     if bits_per_component != 8 {
         // We don't currently support 16-bit-per-component or float bitmap
         // contexts. Clamp to the 8-bit interpretation so callers don't crash
@@ -263,6 +298,46 @@ fn bytes_per_pixel(data: &CGBitmapContextData) -> GuestUSize {
         kCGColorSpaceGenericGray => components_for_gray(alpha_info).unwrap_or(1),
         _ => components_for_rgb(alpha_info).unwrap_or(4),
     }
+}
+
+/// Whether this is the 16-bit RGB layout: 5 bits per component in a 16-bit
+/// word whose top bit is unused (`kCGImageAlphaNoneSkipFirst`). It is the
+/// only bits-per-component other than 8 that iPhone OS bitmap contexts
+/// support. DoDonPachi Resurrection wraps its 16-bit texture data in one.
+fn is_rgb555(data: &CGBitmapContextData) -> bool {
+    data.bits_per_component == 5
+}
+
+fn rgb555_word_to_bytes(data: &CGBitmapContextData, word: u16) -> [u8; 2] {
+    if data.byte_order == kCGImageByteOrder16Little {
+        word.to_le_bytes()
+    } else {
+        word.to_be_bytes()
+    }
+}
+
+/// Read the pixel at byte offset `idx` as 8-bit components.
+fn read_rgb555(data: &CGBitmapContextData, pixels: &[u8], idx: usize) -> (u8, u8, u8) {
+    let bytes = [pixels[idx], pixels[idx + 1]];
+    let word = if data.byte_order == kCGImageByteOrder16Little {
+        u16::from_le_bytes(bytes)
+    } else {
+        u16::from_be_bytes(bytes)
+    };
+    // Replicate the top bits into the bottom ones so 0x1f becomes 0xff.
+    let expand = |c: u16| ((c << 3) | (c >> 2)) as u8;
+    (
+        expand((word >> 10) & 0x1f),
+        expand((word >> 5) & 0x1f),
+        expand(word & 0x1f),
+    )
+}
+
+/// Write 8-bit components to the pixel at byte offset `idx`.
+fn write_rgb555(data: &CGBitmapContextData, pixels: &mut [u8], idx: usize, rgb: (u8, u8, u8)) {
+    let (r, g, b) = rgb;
+    let word = (u16::from(r) >> 3) << 10 | (u16::from(g) >> 3) << 5 | u16::from(b) >> 3;
+    pixels[idx..idx + 2].copy_from_slice(&rgb555_word_to_bytes(data, word));
 }
 
 fn get_pixels<'a>(data: &CGBitmapContextData, mem: &'a mut Mem) -> &'a mut [u8] {
@@ -301,6 +376,20 @@ fn blend_premultiplied(bg: (f32, f32, f32, f32), fg: (f32, f32, f32, f32)) -> (f
 // Теперь, если игра передает нестандартный формат, мы безопасно откатываемся на
 // RGBA
 fn pixel_offsets(data: &CGBitmapContextData) -> (usize, usize, usize, Option<usize>) {
+    let (r, g, b, a) = big_endian_pixel_offsets(data);
+    // The alpha info names the components in the order of a big-endian pixel
+    // word. A little-endian word stores them the other way round in memory:
+    // kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little (what
+    // iOS apps use as "32-bit host order") is BGRA, not ARGB.
+    let last = match (data.byte_order, bytes_per_pixel(data)) {
+        (kCGImageByteOrder32Little, 4) => 3,
+        (kCGImageByteOrder16Little, 2) => 1,
+        _ => return (r, g, b, a),
+    };
+    (last - r, last - g, last - b, a.map(|a| last - a))
+}
+
+fn big_endian_pixel_offsets(data: &CGBitmapContextData) -> (usize, usize, usize, Option<usize>) {
     if data.color_space == kCGColorSpaceGenericGray {
         match data.alpha_info {
             kCGImageAlphaNone => (0, 0, 0, None),
@@ -330,6 +419,15 @@ fn get_pixel(
     pixels: &mut [u8],
     first_component_idx: usize,
 ) -> (f32, f32, f32, f32) {
+    if is_rgb555(data) {
+        let (r, g, b) = read_rgb555(data, pixels, first_component_idx);
+        return (
+            gamma_decode(r as f32 / 255.0),
+            gamma_decode(g as f32 / 255.0),
+            gamma_decode(b as f32 / 255.0),
+            1.0,
+        );
+    }
     let pixel_offset = pixel_offsets(data);
     let pixel = (
         pixels[first_component_idx + pixel_offset.0] as f32 / 255.0,
@@ -383,6 +481,11 @@ fn put_pixel(
         pixel
     };
     let (r, g, b) = (gamma_encode(r), gamma_encode(g), gamma_encode(b));
+    if is_rgb555(data) {
+        let rgb = ((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8);
+        write_rgb555(data, pixels, first_component_idx, rgb);
+        return;
+    }
     let pixel_offset = pixel_offsets(data);
     match data.alpha_info {
         kCGImageAlphaOnly => {
@@ -430,6 +533,24 @@ impl CGBitmapContextDrawer<'_> {
     pub fn width(&self) -> GuestUSize {
         self.bitmap_info.width
     }
+
+    /// Effective scale of the context's current transform: how many bitmap
+    /// pixels one user-space unit covers. Text is rasterised at this
+    /// resolution so it isn't blown up from point-sized glyph bitmaps.
+    pub fn transform_scale(&self) -> f32 {
+        let unit_x = self.transform.apply_to_size(CGSize {
+            width: 1.0,
+            height: 0.0,
+        });
+        let unit_y = self.transform.apply_to_size(CGSize {
+            width: 0.0,
+            height: 1.0,
+        });
+        unit_x
+            .width
+            .hypot(unit_x.height)
+            .max(unit_y.width.hypot(unit_y.height))
+    }
     pub fn height(&self) -> GuestUSize {
         self.bitmap_info.height
     }
@@ -454,6 +575,28 @@ impl CGBitmapContextDrawer<'_> {
         blend: bool,
     ) {
         put_pixel(&self.bitmap_info, self.pixels, coords, color, blend)
+    }
+
+    /// Convert a straight sRGB source into the representation used by this
+    /// bitmap's existing pixel blender, just as rgb_fill_color does.
+    pub(super) fn put_srgba_pixel(
+        &mut self,
+        coords: (i32, i32),
+        color: (CGFloat, CGFloat, CGFloat, CGFloat),
+        blend: bool,
+    ) {
+        let (r, g, b, a) = color;
+        let a = a.clamp(0.0, 1.0);
+        let factor = match self.bitmap_info.alpha_info {
+            kCGImageAlphaPremultipliedLast | kCGImageAlphaPremultipliedFirst => a,
+            _ => 1.0,
+        };
+        self.put_pixel(coords, (
+            gamma_decode(r.clamp(0.0, 1.0) * factor),
+            gamma_decode(g.clamp(0.0, 1.0) * factor),
+            gamma_decode(b.clamp(0.0, 1.0) * factor),
+            a,
+        ), blend);
     }
 
     pub fn iter_transformed_pixels(
@@ -537,3 +680,97 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGBitmapContextGetHeight(_)),
     export_c_func!(CGBitmapContextGetBytesPerRow(_)),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context(color_space: &'static str, bitmap_info: CGBitmapInfo) -> CGBitmapContextData {
+        CGBitmapContextData {
+            width: 1,
+            height: 1,
+            bits_per_component: 8,
+            bytes_per_row: 4,
+            color_space,
+            alpha_info: bitmap_info & kCGBitmapAlphaInfoMask,
+            byte_order: bitmap_info & kCGBitmapByteOrderMask,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rgb_component_offsets_follow_the_byte_order() {
+        let rgb = kCGColorSpaceGenericRGB;
+        // ARGB and RGBA words, stored big-endian.
+        assert_eq!(
+            pixel_offsets(&context(rgb, kCGImageAlphaPremultipliedFirst)),
+            (1, 2, 3, Some(0))
+        );
+        assert_eq!(
+            pixel_offsets(&context(
+                rgb,
+                kCGImageAlphaPremultipliedLast | kCGImageByteOrder32Big
+            )),
+            (0, 1, 2, Some(3))
+        );
+        // The same words stored little-endian: BGRA and ABGR in memory.
+        assert_eq!(
+            pixel_offsets(&context(
+                rgb,
+                kCGImageAlphaPremultipliedFirst | kCGImageByteOrder32Little
+            )),
+            (2, 1, 0, Some(3))
+        );
+        assert_eq!(
+            pixel_offsets(&context(
+                rgb,
+                kCGImageAlphaPremultipliedLast | kCGImageByteOrder32Little
+            )),
+            (3, 2, 1, Some(0))
+        );
+        assert_eq!(
+            pixel_offsets(&context(
+                rgb,
+                kCGImageAlphaNoneSkipFirst | kCGImageByteOrder32Little
+            )),
+            (2, 1, 0, None)
+        );
+    }
+
+    #[test]
+    fn gray_alpha_component_offsets_follow_the_byte_order() {
+        let gray = kCGColorSpaceGenericGray;
+        assert_eq!(
+            pixel_offsets(&context(gray, kCGImageAlphaPremultipliedLast)),
+            (0, 0, 0, Some(1))
+        );
+        assert_eq!(
+            pixel_offsets(&context(
+                gray,
+                kCGImageAlphaPremultipliedLast | kCGImageByteOrder16Little
+            )),
+            (1, 1, 1, Some(0))
+        );
+        // A single component has no byte order to speak of.
+        assert_eq!(
+            pixel_offsets(&context(gray, kCGImageAlphaNone)),
+            (0, 0, 0, None)
+        );
+    }
+
+    #[test]
+    fn little_endian_layouts_have_the_right_pixel_size() {
+        let rgb = kCGColorSpaceGenericRGB;
+        let gray = kCGColorSpaceGenericGray;
+        let bgra = context(
+            rgb,
+            kCGImageAlphaPremultipliedFirst | kCGImageByteOrder32Little,
+        );
+        assert_eq!(bytes_per_pixel(&bgra), 4);
+        let alpha_gray = context(
+            gray,
+            kCGImageAlphaPremultipliedLast | kCGImageByteOrder16Little,
+        );
+        assert_eq!(bytes_per_pixel(&alpha_gray), 2);
+    }
+}

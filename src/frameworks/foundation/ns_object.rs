@@ -8,12 +8,13 @@
 //! `NSObject`, the root of most class hierarchies in Objective-C.
 
 use super::ns_dictionary::dict_from_keys_and_objects;
-use super::ns_run_loop::NSDefaultRunLoopMode;
+use super::ns_run_loop::{self, NSDefaultRunLoopMode};
 use super::ns_string::{from_rust_string, get_static_str, to_rust_string};
 use super::{NSInteger, NSTimeInterval, NSUInteger};
 // ДОБАВЛЕНЫ ИМПОРТЫ ДЛЯ ЭКСПОРТА ФУНКЦИИ И ОКРУЖЕНИЯ
+use crate::abi::{CallFromHost, GuestFunction};
 use crate::dyld::{export_c_func, FunctionExports};
-use crate::frameworks::foundation::ns_thread::detach_new_thread_inner;
+use crate::frameworks::foundation::ns_thread::{self, detach_new_thread_inner};
 use crate::libc::semaphore::{host_create_semaphore, host_destroy_semaphore, sem_post, sem_wait};
 use crate::mem::MutVoidPtr;
 use crate::objc::{
@@ -22,6 +23,13 @@ use crate::objc::{
 };
 use crate::Environment;
 use std::sync::Mutex;
+
+#[path = "ns_object_kvc.rs"]
+mod kvc_helpers;
+use self::kvc_helpers::{
+    box_kvc_getter_result, box_kvc_ivar_value, kvc_setter_argument_encoding,
+    send_numeric_kvc_setter, send_nsvalue_kvc_setter,
+};
 
 // Хранилище для отмененных таймеров (target, имя селектора в виде строки)
 //
@@ -89,9 +97,7 @@ fn NSCopyObject(
 /// Exports `NSCopyObject` for the dynamic linker. `NSAllocateObject` is
 /// already exported from `ns_file_manager::FUNCTIONS` — do not duplicate it
 /// here or the linker will see two definitions for the same symbol.
-pub const FUNCTIONS: FunctionExports = &[
-    export_c_func!(NSCopyObject(_, _, _)),
-];
+pub const FUNCTIONS: FunctionExports = &[export_c_func!(NSCopyObject(_, _, _))];
 
 /// Builds a KVO change dictionary and sends
 /// `observeValueForKeyPath:ofObject:change:context:` to one observer.
@@ -149,6 +155,167 @@ fn deliver_kvo_notification(
     release(env, change_dict);
 }
 
+fn perform_selector_on_thread(
+    env: &mut Environment,
+    receiver: id,
+    selector: SEL,
+    argument: id,
+    thread: id,
+    wait_until_done: bool,
+) {
+    assert!(!selector.is_null());
+    let selector_name = selector.as_str(&env.mem).to_string();
+    let Some(thread_id) = ns_thread::thread_id_for_ns_thread(env, thread) else {
+        log!(
+            "Warning: performSelector:{} on invalid or inactive NSThread {:?}; skipping",
+            selector_name,
+            thread
+        );
+        return;
+    };
+
+    log_dbg!(
+        "performSelector:{} onThread:{:?} current_thread={} target_thread={} waitUntilDone={}",
+        selector_name,
+        thread,
+        env.current_thread,
+        thread_id,
+        wait_until_done
+    );
+
+    if thread_id == env.current_thread && wait_until_done {
+        if selector_name.ends_with(':') {
+            let _: () = msg_send(env, (receiver, selector, argument));
+        } else {
+            let _: () = msg_send(env, (receiver, selector));
+        }
+        return;
+    }
+
+    let sel_key: id = get_static_str(env, "SEL");
+    let sel_str = from_rust_string(env, selector_name);
+    let arg_key: id = get_static_str(env, "arg");
+    let user_info = dict_from_keys_and_objects(env, &[(sel_key, sel_str), (arg_key, argument)]);
+    let fire_selector = env
+        .objc
+        .lookup_selector_or_register("_touchHLE_timerFireMethod:", &mut env.mem);
+    let timer: id = msg_class![env;
+        NSTimer timerWithTimeInterval:(0.0 as NSTimeInterval)
+                               target:receiver
+                             selector:fire_selector
+                             userInfo:user_info
+                              repeats:false
+    ];
+
+    let semaphore = if wait_until_done {
+        Some(host_create_semaphore(env, 0))
+    } else {
+        None
+    };
+    if let Some(semaphore) = semaphore {
+        SYNC_PERFORM_SEMAPHORES
+            .lock()
+            .unwrap()
+            .push((timer.to_bits(), semaphore.to_bits()));
+    }
+
+    let run_loop_class = env.objc.get_known_class("NSRunLoop", &mut env.mem);
+    let run_loop = ns_run_loop::run_loop_for_thread(env, run_loop_class, thread_id);
+    let mode: id = get_static_str(env, NSDefaultRunLoopMode);
+    () = msg![env; run_loop addTimer:timer forMode:mode];
+
+    if let Some(semaphore) = semaphore {
+        sem_wait(env, semaphore);
+        host_destroy_semaphore(env, semaphore);
+    }
+}
+
+/// Builds the `NSMethodSignature` for instances of `class` responding to
+/// `selector`. Methods from the app binary (or added with `class_addMethod`)
+/// carry a type encoding, which gives the real return and argument types: an
+/// `NSInvocation` needs them for `-getReturnValue:` and for float arguments.
+/// Host-implemented methods have none, so for those every argument is assumed
+/// to be an object and the return type to be void.
+fn method_signature_for(env: &mut Environment, class: Class, selector: SEL) -> id {
+    let method = crate::objc::class_getInstanceMethod(env, class, selector);
+    let types = crate::objc::method_getTypeEncoding(env, method);
+    if !types.is_null() {
+        return msg_class![env; NSMethodSignature signatureWithObjCTypes:(types.cast_mut())];
+    }
+    let sig: id = msg_class![env; NSMethodSignature signatureWithObjCTypes:(MutVoidPtr::null())];
+    let sel_str = selector.as_str(&env.mem);
+    let explicit_args = sel_str.chars().filter(|&c| c == ':').count() as NSUInteger;
+    let total_args = explicit_args + 2;
+    () = msg![env; sig _touchHLE_setNumberOfArguments:total_args];
+    sig
+}
+
+fn object_class_hierarchy(env: &Environment, object: id) -> Vec<Class> {
+    let mut class = ObjC::read_isa(object, &env.mem);
+    let mut hierarchy = Vec::new();
+    while !class.is_null() {
+        hierarchy.push(class);
+        let superclass = env.objc.get_superclass(class);
+        if superclass.is_null() || superclass == class {
+            break;
+        }
+        class = superclass;
+    }
+    hierarchy.reverse();
+    hierarchy
+}
+
+pub(crate) fn invoke_cxx_constructors(env: &mut Environment, object: id) -> id {
+    if object == nil {
+        return nil;
+    }
+    let Some(selector) = env.objc.lookup_selector(".cxx_construct") else {
+        return object;
+    };
+    let hierarchy = object_class_hierarchy(env, object);
+    let return_value = env.cpu.regs()[0];
+    for (index, &class) in hierarchy.iter().enumerate() {
+        if !env.objc.class_has_uninherited_method(class, selector) {
+            continue;
+        }
+        // Runtime C++ construction calls each class's own IMP without
+        // sending a message or triggering +initialize.
+        // https://github.com/apple-oss-distributions/objc4/blob/objc4-779.1/runtime/objc-class.mm
+        let method = crate::objc::class_getInstanceMethod(env, class, selector);
+        let implementation = crate::objc::method_getImplementation(env, method);
+        let constructor = GuestFunction::from_addr_with_thumb_bit(implementation.to_bits());
+        let result: id = constructor.call_from_host(env, (object, selector));
+        if result == nil {
+            invoke_cxx_destructors_for_classes(env, object, &hierarchy[..index]);
+            env.objc.dealloc_object(object, &mut env.mem);
+            env.cpu.regs_mut()[0] = return_value;
+            return nil;
+        }
+    }
+    env.cpu.regs_mut()[0] = return_value;
+    object
+}
+
+fn invoke_cxx_destructors_for_classes(env: &mut Environment, object: id, hierarchy: &[Class]) {
+    let Some(selector) = env.objc.lookup_selector(".cxx_destruct") else {
+        return;
+    };
+    for &class in hierarchy.iter().rev() {
+        if !env.objc.class_has_uninherited_method(class, selector) {
+            continue;
+        }
+        let method = crate::objc::class_getInstanceMethod(env, class, selector);
+        let implementation = crate::objc::method_getImplementation(env, method);
+        let destructor = GuestFunction::from_addr_with_thumb_bit(implementation.to_bits());
+        let _: () = destructor.call_from_host(env, (object, selector));
+    }
+}
+
+pub(crate) fn invoke_cxx_destructors(env: &mut Environment, object: id) {
+    let hierarchy = object_class_hierarchy(env, object);
+    invoke_cxx_destructors_for_classes(env, object, &hierarchy);
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -160,7 +327,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 + (id)allocWithZone:(NSZonePtr)_zone {
     log_dbg!("[{:?} allocWithZone:]", this);
-    env.objc.alloc_object(this, Box::new(TrivialHostObject), &mut env.mem)
+    let object = env.objc.alloc_object(this, Box::new(TrivialHostObject), &mut env.mem);
+    invoke_cxx_constructors(env, object)
 }
 
 + (id)new {
@@ -208,29 +376,30 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.class_has_method(this, selector)
 }
 
-// ИЗМЕНЕНО: Ищем _objc_msgSend через create_proc_address (без логов)
-+ (u32)instanceMethodForSelector:(SEL)_selector {
-    let dyld = &mut env.dyld;
-    let mem = &mut env.mem;
-    let cpu = &mut env.cpu;
-    match dyld.create_proc_address(mem, cpu, "_objc_msgSend") {
-        Ok(guest_func) => guest_func.addr_with_thumb_bit(),
-        Err(_) => {
-            log!("Error: _objc_msgSend not found! Returning dummy IMP.");
-            let ptr: crate::mem::MutPtr<u16> = mem.alloc(2).cast();
-            mem.write(ptr, 0x4770);
-            ptr.to_bits() | 1
-        }
-    }
+// `+instanceMethodForSelector:` must resolve the selector to the same IMP
+// an instance would use — i.e. it has to agree with `-methodForSelector:`
+// for the same class+selector. Objective-Chipmunk's override detection
+// (`ChipmunkBody methodIsOverriden:`) compares
+// `[self methodForSelector:sel]` against
+// `[[self class] instanceMethodForSelector:sel]`; when the two disagree it
+// concludes the method is overridden. The old implementation ignored the
+// selector and always handed back the `_objc_msgSend` trampoline, so the
+// comparison never matched the real IMP returned by `-methodForSelector:`.
+// Every physics body then looked as if it overrode its velocity/position
+// integrator, and Chipmunk installed an ObjC-dispatch update callback that
+// was invoked with the C `cpBody*` calling convention, branching into
+// garbage (an `UndefinedInstruction` at the image base / heap) on the very
+// first physics step. Resolving the selector here — exactly like
+// `-methodForSelector:` — keeps the two in agreement. In a class method
+// `this` is the class itself, which is what `class_getMethodImplementation`
+// expects. Host methods use a stable callable IMP stub, which also preserves
+// the method's struct-return convention and its identity after swizzling.
++ (u32)instanceMethodForSelector:(SEL)selector {
+    crate::objc::class_getMethodImplementation(env, this, selector).to_bits()
 }
 
 + (id)instanceMethodSignatureForSelector:(SEL)selector {
-    let sig: id = msg_class![env; NSMethodSignature signatureWithObjCTypes:(MutVoidPtr::null())];
-    let sel_str = selector.as_str(&env.mem);
-    let explicit_args = sel_str.chars().filter(|&c| c == ':').count() as NSUInteger;
-    let total_args = explicit_args + 2;
-    () = msg![env; sig _touchHLE_setNumberOfArguments:total_args];
-    sig
+    method_signature_for(env, this, selector)
 }
 
 + (bool)accessInstanceVariablesDirectly {
@@ -305,6 +474,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())dealloc {
     log_dbg!("[{:?} dealloc]", this);
+    invoke_cxx_destructors(env, this);
 
     // Очищаем и высвобождаем динамические свойства KVC
     let mut to_release = Vec::new();
@@ -406,7 +576,14 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     let value_class = msg![env; value class];
     let ns_value_class = env.objc.get_known_class("NSValue", &mut env.mem);
-    if env.objc.class_is_subclass_of(value_class, ns_value_class) {
+    let ns_number_class = env.objc.get_known_class("NSNumber", &mut env.mem);
+    let is_number = env
+        .objc
+        .class_is_subclass_of(value_class, ns_number_class);
+    let is_value = env
+        .objc
+        .class_is_subclass_of(value_class, ns_value_class);
+    if is_value {
         log_dbg!(
             "setValue:forKey: value {:?} is NSValue subclass for key {:?} — proceeding",
             value, key_string
@@ -415,6 +592,31 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     if let Some(sel) = env.objc.lookup_selector(&format!("set{camel_case_key_string}:")) {
         if env.objc.class_has_method(class, sel) {
+            if is_number || is_value {
+                if let Some(argument_encoding) = kvc_setter_argument_encoding(env, class, sel) {
+                    if is_number {
+                        if let Some(&argument_type) = argument_encoding.first() {
+                            if send_numeric_kvc_setter(
+                                env,
+                                this,
+                                sel,
+                                value,
+                                argument_type,
+                            ) {
+                                return;
+                            }
+                        }
+                    } else if send_nsvalue_kvc_setter(
+                        env,
+                        this,
+                        sel,
+                        value,
+                        &argument_encoding,
+                    ) {
+                        return;
+                    }
+                }
+            }
             let _: () = msg_send(env, (this, sel, value));
             return;
         }
@@ -422,6 +624,31 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     if let Some(sel) = env.objc.lookup_selector(&format!("_set{camel_case_key_string}:")) {
         if env.objc.class_has_method(class, sel) {
+            if is_number || is_value {
+                if let Some(argument_encoding) = kvc_setter_argument_encoding(env, class, sel) {
+                    if is_number {
+                        if let Some(&argument_type) = argument_encoding.first() {
+                            if send_numeric_kvc_setter(
+                                env,
+                                this,
+                                sel,
+                                value,
+                                argument_type,
+                            ) {
+                                return;
+                            }
+                        }
+                    } else if send_nsvalue_kvc_setter(
+                        env,
+                        this,
+                        sel,
+                        value,
+                        &argument_encoding,
+                    ) {
+                        return;
+                    }
+                }
+            }
             let _: () = msg_send(env, (this, sel, value));
             return;
         }
@@ -514,33 +741,61 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.object_has_method(&env.mem, this, selector)
 }
 
-- (bool)conformsToProtocol:(id)_protocol {
-    true
+- (bool)conformsToProtocol:(id)protocol {
+    // Sent to a class object, this asks about the class itself.
+    let isa = ObjC::read_isa(this, &env.mem);
+    let class = if env.objc.class_is_metaclass(isa) { this } else { isa };
+    // Which protocols host classes adopt isn't modelled, so keep answering YES
+    // for those rather than break apps that check for e.g. NSCoding.
+    env.objc
+        .class_conforms_to_bin_protocol(&env.mem, class, protocol)
+        .unwrap_or(true)
 }
 
-// ИЗМЕНЕНО: Ищем _objc_msgSend через create_proc_address (без логов)
 - (u32)methodForSelector:(SEL)selector {
-    let dyld = &mut env.dyld;
-    let mem = &mut env.mem;
-    let cpu = &mut env.cpu;
-    match dyld.create_proc_address(mem, cpu, "_objc_msgSend") {
-        Ok(guest_func) => guest_func.addr_with_thumb_bit(),
-        Err(_) => {
-            log!("Error: _objc_msgSend not found! Returning dummy IMP.");
-            let ptr: crate::mem::MutPtr<u16> = mem.alloc(2).cast();
-            mem.write(ptr, 0x4770);
-            ptr.to_bits() | 1
-        }
+    let class = crate::objc::ObjC::read_isa(this, &env.mem);
+    let implementation = crate::objc::class_getMethodImplementation(env, class, selector);
+    if crate::env_flag_cached!("TOUCHHLE_TRACE_METHOD_FOR_SELECTOR") {
+        let class_name = env.objc.get_class_name(class).to_owned();
+        let selector_name = selector.as_str(&env.mem);
+        log!(
+            "methodForSelector receiver={:?} class={} selector={} IMP={:#x}",
+            this,
+            class_name,
+            selector_name,
+            implementation.to_bits()
+        );
     }
+    implementation.to_bits()
 }
 
 - (id)methodSignatureForSelector:(SEL)selector {
-    let sig: id = msg_class![env; NSMethodSignature signatureWithObjCTypes:(MutVoidPtr::null())];
-    let sel_str = selector.as_str(&env.mem);
-    let explicit_args = sel_str.chars().filter(|&c| c == ':').count() as NSUInteger;
-    let total_args = explicit_args + 2;
-    () = msg![env; sig _touchHLE_setNumberOfArguments:total_args];
-    sig
+    // For a class object this is its metaclass, so class methods are found.
+    let class = ObjC::read_isa(this, &env.mem);
+    method_signature_for(env, class, selector)
+}
+
+// MARK: - Telemetry no-ops
+// Some SDKs (e.g. the analytics bundled with MCPE 0.14.x) call generic
+// setters like setSessionId:/enqueueTelemetryItem: on whatever object they
+// keep in a static. Because these are ordinary method calls, every object
+// must respond to avoid "does not respond to selector" warnings. Telemetry
+// itself is a no-op in the emulator, so these are silent no-ops too.
+
+- (())setSessionId:(id)session_id {
+    log_dbg!("setSessionId:{:?} — telemetry no-op", session_id);
+}
+
+- (())setIsFirstSession:(bool)is_first_session {
+    log_dbg!("setIsFirstSession:{} — telemetry no-op", is_first_session);
+}
+
+- (())setIsNewSession:(bool)is_new_session {
+    log_dbg!("setIsNewSession:{} — telemetry no-op", is_new_session);
+}
+
+- (())enqueueTelemetryItem:(id)item {
+    log_dbg!("enqueueTelemetryItem:{:?} — telemetry no-op", item);
 }
 
 - (id)performSelector:(SEL)sel {
@@ -569,7 +824,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let arg_key: id = get_static_str(env, "arg");
     let dict = dict_from_keys_and_objects(env, &[(sel_key, sel_str), (arg_key, arg)]);
 
-    let selector = env.objc.lookup_selector("_touchHLE_timerFireMethod:").unwrap();
+    let selector = env.objc.lookup_selector_or_register("_touchHLE_timerFireMethod:", &mut env.mem);
     let timer:id = msg_class![env;
         NSTimer timerWithTimeInterval:delay
                                target:this
@@ -580,6 +835,21 @@ pub const CLASSES: ClassExports = objc_classes! {
     let run_loop: id = msg_class![env; NSRunLoop mainRunLoop];
     let mode: id = get_static_str(env, NSDefaultRunLoopMode);
     () = msg![env; run_loop addTimer:timer forMode:mode];
+}
+
+// `- (void)performSelectorOnMainThread:(SEL)selector withObject:(id)arg
+//      waitUntilDone:(BOOL)wait modes:(NSArray *)modes`
+//
+// The `modes:` variant is the one newer SDKs use (RetroArch's iOS build calls
+// it from its `CocoaMainThreadJob` queue). touchHLE's run loop keeps a single
+// set of sources and ignores modes — see `-[NSRunLoop addTimer:forMode:]` —
+// so this is exactly the two-argument method with the modes list dropped.
+// https://developer.apple.com/documentation/foundation/nsobject/1414893-performselectoronmainthread
+- (())performSelectorOnMainThread:(SEL)sel
+                       withObject:(id)arg
+                    waitUntilDone:(bool)wait
+                            modes:(id)_modes {
+    () = msg![env; this performSelectorOnMainThread:sel withObject:arg waitUntilDone:wait];
 }
 
 - (())performSelectorOnMainThread:(SEL)sel
@@ -606,7 +876,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         return;
     }
 
-    if env.current_thread == 0 {
+    if env.current_thread == 0 && wait {
         if sel_name.ends_with(':') {
             () = msg_send(env, (this, sel, arg));
         } else {
@@ -615,16 +885,20 @@ pub const CLASSES: ClassExports = objc_classes! {
         return;
     }
 
+    // Compare by the already-decoded selector name: `sel_name` borrows
+    // `env.mem`, so the register-on-demand lookup cannot be used here, and
+    // `lookup_selector(...).unwrap()` would panic with "Unknown selector"
+    // when the binary never references these methods.
     if env.bundle.bundle_identifier().starts_with("com.gameloft.Ferrari") && wait
-        && (sel == env.objc.lookup_selector("initTextInput:").unwrap() ||
-           sel == env.objc.lookup_selector("removeTextField:").unwrap()) {
+        && (sel_name == "initTextInput:" ||
+           sel_name == "removeTextField:") {
             log!("Applying game-specific hack for Ferrari GT: performing performSelectorOnMainThread:SEL({}) waitUntilDone:true on thread {}", sel_name, env.current_thread);
             () = msg_send(env, (this, sel, arg));
             return;
         }
 
     if env.bundle.bundle_identifier().starts_with("com.gameloft.HOS2") && wait
-        && (sel == env.objc.lookup_selector("sendGameInfo").unwrap() || sel == env.objc.lookup_selector("setStatusBar:").unwrap()) {
+        && (sel_name == "sendGameInfo" || sel_name == "setStatusBar:") {
             log!("Applying game-specific hack for HOS2: performing performSelectorOnMainThread:SEL({}) waitUntilDone:true on thread {}", sel_name, env.current_thread);
             if sel_name.ends_with(':') {
                 () = msg_send(env, (this, sel, arg));
@@ -657,7 +931,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         let arg_key: id = get_static_str(env, "arg");
         let dict = dict_from_keys_and_objects(env, &[(sel_key, sel_str), (arg_key, arg)]);
 
-        let fire_selector = env.objc.lookup_selector("_touchHLE_timerFireMethod:").unwrap();
+        let fire_selector = env
+            .objc
+            .lookup_selector_or_register("_touchHLE_timerFireMethod:", &mut env.mem);
         let timer: id = msg_class![env;
             NSTimer timerWithTimeInterval:(0.0 as NSTimeInterval)
                                    target:this
@@ -682,7 +958,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 
     log_dbg!(
-        "performSelectorOnMainThread:{} from background thread {} (wait={}) — scheduling",
+        "performSelectorOnMainThread:{} from thread {} (wait={}) — scheduling",
         sel_name, env.current_thread, wait
     );
     msg![env; this performSelector:sel withObject:arg afterDelay:0.0]
@@ -712,10 +988,40 @@ pub const CLASSES: ClassExports = objc_classes! {
     // out from under us) rather than panicking. With no selector there is
     // nothing to fire, so just release any waiter and bail.
     if sel_str.is_empty() {
-        log!(
-            "Warning: _touchHLE_timerFireMethod: timer {:?} has no stored selector; skipping.",
-            which
-        );
+        // The userInfo dictionary carries the performSelector bookkeeping.
+        // If it is missing (e.g. the dict was released out from under us, or
+        // the timer reached us through another creation path), fall back to
+        // firing the timer's own target/selector pair, exactly as
+        // -[NSTimer fire] does, so a legitimate timer is not silently
+        // dropped. Never recurse through this method itself.
+        let (t_target, t_selector, t_repeats, t_valid) = {
+            let host = env
+                .objc
+                .borrow::<crate::frameworks::foundation::ns_timer::NSTimerHostObject>(which);
+            (host.target, host.selector, host.repeats, host.due_by.is_some())
+        };
+        let fire_sel = env
+            .objc
+            .lookup_selector_or_register("_touchHLE_timerFireMethod:", &mut env.mem);
+        if t_valid && t_target != nil && !t_selector.is_null() && t_selector != fire_sel {
+            log_dbg!(
+                "_touchHLE_timerFireMethod: timer {:?} has no userInfo selector; \
+                 firing its own selector {} instead.",
+                which,
+                t_selector.as_str(&env.mem)
+            );
+            let pool: id = msg_class![env; NSAutoreleasePool new];
+            let _: () = msg_send(env, (t_target, t_selector, which));
+            release(env, pool);
+            if !t_repeats {
+                let _: () = msg![env; which invalidate];
+            }
+        } else {
+            log_dbg!(
+                "_touchHLE_timerFireMethod: timer {:?} has no stored selector; skipping.",
+                which
+            );
+        }
         if let Some(sem_bits) = sem_to_post {
             let sem: crate::mem::MutPtr<crate::libc::semaphore::sem_t> =
                 crate::mem::MutPtr::from_bits(sem_bits);
@@ -771,13 +1077,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())performSelector:(SEL)sel onThread:(id)_thread withObject:(id)arg waitUntilDone:(bool)_wait {
-    log_dbg!("performSelector:{} onThread:withObject:waitUntilDone: — scheduling on main thread instead", sel.as_str(&env.mem));
-    msg![env; this performSelector:sel withObject:arg afterDelay:0.0]
+    perform_selector_on_thread(env, this, sel, arg, _thread, _wait)
 }
 
 - (())performSelector:(SEL)sel onThread:(id)_thread withObject:(id)arg waitUntilDone:(bool)_wait modes:(id)_modes {
-    log_dbg!("performSelector:{} onThread:withObject:waitUntilDone:modes: — scheduling on main thread instead", sel.as_str(&env.mem));
-    msg![env; this performSelector:sel withObject:arg afterDelay:0.0]
+    perform_selector_on_thread(env, this, sel, arg, _thread, _wait)
 }
 
 - (id)valueForKey:(id)key {
@@ -826,18 +1130,27 @@ pub const CLASSES: ClassExports = objc_classes! {
     // 1. Поиск геттеров (get<Key>, <key>, is<Key>)
     if let Some(sel) = env.objc.lookup_selector(&key_str) {
         if env.objc.object_has_method(&env.mem, this, sel) {
+            if let Some(boxed) = box_kvc_getter_result(env, this, sel) {
+                return boxed;
+            }
             return msg_send(env, (this, sel));
         }
     }
     let is_sel_name = format!("is{camel_case_key_string}");
     if let Some(sel) = env.objc.lookup_selector(&is_sel_name) {
         if env.objc.object_has_method(&env.mem, this, sel) {
+            if let Some(boxed) = box_kvc_getter_result(env, this, sel) {
+                return boxed;
+            }
             return msg_send(env, (this, sel));
         }
     }
     let get_sel_name = format!("get{camel_case_key_string}");
     if let Some(sel) = env.objc.lookup_selector(&get_sel_name) {
         if env.objc.object_has_method(&env.mem, this, sel) {
+            if let Some(boxed) = box_kvc_getter_result(env, this, sel) {
+                return boxed;
+            }
             return msg_send(env, (this, sel));
         }
     }
@@ -848,12 +1161,17 @@ pub const CLASSES: ClassExports = objc_classes! {
         if env.objc.class_has_method(class, access_sel) {
             let access_ivars: bool = msg_send(env, (class, access_sel));
             if access_ivars {
-                if let Some(ivar_ptr) = env.objc
-                    .object_lookup_ivar(&env.mem, this, &format!("_{key_str}"))
-                    .or_else(|| env.objc.object_lookup_ivar(&env.mem, this, &format!("_is{camel_case_key_string}")))
-                    .or_else(|| env.objc.object_lookup_ivar(&env.mem, this, &format!("{key_str}")))
-                    .or_else(|| env.objc.object_lookup_ivar(&env.mem, this, &format!("is{camel_case_key_string}")))
+                if let Some((ivar_ptr, encoding)) = env.objc
+                    .object_lookup_ivar_with_type(&env.mem, this, &format!("_{key_str}"))
+                    .or_else(|| env.objc.object_lookup_ivar_with_type(&env.mem, this, &format!("_is{camel_case_key_string}")))
+                    .or_else(|| env.objc.object_lookup_ivar_with_type(&env.mem, this, &format!("{key_str}")))
+                    .or_else(|| env.objc.object_lookup_ivar_with_type(&env.mem, this, &format!("is{camel_case_key_string}")))
                 {
+                    if !encoding.is_empty() {
+                        if let Some(boxed) = box_kvc_ivar_value(env, ivar_ptr, &encoding) {
+                            return boxed;
+                        }
+                    }
                     let val: id = env.mem.read(ivar_ptr.cast());
                     return val;
                 }
@@ -1174,4 +1492,92 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 @end
 
+// `_touchHLE_NSBlock` is the ObjC class used as the `isa` of guest block
+// objects (`__NSConcreteStackBlock` / `__NSConcreteGlobalBlock` /
+// `__NSConcreteMallocBlock`; see `dyld::do_non_lazy_linking`). Blocks are
+// allocated by guest code (block literals) and are NOT touchHLE host objects,
+// so they must NOT use the host-object refcount table. Instead their memory
+// management routes to the Blocks runtime in `libc::blocks`. Without this,
+// `[someBlock copy]` / `[someBlock retain]` (used pervasively by cocos2d v3's
+// scheduler and CCBReader to store callback blocks) would hit a dummy class
+// with no methods and return nil, leaving e.g. `CCTimer._block` nil and
+// crashing the scheduler when it later invokes the (nil/garbage) callback.
+@implementation _touchHLE_NSBlock: NSObject
+
+- (id)retain {
+    let blk = crate::mem::ConstVoidPtr::from_bits(this.to_bits());
+    let copied = crate::libc::blocks::_Block_copy(env, blk);
+    crate::mem::Ptr::from_bits(copied.to_bits())
+}
+
+- (id)copy {
+    msg![env; this copyWithZone:(MutVoidPtr::null())]
+}
+
+- (id)copyWithZone:(NSZonePtr)_zone {
+    let blk = crate::mem::ConstVoidPtr::from_bits(this.to_bits());
+    let copied = crate::libc::blocks::_Block_copy(env, blk);
+    crate::mem::Ptr::from_bits(copied.to_bits())
+}
+
+- (())release {
+    let blk = crate::mem::ConstVoidPtr::from_bits(this.to_bits());
+    crate::libc::blocks::_Block_release(env, blk);
+}
+
+- (id)autorelease {
+    // Blocks that outlive the current scope are retained via copy by their
+    // owner, so a no-op autorelease is safe here and avoids routing a
+    // non-host-object block through the autorelease pool's release path.
+    this
+}
+
+// `-[NSBlock invoke]` calls a block that takes no arguments, which lets code
+// run a block through `performSelector:@selector(invoke)` or NSInvocation
+// (Crashlytics does). The invoke pointer is the fourth word of the literal.
+// https://clang.llvm.org/docs/Block-ABI-Apple.html
+- (())invoke {
+    let invoke: u32 = env.mem.read(this.cast::<u32>() + 3u32);
+    let invoke = GuestFunction::from_addr_with_thumb_bit(invoke);
+    let (): () = invoke.call_from_host(env, (this,));
+}
+
+@end
+
 };
+
+#[cfg(test)]
+mod kvc_type_encoding_tests {
+    use super::kvc_helpers::{objc_argument_encoding, objc_argument_type};
+
+    #[test]
+    fn reads_scalar_setter_argument_type() {
+        assert_eq!(objc_argument_type(b"v12@0:4f8", 2), Some(b'f'));
+        assert_eq!(objc_argument_type(b"v24@0:4f8f12", 3), Some(b'f'));
+    }
+
+    #[test]
+    fn skips_compound_return_and_quoted_arguments() {
+        assert_eq!(
+            objc_argument_type(b"{CGRect={CGPoint=ff}{CGSize=ff}}16@0:4@\"NSNumber\"8", 2),
+            Some(b'@')
+        );
+    }
+
+    #[test]
+    fn reads_struct_setter_argument_encoding() {
+        assert_eq!(
+            objc_argument_encoding(b"v16@0:4{CGPoint=ff}8", 2),
+            Some(&b"{CGPoint=ff}"[..])
+        );
+        assert_eq!(
+            objc_argument_encoding(b"v20@0:4{CGRect={CGPoint=ff}{CGSize=ff}}8", 2),
+            Some(&b"{CGRect={CGPoint=ff}{CGSize=ff}}"[..])
+        );
+    }
+
+    #[test]
+    fn rejects_incomplete_method_encodings() {
+        assert_eq!(objc_argument_type(b"v12@0", 2), None);
+    }
+}

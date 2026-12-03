@@ -1,22 +1,10 @@
 /target
-/build
-/dist
-/DerivedData
-xcuserdata/
-*.xcuserstate
-*.xcuserdatad
 /vendor/boost
-/touchHLE_sandbox
+/HyperHLE_sandbox
 /DCIM
-/touchHLE_apps/*
-!/touchHLE_apps/README.txt
-touchHLE_log.txt
-touchHLE_wallpaper.*
-*.ipa
-*.p12
-*.cer
-*.mobileprovision
-*.mobiledevicepairing
+/HyperHLE_apps/*.ipa
+/HyperHLE_apps/*.app
+HyperHLE_log.txt
 
 # Xcode (integration testing app)
 
@@ -31,6 +19,7 @@ touchHLE_wallpaper.*
 .gradle
 /local.properties
 .idea/
+/build
 /captures
 .externalNativeBuild
 .cxx
@@ -48,9 +37,13 @@ android/build
 DUMP.txt
 
 # Local debug junk
-__pycache__/
-*.pyc
 *.log
-touchHLE_apps/
+HyperHLE_apps/
 target/
 *.ipa
+touchHLE_pvrtc_cache/
+
+# iOS build (platform/ios)
+/dist
+xcuserdata/
+*.xcuserstate

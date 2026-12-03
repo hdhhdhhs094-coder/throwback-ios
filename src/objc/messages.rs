@@ -22,6 +22,106 @@ use crate::abi::{CallFromHost, GuestRet};
 use crate::mem::{ConstPtr, MutVoidPtr, Ptr, SafeRead};
 use crate::Environment;
 use std::any::TypeId;
+fn trace_cocos_menu(env: &mut Environment, menu: id, touch: id) {
+    let saved_regs = *env.cpu.regs();
+    let Some(location_selector) = env.objc.lookup_selector("locationInView:") else {
+        return;
+    };
+    let location: CGPoint = msg_send(env, (touch, location_selector, nil));
+    let director_class = env
+        .objc
+        .get_known_class("CCDirectorIOSUniversal", &mut env.mem);
+    let Some(shared_director_selector) = env.objc.lookup_selector("sharedDirector") else {
+        env.cpu.regs_mut().copy_from_slice(&saved_regs);
+        return;
+    };
+    let director: id = msg_send(env, (director_class, shared_director_selector));
+    let Some(convert_touch_selector) = env.objc.lookup_selector("convertTouchToGL:") else {
+        env.cpu.regs_mut().copy_from_slice(&saved_regs);
+        return;
+    };
+    let gl_location: CGPoint = msg_send(env, (director, convert_touch_selector, touch));
+    let Some(convert_node_selector) = env.objc.lookup_selector("convertToNodeSpace:") else {
+        env.cpu.regs_mut().copy_from_slice(&saved_regs);
+        return;
+    };
+    let menu_location: CGPoint = msg_send(env, (menu, convert_node_selector, gl_location));
+    let Some(parent_bounds_selector) = env.objc.lookup_selector("parentBounds") else {
+        env.cpu.regs_mut().copy_from_slice(&saved_regs);
+        return;
+    };
+    let parent_bounds: CGRect = msg_send(env, (menu, parent_bounds_selector));
+    let Some(children_selector) = env.objc.lookup_selector("children") else {
+        env.cpu.regs_mut().copy_from_slice(&saved_regs);
+        return;
+    };
+    let children: id = msg_send(env, (menu, children_selector));
+    let Some(count_selector) = env.objc.lookup_selector("count") else {
+        env.cpu.regs_mut().copy_from_slice(&saved_regs);
+        return;
+    };
+    let count: u32 = msg_send(env, (children, count_selector));
+    log!(
+        "MENU-TRACE menu={:?} bounds={:?} touch={:?} gl={:?} local={:?} children={}",
+        menu,
+        parent_bounds,
+        location,
+        gl_location,
+        menu_location,
+        count
+    );
+    let Some(object_at_index_selector) = env.objc.lookup_selector("objectAtIndex:") else {
+        env.cpu.regs_mut().copy_from_slice(&saved_regs);
+        return;
+    };
+    let Some(rect_selector) = env.objc.lookup_selector("rect") else {
+        env.cpu.regs_mut().copy_from_slice(&saved_regs);
+        return;
+    };
+    let Some(position_selector) = env.objc.lookup_selector("position") else {
+        env.cpu.regs_mut().copy_from_slice(&saved_regs);
+        return;
+    };
+    let Some(size_selector) = env.objc.lookup_selector("contentSize") else {
+        env.cpu.regs_mut().copy_from_slice(&saved_regs);
+        return;
+    };
+    let Some(visible_selector) = env.objc.lookup_selector("visible") else {
+        env.cpu.regs_mut().copy_from_slice(&saved_regs);
+        return;
+    };
+    let Some(enabled_selector) = env.objc.lookup_selector("isEnabled") else {
+        env.cpu.regs_mut().copy_from_slice(&saved_regs);
+        return;
+    };
+    for index in 0..count.min(64) {
+        let child: id = msg_send(env, (children, object_at_index_selector, index));
+        if child == nil {
+            continue;
+        }
+        let child_class = ObjC::read_isa(child, &env.mem);
+        let child_class_name = env.objc.get_class_name(child_class).to_owned();
+        let position: CGPoint = msg_send(env, (child, position_selector));
+        let size: CGSize = msg_send(env, (child, size_selector));
+        let rect: CGRect = msg_send(env, (child, rect_selector));
+        let visible: bool = msg_send(env, (child, visible_selector));
+        let enabled: bool = msg_send(env, (child, enabled_selector));
+        log!(
+            "MENU-ITEM index={} object={:?} class={} position={:?} size={:?} rect={:?} visible={} enabled={}",
+            index,
+            child,
+            child_class_name,
+            position,
+            size,
+            rect,
+            visible,
+            enabled
+        );
+    }
+    env.cpu.regs_mut().copy_from_slice(&saved_regs);
+}
+use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
+
 
 /// Implements Apple's lazy `+initialize` contract:
 /// > The runtime sends `initialize` to each class in a program just before the
@@ -35,7 +135,7 @@ use std::any::TypeId;
 /// marked as initialized *before* `+initialize` is dispatched, so that any
 /// messages sent to it from within `+initialize` itself do not cause infinite
 /// recursion.
-fn ensure_class_initialized(env: &mut Environment, class_to_init: Class) {
+pub(super) fn ensure_class_initialized(env: &mut Environment, class_to_init: Class) {
     if class_to_init == nil {
         return;
     }
@@ -115,12 +215,18 @@ fn ensure_class_initialized(env: &mut Environment, class_to_init: Class) {
 /// by the method implementation.
 /// We are relying on CallFromGuest not
 /// overwriting it.
+#[derive(Clone, Copy)]
+enum SuperCall {
+    CurrentClass(Class),
+    Superclass(Class),
+}
+
 #[allow(non_snake_case)]
 fn objc_msgSend_inner(
     env: &mut Environment,
     receiver: id,
     selector: SEL,
-    super2: Option<Class>,
+    super2: Option<SuperCall>,
     tolerate_type_mismatch: bool,
     skip_initialize: bool,
 ) {
@@ -129,6 +235,93 @@ fn objc_msgSend_inner(
         selector.as_str(&env.mem),
         receiver
     );
+    // One combined gate for the three per-send trace flags: a single cached
+    // flag check (two relaxed loads) instead of three (six) on the hottest
+    // function in the emulator. Behavior is unchanged whenever any flag is
+    // set, because the individual per-site checks stay inside the gate.
+    if crate::env_flags::any_debug_tracing() && receiver != nil {
+        if crate::env_flag_cached!("TOUCHHLE_TRACE_ENUM") && receiver != nil {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static ENUM_CALLS: AtomicU64 = AtomicU64::new(0);
+            if selector.as_str(&env.mem) == "countByEnumeratingWithState:objects:count:" {
+                let n = ENUM_CALLS.fetch_add(1, Ordering::Relaxed);
+                if n < 80 || n % 4096 == 0 {
+                    let class = ObjC::read_isa(receiver, &env.mem);
+                    let name = env.objc.get_class_name(class).to_owned();
+                    log!(
+                        "TRACE_ENUM: countByEnumerating call #{} receiver={:?} class={}",
+                        n, receiver, name
+                    );
+                }
+            }
+        }
+        if crate::env_flag_cached!("TOUCHHLE_TRACE_MSGS") && receiver != nil {
+            use std::sync::Mutex;
+            static SEEN: Mutex<Option<std::collections::HashSet<(Class, SEL)>>> = Mutex::new(None);
+            let class = ObjC::read_isa(receiver, &env.mem);
+            let sel_name = selector.as_str(&env.mem);
+            if crate::env_flag_cached!("TOUCHHLE_TRACE_IVARS")
+                && sel_name == "execute"
+                && env.objc.get_class_name(class).contains("CallFunc")
+            {
+                let class_name = env.objc.get_class_name(class).to_string();
+                let names = env.objc.debug_all_class_ivars_as_strings(class);
+                log!("CALLFUNC-OBJECT class={} object={:?} ivars={:?}", class_name, receiver, names);
+                for name in names {
+                    let value = env.objc.object_lookup_ivar(&env.mem, receiver, &name)
+                        .map(|pointer| env.mem.read(pointer));
+                    log!("CALLFUNC-IVAR class={} object={:?} name={} value={:?}", class_name, receiver, name, value);
+                }
+                let callback_address = env.objc.object_lookup_ivar(&env.mem, receiver, &"_targetCallback".to_string())
+                    .map(|pointer| env.mem.read(pointer))
+                    .unwrap_or(0);
+                if callback_address != 0 {
+                    let words: Vec<u32> = (0..6)
+                        .map(|index| env.mem.read(crate::mem::ConstPtr::<u32>::from_bits(callback_address + index * 4)))
+                        .collect();
+                    let callback_object = id::from_bits(callback_address);
+                    let callback_isa = ObjC::read_isa(callback_object, &env.mem);
+                    log!("CALLFUNC-BLOCK address={:#x} isa={:?} class={} words={:x?}", callback_address, callback_isa, env.objc.get_class_name(callback_isa), words);
+                }
+            }
+            if sel_name.starts_with("addSubview") || sel_name.starts_with("insertSubview") || sel_name.starts_with("setFullscreen") || sel_name == "removeFromSuperview" || sel_name.starts_with("bringSubview") || sel_name.starts_with("sendSubview") {
+                let r = env.cpu.regs();
+                let arg_class = if sel_name.starts_with("setFullscreen") || r[2] == 0 || r[2] < 0x1000 { "-".to_string() } else { env.objc.get_class_name(ObjC::read_isa(crate::mem::Ptr::from_bits(r[2]), &env.mem)).to_string() };
+                log!("VIEWOP {} {:?} {} arg={:#x}({}) r3={:#x} lr={:#x}", env.objc.get_class_name(class), receiver, sel_name, r[2], arg_class, r[3], r[14]);
+            }
+            if matches!(sel_name, "setEnabled:" | "setHidden:" | "setTitle:forState:" | "setImage:forState:" | "setBackgroundImage:forState:") && env.objc.get_class_name(class) == "UIButton" {
+                let r = env.cpu.regs();
+                log!("BTN {:?} {} arg={:#x} lr={:#x}", receiver, sel_name, r[2], r[14]);
+            }
+            if SEEN
+                .lock()
+                .unwrap()
+                .get_or_insert_with(Default::default)
+                .insert((class, selector))
+            {
+                log!(
+                    "MSGTRACE t{} [{} {}]",
+                    env.current_thread,
+                    env.objc.get_class_name(class),
+                    selector.as_str(&env.mem)
+                );
+            }
+        }
+        if crate::env_flag_cached!("TOUCHHLE_TRACE_MENU")
+            && receiver != nil
+            && selector.as_str(&env.mem) == "itemForTouch:"
+        {
+            let class = ObjC::read_isa(receiver, &env.mem);
+            if env.objc.get_class_name(class) == "GameMenu" {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                static MENU_TRACE_COUNT: AtomicUsize = AtomicUsize::new(0);
+                if MENU_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) < 8 {
+                    let touch = id::from_bits(env.cpu.regs()[2]);
+                    trace_cocos_menu(env, receiver, touch);
+                }
+            }
+        }
+    }
     // Host-side recursion guard. If an Objective-C method (typically
     // `hitTest:withEvent:` or `pointInside:withEvent:`) ends up recursing
     // into itself indirectly, the host call stack balloons because every
@@ -211,7 +404,10 @@ fn objc_msgSend_inner(
         return;
     }
 
-    let orig_class = super2.unwrap_or_else(|| ObjC::read_isa(receiver, &env.mem));
+    let orig_class = match super2 {
+        Some(SuperCall::CurrentClass(class) | SuperCall::Superclass(class)) => class,
+        None => ObjC::read_isa(receiver, &env.mem),
+    };
     // Graceful exit if isa is nil — this typically means the object was
     // already deallocated (use-after-free in guest code) or was never
     // properly allocated. Per Apple's Objective-C runtime behavior,
@@ -463,6 +659,17 @@ fn objc_msgSend_inner(
                 )
             };
 
+            // `+[Class self]` must return the class itself. The real objc
+            // runtime resolves `self` via the metaclass root NSObject chain,
+            // but a bare metaclass registered for an unimplemented class
+            // falls through here and previously returned 0 — breaking e.g.
+            // the Burstly ad SDK which calls `+[BurstlyCurrency... self]`.
+            if selector.as_str(&env.mem) == "self" {
+                env.cpu.regs_mut()[0] = receiver.to_bits();
+                env.cpu.regs_mut()[1] = 0;
+                return;
+            }
+
             let missing_selector_name = selector.as_str(&env.mem).to_owned();
 
             if try_cocos_missing_selector_compat(
@@ -550,7 +757,7 @@ fn objc_msgSend_inner(
         {
             // Skip method lookup on first iteration if this is the super-call
             // variant of objc_msgSend (look up the superclass first)
-            if super2.is_some() && class == orig_class {
+            if matches!(super2, Some(SuperCall::CurrentClass(current)) if class == current) {
                 class = superclass;
                 continue;
             }
@@ -590,7 +797,60 @@ Type mismatch when sending message {} to {:?}!
                     }
                     // We can't create a new stack frame, because that would
                     // interfere with pass-through of stack arguments.
-                    IMP::Guest(guest_imp) => guest_imp.call_without_pushing_stack_frame(env),
+                    IMP::Guest(guest_imp) => {
+                        if crate::env_flag_cached!("TOUCHHLE_TRACE_COCOS_SCALE") {
+                            let selector_name = selector.as_str(&env.mem);
+                            let class_name = env.objc.get_class_name(class).to_owned();
+                            if class_name.starts_with("CC")
+                                && matches!(
+                                    selector_name.as_ref(),
+                                    "setScale:"
+                                        | "setScaleX:"
+                                        | "setScaleY:"
+                                        | "setScaleX:Y:"
+                                        | "setPosition:"
+                                        | "setAnchorPoint:"
+                                        | "setContentSize:"
+                                        | "setRelativeScaleX:Y:type:propertyName:"
+                                        | "setRelativePosition:type:parentSize:propertyName:"
+                                )
+                            {
+                                use std::sync::atomic::{AtomicU32, Ordering};
+                                static SEEN: AtomicU32 = AtomicU32::new(0);
+                                let n = SEEN.fetch_add(1, Ordering::Relaxed);
+                                if n < 120 {
+                                    let regs = env.cpu.regs();
+                                    log!(
+                                        "COCOS-SCALE #{} {} {:?} {} r2={:#x}({}) r3={:#x}({}) r4={:#x}({})",
+                                        n,
+                                        class_name,
+                                        receiver,
+                                        selector_name,
+                                        regs[2],
+                                        f32::from_bits(regs[2]),
+                                        regs[3],
+                                        f32::from_bits(regs[3]),
+                                        regs[4],
+                                        f32::from_bits(regs[4])
+                                    );
+                                }
+                            }
+                        }
+                        if env.is_direct_guest_call() && !ultrahle_minionjump_active {
+                            // Apple's messenger jumps to the IMP with the
+                            // caller's LR and stack intact. A nested run_call
+                            // leaves a Rust frame alive when an exception
+                            // skips the method, then resumes that stale frame
+                            // after an outer method returns.
+                            // https://github.com/apple-oss-distributions/objc4/blob/objc4-551.1/runtime/Messengers.subproj/objc-msg-arm.s
+                            env.cpu.branch(*guest_imp);
+                            env.note_guest_control_flow_redirect();
+                            return;
+                        }
+                        // Host callbacks and the existing post-call button
+                        // compatibility logic need the result before returning.
+                        guest_imp.call_without_pushing_stack_frame(env)
+                    }
                 }
 
                 // ULTRAHLE_MINIONJUMP_TAP_POSTCALL_BEGIN
@@ -772,6 +1032,13 @@ Type mismatch when sending message {} to {:?}!
             ) {
                 return;
             }
+            // XaView A8 fix (2e1549e3): messages to the unimplemented
+            // GCController class behave as if sent to nil, instead of
+            // panicking the guest.
+            if class_name_for_log == "GCController" {
+                env.cpu.regs_mut()[0..2].fill(0);
+                return;
+            }
             log!(
                 "Class \"{}\" ({:?}) is unimplemented. Call to {} method \"{}\".",
                 class_name_for_log,
@@ -787,6 +1054,13 @@ Type mismatch when sending message {} to {:?}!
             .map(|co| (co.name.clone(), co.is_metaclass))
         {
             let sel_name = selector.as_str(&env.mem).to_owned();
+            if let Some(result) =
+                fake_openfeint_should_autorotate(env, &class_name_for_log, is_metaclass, &sel_name)
+            {
+                env.cpu.regs_mut()[0] = result.into();
+                env.cpu.regs_mut()[1] = 0;
+                return;
+            }
             if try_cocos_missing_selector_compat(
                 env,
                 receiver,
@@ -794,6 +1068,21 @@ Type mismatch when sending message {} to {:?}!
                 &class_name_for_log,
                 is_metaclass,
             ) {
+                return;
+            }
+            if let Some(result) =
+                fake_class_message_result(&class_name_for_log, is_metaclass, &sel_name)
+            {
+                log!(
+                    "Call to faked class \"{}\" ({:?}) {} method \"{}\". Returning {}.",
+                    class_name_for_log,
+                    class,
+                    if is_metaclass { "class" } else { "instance" },
+                    sel_name,
+                    result,
+                );
+                env.cpu.regs_mut()[0] = result;
+                env.cpu.regs_mut()[1] = 0;
                 return;
             }
             log!(
@@ -806,8 +1095,13 @@ Type mismatch when sending message {} to {:?}!
             env.cpu.regs_mut()[0..2].fill(0);
             return;
         } else {
+            let sel_name = selector.as_str(&env.mem).to_owned();
+            let class_name = env.objc.try_get_class_name(class).map(|s| s.to_owned());
+            let orig_name = env.objc.try_get_class_name(orig_class).map(|s| s.to_owned());
+            let type_name = host_object.type_name();
             log!(
-                "Item {class:?} in superclass chain of object {receiver:?}'s class {orig_class:?} has an unexpected host object type."
+                "Item {class:?} ({:?}) in superclass chain of object {receiver:?}'s class {orig_class:?} ({:?}) has an unexpected host object type ({}). Selector: \"{}\". Behaving as if message was sent to nil.",
+                class_name, orig_name, type_name, sel_name
             );
             env.cpu.regs_mut()[0..2].fill(0);
             return;
@@ -832,6 +1126,57 @@ fn objc_ret_zero(env: &mut Environment) {
 fn objc_ret_u32(env: &mut Environment, value: u32) {
     env.cpu.regs_mut()[0] = value;
     env.cpu.regs_mut()[1] = 0;
+}
+
+/// Return value for a message to a faked third-party SDK class (see
+/// `substitute_classes`), when behaving as if it were sent to nil (returning
+/// 0) would put the app into a state the real SDK never leaves it in.
+fn fake_class_message_result(class_name: &str, is_metaclass: bool, selector: &str) -> Option<u32> {
+    match (class_name, is_metaclass, selector) {
+        // Act as if the player has already answered OpenFeint's opt-in
+        // prompt and declined (so `hasUserApprovedFeint` stays NO). "Not
+        // answered yet" makes games bring up their OpenFeint approval
+        // screen and wait for it to be dismissed, which never happens with
+        // OpenFeint faked: Atlantis Sky Patrol spins its run loop forever
+        // inside a frame, freezing on the splash screen.
+        ("OpenFeint", true, "hasUserSetFeintAccess") => Some(1),
+        _ => None,
+    }
+}
+
+/// `+[OpenFeint shouldAutorotateToInterfaceOrientation:
+/// withSupportedOrientations:andCount:]` answers whether the orientation is
+/// in the list the app passes. OpenFeint games forward their view
+/// controller's `shouldAutorotateToInterfaceOrientation:` to it (the cocos2d
+/// RootViewController template does), so answering NO, as a nil receiver
+/// would, stops UIKit from ever rotating them to landscape. Reiner Knizia's
+/// Ra then draws its landscape scenes into a portrait view.
+fn fake_openfeint_should_autorotate(
+    env: &mut Environment,
+    class_name: &str,
+    is_metaclass: bool,
+    selector: &str,
+) -> Option<bool> {
+    if (class_name, is_metaclass, selector)
+        != (
+            "OpenFeint",
+            true,
+            "shouldAutorotateToInterfaceOrientation:withSupportedOrientations:andCount:",
+        )
+    {
+        return None;
+    }
+    let regs = env.cpu.regs();
+    let (orientation, list, sp) = (regs[2], regs[3], regs[crate::cpu::Cpu::SP]);
+    let count: u32 = env.mem.read(ConstPtr::from_bits(sp));
+    // Real apps pass the four interface orientations at most; the bound only
+    // guards against reading garbage if the arguments are bogus.
+    let supported = list != 0
+        && (0..count.min(8)).any(|i| {
+            let item: u32 = env.mem.read(ConstPtr::from_bits(list + i * 4));
+            item == orientation
+        });
+    Some(supported)
 }
 
 fn objc_ret_f32(env: &mut Environment, value: f32) {
@@ -1368,15 +1713,19 @@ fn try_nsarray_indexed_subscript_interpose(
     selector: SEL,
     orig_class: Class,
 ) -> bool {
-    let sel_name = selector.as_str(&env.mem).to_string();
-    if sel_name != "objectAtIndexedSubscript:" {
+    // PERF: this probe runs on *every* guest message send, before the real
+    // method lookup. Reject with a zero-allocation, early-exiting byte compare
+    // (the usual case mismatches on the first byte) instead of reading and
+    // UTF-8-validating the whole selector name every time.
+    if !selector.name_eq(&env.mem, b"objectAtIndexedSubscript:") {
         return false;
     }
 
-    let class_name = env.objc.get_class_name(orig_class).to_owned();
+    let class_name = env.objc.get_class_name(orig_class);
     if !class_name.contains("NSArray") && !class_name.contains("NSMutableArray") {
         return false;
     }
+    let class_name = class_name.to_owned();
 
     let index = env.cpu.regs()[2];
 
@@ -1386,7 +1735,7 @@ fn try_nsarray_indexed_subscript_interpose(
 
     let obj: id = msg_send_no_type_checking(env, (receiver, sel_object_at_index, index));
 
-    log!(
+    log_dbg!(
         "NSArray compat: [{} objectAtIndexedSubscript:{}] => {:?}",
         class_name,
         index,
@@ -1768,14 +2117,31 @@ fn try_gdataxml_interpose(
     selector: SEL,
     orig_class: Class,
 ) -> bool {
-    let sel = selector.as_str(&env.mem).to_string();
-    let Some(class_name) = gdata_class_name(env, orig_class) else {
-        return false;
-    };
-
-    if !gdata_is_class(&class_name) {
-        return false;
+    // PERF: this probe runs on *every* guest message send. Reject non-GData
+    // classes with a zero-allocation borrowed-name check first; only actual
+    // GDataXML classes fall through to the name clones below (the clones
+    // exist so the borrow of `env.objc` ends before handler arms use
+    // `&mut env`).
+    {
+        let class_ref = env.objc.get_host_object(orig_class).and_then(|ho| {
+            if let Some(co) = ho.as_any().downcast_ref::<super::ClassHostObject>() {
+                Some(co.name.as_str())
+            } else if let Some(co) = ho.as_any().downcast_ref::<super::UnimplementedClass>() {
+                Some(co.name.as_str())
+            } else if let Some(co) = ho.as_any().downcast_ref::<super::FakeClass>() {
+                Some(co.name.as_str())
+            } else {
+                None
+            }
+        });
+        let is_gdata = class_ref.is_some_and(gdata_is_class);
+        if !is_gdata {
+            return false;
+        }
     }
+
+    let sel = selector.as_str(&env.mem).to_string();
+    let class_name = gdata_class_name(env, orig_class).unwrap_or_default();
 
     // Pull raw objc_msgSend argument registers before any nested host call can
     // clobber them.
@@ -2110,7 +2476,7 @@ pub(crate) fn _touchHLE_objc_msgSend_stret_tolerant(
 /// `objc_msgSendSuper2` and [msg_send_super2].
 pub struct objc_super {
     pub receiver: id,
-    /// If this is used with `objc_msgSendSuper` (not implemented here, TODO),
+    /// If this is used with `objc_msgSendSuper`,
     /// this is a pointer to the superclass to look up the method on.
     /// If this is used with `objc_msgSendSuper2`, this is a pointer to a class
     /// and the superclass will be looked up from it.
@@ -2139,29 +2505,114 @@ pub(super) fn objc_msgSendSuper2(
         env,
         receiver,
         selector,
-        /* super2: */ Some(class),
+        /* super2: */ Some(SuperCall::CurrentClass(class)),
         /* tolerate_type_mismatch: */ false,
         /* skip_initialize: */ false,
     )
 }
 
 #[allow(non_snake_case)]
+/// Struct-return super dispatch preserves the destination in r0 and
+/// replaces the objc_super argument in r1 with its receiver.
+/// https://github.com/apple-oss-distributions/objc4/blob/objc4-779.1/runtime/Messengers.subproj/objc-msg-arm.s
 pub(super) fn objc_msgSendSuper2_stret(
+    env: &mut Environment,
+    _stret: MutVoidPtr,
+    super_ptr: ConstPtr<objc_super>,
+    selector: SEL,
+) {
+    let objc_super { receiver, class } = env.mem.read(super_ptr);
+    // The hidden result pointer stays in r0.
+    crate::abi::write_next_arg(&mut 1, env.cpu.regs_mut(), &mut env.mem, receiver);
+    objc_msgSend_inner(
+        env,
+        receiver,
+        selector,
+        /* super2: */ Some(SuperCall::CurrentClass(class)),
+        /* tolerate_type_mismatch: */ false,
+        /* skip_initialize: */ false,
+    )
+}
+
+/// Unlike Super2, start the lookup at objc_super.class itself.
+/// Preserve all other argument registers and stack arguments for the IMP.
+/// https://developer.apple.com/documentation/objectivec/objc_msgsendsuper
+#[allow(non_snake_case)]
+pub(super) fn objc_msgSendSuper(
     env: &mut Environment,
     super_ptr: ConstPtr<objc_super>,
     selector: SEL,
 ) {
     let objc_super { receiver, class } = env.mem.read(super_ptr);
-    // Rewrite first argument to match the normal ABI.
     crate::abi::write_next_arg(&mut 0, env.cpu.regs_mut(), &mut env.mem, receiver);
     objc_msgSend_inner(
         env,
         receiver,
         selector,
-        /* super2: */ Some(class),
-        /* tolerate_type_mismatch: */ false,
-        /* skip_initialize: */ false,
+        Some(SuperCall::Superclass(class)),
+        false,
+        false,
     )
+}
+
+/// ARM struct-return dispatch keeps the result pointer in r0 and replaces r1.
+/// https://github.com/apple-oss-distributions/objc4/blob/objc4-532.2/runtime/Messengers.subproj/objc-msg-arm.s
+#[allow(non_snake_case)]
+pub(super) fn objc_msgSendSuper_stret(
+    env: &mut Environment,
+    _stret: MutVoidPtr,
+    super_ptr: ConstPtr<objc_super>,
+    selector: SEL,
+) {
+    let objc_super { receiver, class } = env.mem.read(super_ptr);
+    crate::abi::write_next_arg(&mut 1, env.cpu.regs_mut(), &mut env.mem, receiver);
+    objc_msgSend_inner(
+        env,
+        receiver,
+        selector,
+        Some(SuperCall::Superclass(class)),
+        false,
+        false,
+    )
+}
+
+/// `void objc_enumerationMutation(id)` is called by compiler-generated fast
+/// enumeration code when it detects that the collection was mutated while being
+/// enumerated. On Apple's runtime the default handler raises an
+/// `NSGenericException`, which aborts the enumeration. touchHLE previously had
+/// no implementation, so the symbol resolved to a silent stub and the guest's
+/// enumeration loop could spin forever when a buggy/edge-case path mutated the
+/// collection mid-enumeration (e.g. Drive Ahead's first-frame render path).
+///
+/// We log the offending collection (throttled) for diagnostics. Raising a real
+/// Objective-C exception from here would require unwinding guest frames, which
+/// touchHLE does not support, so we only warn.
+#[allow(non_snake_case)]
+pub(super) fn objc_enumerationMutation(env: &mut Environment, obj: id) {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<std::collections::HashSet<Class>>> = Mutex::new(None);
+    let class = if obj != nil {
+        ObjC::read_isa(obj, &env.mem)
+    } else {
+        nil
+    };
+    let mut guard = SEEN.lock().unwrap();
+    let seen = guard.get_or_insert_with(Default::default);
+    if seen.insert(class) {
+        let name = env.objc.get_class_name(class).to_owned();
+        let count: crate::frameworks::foundation::NSUInteger = if obj != nil {
+            msg![env; obj count]
+        } else {
+            0
+        };
+        log!(
+            "objc_enumerationMutation: collection {:?} (class {}) mutated while \
+             being enumerated (count now {})",
+            obj,
+            name,
+            count,
+        );
+    }
 }
 
 /// Trait that assists with type-checking of [msg_send]'s arguments.
@@ -2365,14 +2816,7 @@ where
     // Provide type info for dynamic type checking.
     env.objc.message_type_info = Some(<(R, P) as MsgSendSuperSignature>::WithoutSuper::type_info());
     if R::SIZE_IN_MEM.is_some() {
-        // Struct returns (stret) for super-calls aren't implemented yet.
-        // Log this clearly and fall through to the non-stret path so the
-        // host process keeps running and the caller will simply observe
-        // the default-constructed return value via to_regs/to_mem below.
-        log!(
-            "Warning: msg_send_super2: struct-return (stret) super-call is not implemented; falling back to non-stret dispatch. Result may be unreliable.",
-        );
-        (objc_msgSendSuper2 as fn(&mut Environment, ConstPtr<objc_super>, SEL))
+        (objc_msgSendSuper2_stret as fn(&mut Environment, MutVoidPtr, ConstPtr<objc_super>, SEL))
             .call_from_host(env, args)
     } else {
         (objc_msgSendSuper2 as fn(&mut Environment, ConstPtr<objc_super>, SEL))
@@ -2394,7 +2838,8 @@ where
 ///
 /// ```ignore
 /// {
-///     let sel = env.objc.lookup_selector("setFoo:withBar").unwrap();
+///     let sel = env.objc.lookup_selector_or_register(
+///         "setFoo:withBar", &mut env.mem);
 ///     msg_send(env, (foo, sel, bar, qux))
 /// }
 /// ```
@@ -2408,8 +2853,15 @@ macro_rules! msg {
     [$env:expr; $receiver:tt $name:ident $(: $arg1:tt $($($namen:ident)?: $argn:tt)*)?] => {
         {
             let sel = $crate::objc::selector!($($arg1;)? $name $($(, $($namen)?)*)?);
-            let sel = $env.objc.lookup_selector(sel)
-                .expect("Unknown selector");
+            // Bind `$env` once: it may be an expression like `&mut env`
+            // rather than a place, which cannot be borrowed twice in a
+            // single call. The block ends the borrows before the
+            // arguments below are evaluated, so those can use `$env`
+            // freely exactly as before this lookup registered on demand.
+            let sel = {
+                let __msg_env = &mut *$env;
+                __msg_env.objc.lookup_selector_or_register(sel, &mut __msg_env.mem)
+            };
             let args = ($receiver, sel, $($arg1, $($argn),*)?);
             $crate::objc::msg_send($env, args)
         }
@@ -2436,7 +2888,8 @@ pub use crate::msg;
 ///         receiver: this,
 ///         class: env.objc.get_known_class("SomeClass", &mut env.mem),
 ///     });
-///     let sel = env.objc.lookup_selector("init").unwrap();
+///     let sel = env.objc.lookup_selector_or_register(
+///         "init", &mut env.mem);
 ///     let res = msg_send_super2(env, (super_arg_ptr, sel));
 ///     pop_from_stack::<objc_super>(env);
 ///     res
@@ -2451,8 +2904,12 @@ macro_rules! msg_super {
                 &mut $env.mem
             );
             let sel = $crate::objc::selector!($($arg1;)? $name $($(, $($namen)?)*)?);
-            let sel = $env.objc.lookup_selector(sel)
-                .expect("Unknown selector");
+            // Bind `$env` once (see [msg]): it cannot be borrowed twice
+            // in a single call when it is an expression like `&mut env`.
+            let sel = {
+                let __msg_env = &mut *$env;
+                __msg_env.objc.lookup_selector_or_register(sel, &mut __msg_env.mem)
+            };
             let sp = &mut $env.cpu.regs_mut()[$crate::cpu::Cpu::SP];
             let old_sp = *sp;
             *sp -= $crate::mem::guest_size_of::<$crate::objc::objc_super>();
@@ -2524,4 +2981,59 @@ pub fn autorelease(env: &mut Environment, object: id) -> id {
         return nil;
     }
     msg![env; object autorelease]
+}
+
+#[cfg(test)]
+mod unregistered_selector_tests {
+    // End-to-end regression test for issue #465 ("Unknown selector"
+    // crash): a host `msg!` send of a selector the app binary never
+    // referenced must degrade gracefully (warn + return 0) instead of
+    // panicking.
+    #[test]
+    fn msg_send_with_unregistered_selector_returns_nil() {
+        let _lock = crate::environment::ENVIRONMENT_TEST_LOCK.lock().unwrap();
+        let options = crate::options::Options {
+            headless: true,
+            popup_errors: false,
+            ..Default::default()
+        };
+        let icon = crate::image::Image::from_pixels(1, 1, vec![0; 4]);
+        let mut env =
+            crate::environment::Environment::new_without_app(options, icon).unwrap();
+        let env = &mut env;
+        assert!(env
+            .objc
+            .lookup_selector("fargoalNeverReferencedSelector")
+            .is_none());
+        let obj: crate::objc::id = crate::msg_class![env; NSObject new];
+        let result: crate::objc::id = crate::msg![env; obj fargoalNeverReferencedSelector];
+        assert_eq!(result, crate::objc::nil);
+    }
+}
+
+#[cfg(test)]
+mod fake_class_tests {
+    use super::fake_class_message_result;
+
+    #[test]
+    fn openfeint_reports_that_the_player_declined_it() {
+        assert_eq!(
+            fake_class_message_result("OpenFeint", true, "hasUserSetFeintAccess"),
+            Some(1)
+        );
+        // Everything else, including whether OpenFeint was approved, still
+        // behaves as if sent to nil.
+        assert_eq!(
+            fake_class_message_result("OpenFeint", true, "hasUserApprovedFeint"),
+            None
+        );
+        assert_eq!(
+            fake_class_message_result("OpenFeint", false, "hasUserSetFeintAccess"),
+            None
+        );
+        assert_eq!(
+            fake_class_message_result("FlurryAPI", true, "hasUserSetFeintAccess"),
+            None
+        );
+    }
 }

@@ -27,9 +27,7 @@ use super::ns_string::{from_rust_string, to_rust_string};
 use super::ns_value::NSNumberHostObject;
 use super::NSUInteger;
 use crate::mem::MutPtr;
-use crate::objc::{
-    autorelease, id, msg, msg_class, nil, objc_classes, ClassExports,
-};
+use crate::objc::{autorelease, id, msg, msg_class, nil, objc_classes, Class, ClassExports};
 use crate::Environment;
 
 pub type NSJSONReadingOptions = NSUInteger;
@@ -46,17 +44,38 @@ pub const CLASSES: ClassExports = objc_classes! {
 @implementation NSJSONSerialization: NSObject
 
 + (bool)isValidJSONObject:(id)obj {
+    // Diagnostic: if a game rejects a graph as "not a valid JSON object",
+    // this line tells us whether our validator was even consulted (the line
+    // appears and a rejection reason is logged below) or the game has a
+    // bundled JSON library of its own (the line never appears).
+    // log_once! takes only a literal, so use a static Once for formatting.
+    static VALIDATOR_CALLED: std::sync::Once = std::sync::Once::new();
+    VALIDATOR_CALLED.call_once(|| {
+        if obj != nil {
+            let class: Class = msg![env; obj class];
+            log!(
+                "NSJSONSerialization: +isValidJSONObject: called (root class {:?}) [this log will only be shown once]",
+                env.objc.get_class_name(class)
+            );
+        } else {
+            log!(
+                "NSJSONSerialization: +isValidJSONObject: called (nil root) [this log will only be shown once]"
+            );
+        }
+    });
     is_valid_json_object_root(env, obj)
 }
 
 + (id)dataWithJSONObject:(id)obj
                  options:(NSJSONWritingOptions)opt
                    error:(MutPtr<id>)error { // NSError **
-    if !error.is_null() {
-        env.mem.write(error, nil);
-    }
+    // `*error` is only written on failure: callers may pass an uninitialized
+    // pointer.
     if !is_valid_json_object_root(env, obj) {
         log!("NSJSONSerialization: top-level object is not a valid JSON object");
+        if !error.is_null() {
+            env.mem.write(error, nil);
+        }
         return nil;
     }
     let pretty = (opt & NSJSONWritingPrettyPrinted) != 0;
@@ -74,9 +93,21 @@ pub const CLASSES: ClassExports = objc_classes! {
 + (id)JSONObjectWithData:(id)data // NSData *
                  options:(NSJSONReadingOptions)opt
                    error:(MutPtr<id>)error { // NSError **
-    if !error.is_null() {
+    let result = json_object_with_data(env, data, opt);
+    // `*error` is only written on failure: callers may pass an uninitialized
+    // pointer.
+    if result == nil && !error.is_null() {
         env.mem.write(error, nil);
     }
+    result
+}
+
+@end
+
+};
+
+/// Returns `nil` on failure.
+fn json_object_with_data(env: &mut Environment, data: id, opt: NSJSONReadingOptions) -> id {
     if data == nil {
         return nil;
     }
@@ -106,8 +137,8 @@ pub const CLASSES: ClassExports = objc_classes! {
     if !allow_fragments {
         let arr_class = env.objc.get_known_class("NSArray", &mut env.mem);
         let dict_class = env.objc.get_known_class("NSDictionary", &mut env.mem);
-        let is_container: bool = msg![env; result isKindOfClass:arr_class]
-            || msg![env; result isKindOfClass:dict_class];
+        let is_container: bool =
+            msg![env; result isKindOfClass:arr_class] || msg![env; result isKindOfClass:dict_class];
         if !is_container {
             log!("NSJSONSerialization: top-level value is not an array or dictionary");
             return nil;
@@ -116,12 +147,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     autorelease(env, result)
 }
 
-@end
-
-};
-
 fn is_valid_json_object_root(env: &mut Environment, obj: id) -> bool {
     if obj == nil {
+        log!("NSJSONSerialization: root object is nil (not JSON-serializable)");
         return false;
     }
     let ns_array_class = env.objc.get_known_class("NSArray", &mut env.mem);
@@ -136,6 +164,7 @@ fn is_valid_json_object_root(env: &mut Environment, obj: id) -> bool {
 
 fn is_valid_json_subtree(env: &mut Environment, obj: id) -> bool {
     if obj == nil {
+        log!("NSJSONSerialization: graph contains nil (not JSON-serializable)");
         return false;
     }
     let ns_array_class = env.objc.get_known_class("NSArray", &mut env.mem);
@@ -163,6 +192,11 @@ fn is_valid_json_subtree(env: &mut Environment, obj: id) -> bool {
         let pairs = collect_dictionary_pairs(env, obj);
         for (k, v) in pairs {
             if !msg![env; k isKindOfClass:ns_string_class] {
+                let key_class: Class = msg![env; k class];
+                log!(
+                    "NSJSONSerialization: dictionary key of class {:?} is not JSON-serializable",
+                    env.objc.get_class_name(key_class)
+                );
                 return false;
             }
             if !is_valid_json_subtree(env, v) {
@@ -171,6 +205,15 @@ fn is_valid_json_subtree(env: &mut Environment, obj: id) -> bool {
         }
         return true;
     }
+    // Not a JSON-serializable object. Report the class so a game's own
+    // "not a valid JSON object" complaint can be attributed to our
+    // validator (if this line appears in the log) or to their own check
+    // (if it does not).
+    let class: Class = msg![env; obj class];
+    log!(
+        "NSJSONSerialization: object of class {:?} is not JSON-serializable",
+        env.objc.get_class_name(class)
+    );
     false
 }
 
@@ -185,7 +228,7 @@ fn collect_dictionary_pairs(env: &mut Environment, dict: id) -> Vec<(id, id)> {
     out
 }
 
-fn encode_value(env: &mut Environment, obj: id, out: &mut String, pretty: bool, depth: usize) {
+pub(crate) fn encode_value(env: &mut Environment, obj: id, out: &mut String, pretty: bool, depth: usize) {
     if obj == nil {
         out.push_str("null");
         return;
@@ -403,11 +446,19 @@ impl<'a> JsonParser<'a> {
             self.pos += lit.len();
             Ok(())
         } else {
-            Err(format!("expected literal {:?} at offset {}", std::str::from_utf8(lit).unwrap_or("?"), self.pos))
+            Err(format!(
+                "expected literal {:?} at offset {}",
+                std::str::from_utf8(lit).unwrap_or("?"),
+                self.pos
+            ))
         }
     }
 
-    fn parse_value(&mut self, env: &mut Environment, opt: NSJSONReadingOptions) -> Result<id, String> {
+    fn parse_value(
+        &mut self,
+        env: &mut Environment,
+        opt: NSJSONReadingOptions,
+    ) -> Result<id, String> {
         self.skip_ws();
         let c = self.peek().ok_or_else(|| "unexpected EOF".to_string())?;
         match c {
@@ -430,11 +481,18 @@ impl<'a> JsonParser<'a> {
                 Ok(msg_class![env; NSNull null])
             }
             b'-' | b'0'..=b'9' => self.parse_number(env),
-            other => Err(format!("unexpected byte 0x{:02x} at offset {}", other, self.pos)),
+            other => Err(format!(
+                "unexpected byte 0x{:02x} at offset {}",
+                other, self.pos
+            )),
         }
     }
 
-    fn parse_object(&mut self, env: &mut Environment, opt: NSJSONReadingOptions) -> Result<id, String> {
+    fn parse_object(
+        &mut self,
+        env: &mut Environment,
+        opt: NSJSONReadingOptions,
+    ) -> Result<id, String> {
         self.bump(); // '{'
         let mutable = (opt & NSJSONReadingMutableContainers) != 0;
         let dict: id = if mutable {
@@ -486,7 +544,11 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_array(&mut self, env: &mut Environment, opt: NSJSONReadingOptions) -> Result<id, String> {
+    fn parse_array(
+        &mut self,
+        env: &mut Environment,
+        opt: NSJSONReadingOptions,
+    ) -> Result<id, String> {
         self.bump(); // '['
         let mutable = (opt & NSJSONReadingMutableContainers) != 0;
         let arr: id = msg_class![env; NSMutableArray array];
@@ -525,7 +587,10 @@ impl<'a> JsonParser<'a> {
 
     fn parse_string(&mut self) -> Result<String, String> {
         if self.bump() != Some(b'"') {
-            return Err(format!("expected '\"' at offset {}", self.pos.saturating_sub(1)));
+            return Err(format!(
+                "expected '\"' at offset {}",
+                self.pos.saturating_sub(1)
+            ));
         }
         let mut out = String::new();
         loop {
@@ -584,7 +649,10 @@ impl<'a> JsonParser<'a> {
                         let start = self.pos - 1;
                         let s = std::str::from_utf8(&self.bytes[start..])
                             .map_err(|_| "invalid UTF-8 in string".to_string())?;
-                        let ch = s.chars().next().ok_or_else(|| "invalid UTF-8".to_string())?;
+                        let ch = s
+                            .chars()
+                            .next()
+                            .ok_or_else(|| "invalid UTF-8".to_string())?;
                         out.push(ch);
                         self.pos = start + ch.len_utf8();
                     }

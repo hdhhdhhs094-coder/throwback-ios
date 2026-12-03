@@ -30,15 +30,22 @@
 //!   `channels()` accessors), replacing 0.5's `SignalSpec`.
 
 use std::io::Cursor;
-use symphonia::core::codecs::audio::{AudioDecoderOptions, CODEC_ID_NULL_AUDIO};
+use symphonia::core::audio::{Channels, Position};
+use symphonia::core::codecs::audio::well_known::{CODEC_ID_AAC, CODEC_ID_MP3};
+use symphonia::core::codecs::audio::{
+    AudioCodecParameters, AudioDecoder, AudioDecoderOptions, CODEC_ID_NULL_AUDIO,
+};
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
+use symphonia::core::packet::PacketRef;
+use symphonia::core::units::{Duration, Timestamp};
 
 /// PCM data decoded from a miscellaneous format file.
+#[derive(Clone)]
 pub struct SymphoniaDecodedToPcm {
     /// 16-bit little-endian PCM samples, grouped in frames (one sample per
     /// channel in each frame).
@@ -94,15 +101,14 @@ pub fn decode_symphonia_to_pcm(file: Cursor<Vec<u8>>) -> Result<SymphoniaDecoded
 
     // Create the decoder via `get_codecs().make_audio_decoder(...)`.
     let dec_opts = AudioDecoderOptions::default();
-    let mut decoder = match symphonia::default::get_codecs()
-        .make_audio_decoder(&audio_params, &dec_opts)
-    {
-        Ok(d) => d,
-        Err(e) => {
-            log!("Symphonia failed to create decoder: {:?}", e);
-            return Err(());
-        }
-    };
+    let mut decoder =
+        match symphonia::default::get_codecs().make_audio_decoder(&audio_params, &dec_opts) {
+            Ok(d) => d,
+            Err(e) => {
+                log!("Symphonia failed to create decoder: {:?}", e);
+                return Err(());
+            }
+        };
 
     let mut out_pcm = Vec::<u8>::new();
     // Reused scratch buffer for the interleaved bytes of each decoded packet.
@@ -129,31 +135,49 @@ pub fn decode_symphonia_to_pcm(file: Cursor<Vec<u8>>) -> Result<SymphoniaDecoded
             continue;
         }
 
-        let decoded = match decoder.decode(&packet) {
-            Ok(buf) => buf,
-            Err(SymphoniaError::DecodeError(e)) => {
+        // Symphonia has had panics on unusual-but-valid AAC streams (e.g. an
+        // out-of-bounds scalefactor band index in its section-data parser).
+        // Catch any such panic so a malformed file can't take down the whole
+        // emulator: the packet is dropped and decoding continues.
+        let decode_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            decoder.decode(&packet).map(|decoded| {
+                // Remember the signal spec from the first successfully decoded
+                // packet, then convert this packet's samples to interleaved
+                // little-endian i16 bytes. Everything must happen inside the
+                // closure because the decoded buffer borrows the decoder.
+                let spec = decoded.spec();
+                let spec_pair = (spec.rate(), spec.channels().count());
+                decoded.copy_bytes_to_vec_interleaved_as::<i16>(&mut packet_bytes);
+                spec_pair
+            })
+        }));
+
+        let (rate, channels) = match decode_result {
+            Ok(Ok(pair)) => {
+                out_pcm.extend_from_slice(&packet_bytes);
+                pair
+            }
+            Ok(Err(SymphoniaError::DecodeError(e))) => {
                 // Corrupt frame — skip it and keep going.
                 log!("Symphonia decode error (recoverable): {:?}", e);
                 continue;
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 log!("Symphonia fatal decode error: {:?}", e);
+                break;
+            }
+            Err(_) => {
+                // The decoder's internal state can't be trusted after a panic,
+                // so there's no point in trying to decode further packets.
+                log!("Symphonia decoder panicked (skipping rest of stream)");
                 break;
             }
         };
 
-        // Remember the signal spec from the first successfully decoded packet.
-        let spec = decoded.spec();
         if out_rate.is_none() {
-            out_rate = Some(spec.rate());
-            out_channels = Some(spec.channels().count());
+            out_rate = Some(rate);
+            out_channels = Some(channels);
         }
-
-        // Convert this packet's samples to interleaved little-endian i16 bytes
-        // and append them to the output. `copy_bytes_to_vec_interleaved_as`
-        // resizes its destination, so we use a scratch buffer per packet.
-        decoded.copy_bytes_to_vec_interleaved_as::<i16>(&mut packet_bytes);
-        out_pcm.extend_from_slice(&packet_bytes);
     }
 
     let (sample_rate, channels) = match (out_rate, out_channels) {
@@ -174,4 +198,86 @@ pub fn decode_symphonia_to_pcm(file: Cursor<Vec<u8>>) -> Result<SymphoniaDecoded
         sample_rate,
         channels: channels.try_into().unwrap(),
     })
+}
+
+/// MP3 or AAC decoder fed one frame at a time, keeping its state between
+/// frames.
+///
+/// Layer III frames borrow bits from the frames before them (the "bit
+/// reservoir"), and AAC frames overlap-add with the previous frame's MDCT
+/// output, so a stream that arrives a frame or two at a time, like the packets
+/// an app enqueues on an `AudioQueue`, can't be decoded by starting afresh for
+/// each chunk.
+pub struct FrameDecoder {
+    decoder: Box<dyn AudioDecoder>,
+    packet_bytes: Vec<u8>,
+}
+
+impl FrameDecoder {
+    pub fn new_mp3() -> Option<Self> {
+        let mut params = AudioCodecParameters::new();
+        params.for_codec(CODEC_ID_MP3);
+        Self::with_params(&params, "MP3")
+    }
+
+    /// AAC-LC decoder for raw access units (no ADTS header) of a stream with
+    /// the given sample rate and channel count.
+    pub fn new_aac(sample_rate: u32, channels: u32) -> Option<Self> {
+        let channels = match channels {
+            1 => Position::FRONT_CENTER,
+            2 => Position::FRONT_LEFT | Position::FRONT_RIGHT,
+            _ => {
+                log!("AAC: unsupported channel count {}", channels);
+                return None;
+            }
+        };
+        let mut params = AudioCodecParameters::new();
+        params
+            .for_codec(CODEC_ID_AAC)
+            .with_sample_rate(sample_rate)
+            .with_channels(Channels::Positioned(channels));
+        Self::with_params(&params, "AAC")
+    }
+
+    fn with_params(params: &AudioCodecParameters, name: &str) -> Option<Self> {
+        let decoder = symphonia::default::get_codecs()
+            .make_audio_decoder(params, &AudioDecoderOptions::default())
+            .map_err(|e| log!("Symphonia failed to create {} decoder: {:?}", name, e))
+            .ok()?;
+        Some(FrameDecoder {
+            decoder,
+            packet_bytes: Vec::new(),
+        })
+    }
+
+    /// Decodes a single frame (an MPEG audio frame with its header, or a raw
+    /// AAC access unit) to 16-bit little-endian interleaved PCM. Returns the
+    /// PCM with its sample rate and channel count, or [None] if the frame
+    /// couldn't be decoded, which is normal for the first frames after a
+    /// discontinuity.
+    pub fn decode_frame(&mut self, frame: &[u8]) -> Option<(&[u8], u32, u32)> {
+        let packet = PacketRef::new(0, Timestamp::new(0), Duration::new(0), frame);
+        let decoder = &mut self.decoder;
+        let packet_bytes = &mut self.packet_bytes;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            decoder.decode_ref(&packet).map(|decoded| {
+                let spec = decoded.spec();
+                let spec_pair = (spec.rate(), spec.channels().count());
+                decoded.copy_bytes_to_vec_interleaved_as::<i16>(packet_bytes);
+                spec_pair
+            })
+        }));
+        match result {
+            Ok(Ok((rate, channels))) => Some((&self.packet_bytes, rate, channels as u32)),
+            Ok(Err(e)) => {
+                log_dbg!("Audio frame could not be decoded: {:?}", e);
+                None
+            }
+            Err(_) => {
+                log!("Symphonia frame decoder panicked; resetting it");
+                self.decoder.reset();
+                None
+            }
+        }
+    }
 }

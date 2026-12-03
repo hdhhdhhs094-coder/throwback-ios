@@ -10,6 +10,7 @@ use super::{
     _nib_archive_decoder, ns_keyed_unarchiver, NSComparisonResult, NSOrderedSame, NSRange,
     NSUInteger,
 };
+use crate::frameworks::core_animation::ca_transform3d::CATransform3D;
 use crate::frameworks::core_foundation::cf_number::{
     kCFNumberCFIndexType,
     kCFNumberCGFloatType,
@@ -29,9 +30,9 @@ use crate::frameworks::core_foundation::cf_number::{
     kCFNumberShortType,
     CFNumberType,
 };
-use crate::frameworks::core_animation::ca_transform3d::CATransform3D;
-use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
+use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::NSInteger;
+use crate::frameworks::gl_kit::{GLKMatrix4, GLKVector2, GLKVector3, GLKVector4};
 use crate::mem::{ConstPtr, ConstVoidPtr, MutVoidPtr};
 use crate::objc::{
     autorelease, id, msg, msg_class, nil, objc_classes, release, retain, Class, ClassExports,
@@ -39,6 +40,14 @@ use crate::objc::{
 };
 use crate::Environment;
 use std::cmp::Ordering;
+use std::collections::HashMap;
+
+/// Per-process cache for `-objCType` strings, so repeated calls return a
+/// stable pointer (some engines compare the pointers instead of the text).
+#[derive(Default)]
+pub struct State {
+    encodings: HashMap<&'static str, ConstPtr<u8>>,
+}
 
 #[derive(Debug)]
 pub(super) enum NSValueHostObject {
@@ -47,6 +56,7 @@ pub(super) enum NSValueHostObject {
     CGRect(CGRect),
     NSRange(NSRange),
     CATransform3D(CATransform3D),
+    RawStruct { encoding: String, bytes: Vec<u8> },
 }
 impl Default for NSValueHostObject {
     // Phantom-fallback value; an empty `NSRange` is the closest "no info"
@@ -137,17 +147,255 @@ impl NSNumberHostObject {
     impl_AsValue!(as_i128, i128);
 }
 
+/// Decode a scalar value described by a single-character ObjC type encoding.
+/// Mirrors the mapping used by NSNumber's `-initWithBytes:objCType:`.
+fn decode_scalar_number(
+    env: &Environment,
+    value: ConstVoidPtr,
+    type_ptr: ConstVoidPtr,
+) -> Option<NSNumberHostObject> {
+    let type_byte = env.mem.read(type_ptr.cast::<u8>());
+    Some(match type_byte {
+        b'i' | b'l' => NSNumberHostObject::Int(env.mem.read(value.cast::<i32>())),
+        b'I' | b'L' => NSNumberHostObject::UnsignedInt(env.mem.read(value.cast::<u32>())),
+        b'q' => NSNumberHostObject::LongLong(env.mem.read(value.cast::<i64>())),
+        b'Q' => NSNumberHostObject::UnsignedLongLong(env.mem.read(value.cast::<u64>())),
+        b'f' => NSNumberHostObject::Float(env.mem.read(value.cast::<f32>())),
+        b'd' => NSNumberHostObject::Double(env.mem.read(value.cast::<f64>())),
+        b's' => NSNumberHostObject::Short(env.mem.read(value.cast::<i16>())),
+        b'S' => NSNumberHostObject::UnsignedShort(env.mem.read(value.cast::<u16>())),
+        b'c' | b'C' | b'B' => NSNumberHostObject::Char(env.mem.read(value.cast::<i8>())),
+        _ => return None,
+    })
+}
+
+fn glk_raw_struct_size(encoding: &str) -> Option<usize> {
+    if encoding.contains("_GLKMatrix4=") {
+        Some(64)
+    } else if encoding.contains("_GLKVector4=") {
+        Some(16)
+    } else if encoding.contains("_GLKVector3=") {
+        Some(12)
+    } else if encoding.contains("_GLKVector2=") {
+        Some(8)
+    } else {
+        None
+    }
+}
+
+/// Decode a struct type encoding such as `{CGPoint=ff}` into a value for
+/// an `NSValueHostObject`. Returns `None` for types we don't model.
+fn new_glk_raw_value<T>(env: &mut Environment, class: Class, encoding: &str, value: T) -> id {
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&value as *const T).cast::<u8>(),
+            std::mem::size_of::<T>(),
+        )
+    }
+    .to_vec();
+    let host_object = Box::new(NSValueHostObject::RawStruct {
+        encoding: encoding.to_owned(),
+        bytes,
+    });
+    let new = env.objc.alloc_object(class, host_object, &mut env.mem);
+    autorelease(env, new)
+}
+
+fn decode_struct_value(
+    env: &Environment,
+    value: ConstVoidPtr,
+    type_ptr: ConstVoidPtr,
+) -> Option<NSValueHostObject> {
+    let enc = env.mem.cstr_at(type_ptr.cast::<u8>());
+    let enc = std::str::from_utf8(enc).ok()?;
+    // More specific encodings must be tested first, since `{CGRect=...}`
+    // also contains the substring "CGPoint".
+    if enc.contains("CATransform3D") {
+        let transform: CATransform3D = env.mem.read(value.cast::<CATransform3D>());
+        Some(NSValueHostObject::CATransform3D(transform))
+    } else if enc.contains("CGRect") {
+        let rect: CGRect = env.mem.read(value.cast::<CGRect>());
+        Some(NSValueHostObject::CGRect(rect))
+    } else if enc.contains("CGPoint") {
+        let point: CGPoint = env.mem.read(value.cast::<CGPoint>());
+        Some(NSValueHostObject::CGPoint(point))
+    } else if enc.contains("CGSize") {
+        let size: CGSize = env.mem.read(value.cast::<CGSize>());
+        Some(NSValueHostObject::CGSize(size))
+    } else if enc.contains("NSRange") {
+        let range: NSRange = env.mem.read(value.cast::<NSRange>());
+        Some(NSValueHostObject::NSRange(range))
+    } else if let Some(size) = glk_raw_struct_size(enc) {
+        let bytes = env.mem.get_bytes_fallible(value, size as u32)?.to_vec();
+        Some(NSValueHostObject::RawStruct {
+            encoding: enc.to_owned(),
+            bytes,
+        })
+    } else if let Some(size) = generic_struct_size(enc) {
+        // Generic fallback for any other struct/union/array type (e.g. a
+        // game's own `{_CCPositionType=CCC}`). Store the raw bytes so the
+        // value round-trips exactly through `-getValue:`, matching the real
+        // runtime instead of silently corrupting it to "pointer bits".
+        let bytes = env.mem.get_bytes_fallible(value, size as u32)?.to_vec();
+        Some(NSValueHostObject::RawStruct {
+            encoding: enc.to_owned(),
+            bytes,
+        })
+    } else {
+        None
+    }
+}
+
+/// Size (in bytes) of a struct/union/array Objective-C `@encode` string under
+/// the 32-bit armv7 iOS ABI, or `None` for scalar/unsupported encodings.
+///
+/// This backs the generic `NSValue` struct fallback: the real runtime copies
+/// `sizeof(T)` bytes for `+valueWithBytes:objCType:`, so games that box their
+/// own small structs (Drive Ahead's `{_CCPositionType=CCC}` /
+/// `{_CCSizeType=CC}`) get a byte-exact round-trip instead of corrupted
+/// "pointer bits" that later get dereferenced as objects/functions.
+fn generic_struct_size(enc: &str) -> Option<usize> {
+    let bytes = enc.as_bytes();
+    if !matches!(bytes.first(), Some(b'{') | Some(b'(') | Some(b'[')) {
+        return None;
+    }
+    let mut pos = 0usize;
+    let (_align, size) = objc_type_align_size(bytes, &mut pos)?;
+    if (1..=4096).contains(&size) {
+        Some(size)
+    } else {
+        None
+    }
+}
+
+/// Parse one Objective-C type encoding starting at `*pos`, returning its
+/// `(alignment, size)` under the 32-bit armv7 ABI and advancing `*pos` past
+/// it. Returns `None` on an encoding this parser does not understand.
+fn objc_type_align_size(bytes: &[u8], pos: &mut usize) -> Option<(usize, usize)> {
+    // Skip leading type qualifiers (const/in/out/inout/bycopy/byref/oneway).
+    while let Some(&c) = bytes.get(*pos) {
+        if matches!(c, b'r' | b'n' | b'N' | b'o' | b'O' | b'R' | b'V') {
+            *pos += 1;
+        } else {
+            break;
+        }
+    }
+    let c = *bytes.get(*pos)?;
+    *pos += 1;
+    let simple = |align: usize| Some((align, align));
+    match c {
+        b'c' | b'C' | b'B' => simple(1),
+        b's' | b'S' => simple(2),
+        b'i' | b'I' | b'l' | b'L' | b'f' => simple(4),
+        b'q' | b'Q' | b'd' => simple(8),
+        // All pointers are 4 bytes on armv7.
+        b'*' | b'#' | b':' => simple(4),
+        b'@' => {
+            // May be followed by a quoted class/protocol name: @"NSString".
+            if bytes.get(*pos) == Some(&b'"') {
+                *pos += 1;
+                while let Some(&q) = bytes.get(*pos) {
+                    *pos += 1;
+                    if q == b'"' {
+                        break;
+                    }
+                }
+            }
+            simple(4)
+        }
+        b'^' => {
+            // Pointer to some type: consume the pointee encoding, pointer is
+            // still 4 bytes.
+            let _ = objc_type_align_size(bytes, pos)?;
+            simple(4)
+        }
+        b'[' => {
+            // Array: [<count><element>] .
+            let mut count = 0usize;
+            while let Some(&d) = bytes.get(*pos) {
+                if d.is_ascii_digit() {
+                    count = count.checked_mul(10)?.checked_add((d - b'0') as usize)?;
+                    *pos += 1;
+                } else {
+                    break;
+                }
+            }
+            let (elem_align, elem_size) = objc_type_align_size(bytes, pos)?;
+            if bytes.get(*pos) == Some(&b']') {
+                *pos += 1;
+            }
+            Some((elem_align, elem_size.checked_mul(count)?))
+        }
+        b'{' | b'(' => {
+            let closer = if c == b'{' { b'}' } else { b')' };
+            // Skip the struct/union tag up to '=' (or the closer for an
+            // opaque forward-declared struct like `{Foo}`).
+            while let Some(&t) = bytes.get(*pos) {
+                if t == b'=' {
+                    *pos += 1;
+                    break;
+                }
+                if t == closer {
+                    // Opaque: unknown layout.
+                    return None;
+                }
+                *pos += 1;
+            }
+            let mut max_align = 1usize;
+            let mut total = 0usize;
+            let is_union = c == b'(';
+            while let Some(&t) = bytes.get(*pos) {
+                if t == closer {
+                    *pos += 1;
+                    break;
+                }
+                // Skip quoted field names: {CGPoint="x"f"y"f}.
+                if t == b'"' {
+                    *pos += 1;
+                    while let Some(&q) = bytes.get(*pos) {
+                        *pos += 1;
+                        if q == b'"' {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                let (f_align, f_size) = objc_type_align_size(bytes, pos)?;
+                max_align = max_align.max(f_align);
+                if is_union {
+                    total = total.max(f_size);
+                } else {
+                    // Align this field's offset up to its alignment.
+                    if f_align > 0 {
+                        total = total.div_ceil(f_align) * f_align;
+                    }
+                    total = total.checked_add(f_size)?;
+                }
+            }
+            // Pad the struct size up to its own alignment.
+            if max_align > 0 {
+                total = total.div_ceil(max_align) * max_align;
+            }
+            Some((max_align, total))
+        }
+        _ => None,
+    }
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
 
-// NSValue is an abstract class.
-// None of the things it should provide are
-// implemented here yet (TODO).
+// NSValue is an abstract class. Besides the struct-specific accessors
+// below it provides generic `objCType`, `getValue:` and the bytes-based
+// constructors for the struct kinds we model; scalar-typed values are
+// bridged to NSNumber.
 @implementation NSValue: NSObject
 
 + (id)valueWithPointer:(ConstVoidPtr)ptr {
-    // TODO: implement with `value:withObjCType:` instead
+    // Deliberately stored as an NSNumber holding the raw pointer bits:
+    // that round-trips losslessly through -pointerValue, which is all
+    // apps can rely on for a pointer-sized value anyway.
     msg_class![env; NSNumber numberWithUnsignedInt:(ptr.to_bits())]
 }
 
@@ -187,15 +435,58 @@ pub const CLASSES: ClassExports = objc_classes! {
     autorelease(env, new)
 }
 
++ (id)valueWithGLKMatrix4:(GLKMatrix4)value {
+    new_glk_raw_value(env, this, "(_GLKMatrix4={?=ffffffffffffffff}[16f])", value)
+}
+
++ (id)valueWithGLKVector2:(GLKVector2)value {
+    new_glk_raw_value(env, this, "(_GLKVector2={?=ff}{?=ff}[2f])", value)
+}
+
++ (id)valueWithGLKVector3:(GLKVector3)value {
+    new_glk_raw_value(env, this, "(_GLKVector3={?=fff}{?=fff}{?=fff}[3f])", value)
+}
+
++ (id)valueWithGLKVector4:(GLKVector4)value {
+    new_glk_raw_value(env, this, "(_GLKVector4={?=ffff}{?=ffff}{?=ffff}[4f])", value)
+}
+
 + (id)valueWithNonretainedObject:(id)object {
     // Store the pointer bits as an unsigned int.
     msg_class![env; NSNumber numberWithUnsignedInt:(object.to_bits())]
 }
 
+// Older Foundation binaries use this private spelling for the same raw-bytes
+// constructor as `+valueWithBytes:objCType:`.  Keep it as a forwarding alias
+// so the wrapped scalar/struct preserves its type rather than becoming nil.
++ (id)value:(ConstVoidPtr)value withObjCType:(ConstVoidPtr)type_ptr {
+    msg![env; this valueWithBytes:value objCType:type_ptr]
+}
+
 + (id)valueWithBytes:(ConstVoidPtr)value objCType:(ConstVoidPtr)_type {
-    // Store as a pointer/uint — we don't model arbitrary ObjC types.
-    let bits = value.to_bits();
-    msg_class![env; NSNumber numberWithUnsignedInt:bits]
+    // Decode the common struct encodings into proper NSValue host objects
+    // (keyed unarchiving routes struct values through here). Scalars are
+    // bridged to NSNumber; unknown types fall back to storing the raw
+    // pointer bits, matching the old behaviour.
+    if let Some(host_object) = decode_struct_value(env, value, _type) {
+        let nsvalue_class = env.objc.get_known_class("NSValue", &mut env.mem);
+        let new = env
+            .objc
+            .alloc_object(nsvalue_class, Box::new(host_object), &mut env.mem);
+        autorelease(env, new)
+    } else if let Some(number) = decode_scalar_number(env, value, _type) {
+        let new: id = msg_class![env; NSNumber alloc];
+        *env.objc.borrow_mut(new) = number;
+        autorelease(env, new)
+    } else {
+        log!(
+            "Warning: +[NSValue valueWithBytes:objCType:] unsupported type \
+             {:?}; storing the pointer bits.",
+            env.mem.cstr_at(_type.cast::<u8>())
+        );
+        let bits = value.to_bits();
+        msg_class![env; NSNumber numberWithUnsignedInt:bits]
+    }
 }
 
 // MARK: - Additional NSValue accessors
@@ -238,6 +529,16 @@ pub const CLASSES: ClassExports = objc_classes! {
         (NSValueHostObject::CATransform3D(a), NSValueHostObject::CATransform3D(b)) => {
             a.equal_to(*b)
         }
+        (
+            NSValueHostObject::RawStruct {
+                encoding: a_encoding,
+                bytes: a_bytes,
+            },
+            NSValueHostObject::RawStruct {
+                encoding: b_encoding,
+                bytes: b_bytes,
+            },
+        ) => a_encoding == b_encoding && a_bytes == b_bytes,
         _ => false,
     }
 }
@@ -279,6 +580,9 @@ pub const CLASSES: ClassExports = objc_classes! {
                 m31, m32, m33, m34,
                 m41, m42, m43, m44,
             )
+        }
+        NSValueHostObject::RawStruct { encoding, bytes } => {
+            format!("NSValue: {} ({} bytes)", encoding, bytes.len())
         }
     };
     let ns = from_rust_string(env, s);
@@ -366,6 +670,99 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 }
 
+// Generic `-objCType` for struct-valued NSValues. NSNumber overrides this
+// for scalar values, so this only runs for the struct kinds we model.
+// Apple returns strings such as `{CGPoint=ff}` from `@encode(CGPoint)`.
+- (ConstVoidPtr)objCType {
+    let enc = match env.objc.borrow::<NSValueHostObject>(this) {
+        NSValueHostObject::CGPoint(_) => b"{CGPoint=ff}".to_vec(),
+        NSValueHostObject::CGSize(_) => b"{CGSize=ff}".to_vec(),
+        NSValueHostObject::CGRect(_) => b"{CGRect={CGPoint=ff}{CGSize=ff}}".to_vec(),
+        NSValueHostObject::NSRange(_) => b"{NSRange=II}".to_vec(),
+        NSValueHostObject::CATransform3D(_) => b"{CATransform3D=ffffffffffffffff}".to_vec(),
+        NSValueHostObject::RawStruct { encoding, .. } => encoding.as_bytes().to_vec(),
+    };
+    env.mem.alloc_and_write_cstr(&enc).cast_void().cast_const()
+}
+
+// Generic `-getValue:` for struct-valued NSValues; writes the raw struct
+// bytes into a caller-provided buffer. NSNumber overrides this for
+// scalar values.
+- (())getValue:(MutVoidPtr)buffer {
+    match env.objc.borrow::<NSValueHostObject>(this) {
+        NSValueHostObject::CGPoint(_) => {
+            let value = env.objc.borrow::<NSValueHostObject>(this);
+            if let NSValueHostObject::CGPoint(p) = value {
+                env.mem.write(buffer.cast::<CGPoint>(), *p);
+            }
+        }
+        NSValueHostObject::CGSize(_) => {
+            let value = env.objc.borrow::<NSValueHostObject>(this);
+            if let NSValueHostObject::CGSize(s) = value {
+                env.mem.write(buffer.cast::<CGSize>(), *s);
+            }
+        }
+        NSValueHostObject::CGRect(_) => {
+            let value = env.objc.borrow::<NSValueHostObject>(this);
+            if let NSValueHostObject::CGRect(r) = value {
+                env.mem.write(buffer.cast::<CGRect>(), *r);
+            }
+        }
+        NSValueHostObject::NSRange(_) => {
+            // NSRange is packed, so copy its fields out individually.
+            let value = env.objc.borrow::<NSValueHostObject>(this);
+            if let NSValueHostObject::NSRange(r) = value {
+                let (location, length) = (r.location, r.length);
+                env.mem.write(buffer.cast::<NSUInteger>(), location);
+                env.mem.write(buffer.cast::<NSUInteger>() + 1u32, length);
+            }
+        }
+        NSValueHostObject::CATransform3D(_) => {
+            let value = env.objc.borrow::<NSValueHostObject>(this);
+            if let NSValueHostObject::CATransform3D(t) = value {
+                env.mem.write(buffer.cast::<CATransform3D>(), *t);
+            }
+        }
+        NSValueHostObject::RawStruct { bytes, .. } => {
+            if let Some(destination) = env
+                .mem
+                .get_bytes_fallible_mut(buffer.cast_const(), bytes.len() as u32)
+            {
+                destination.copy_from_slice(bytes);
+            }
+        }
+    }
+}
+
+// `-initWithBytes:objCType:` for struct values. NSValue's own +alloc does
+// not create a struct host object, so (like -initWithCoder: on NSNumber)
+// we release the receiver and return a freshly built value instead.
+- (id)initWithBytes:(ConstVoidPtr)value objCType:(ConstVoidPtr)_type {
+    if let Some(host_object) = decode_struct_value(env, value, _type) {
+        let nsvalue_class = env.objc.get_known_class("NSValue", &mut env.mem);
+        let new = env
+            .objc
+            .alloc_object(nsvalue_class, Box::new(host_object), &mut env.mem);
+        release(env, this);
+        new
+    } else if let Some(number) = decode_scalar_number(env, value, _type) {
+        let new: id = msg_class![env; NSNumber alloc];
+        *env.objc.borrow_mut(new) = number;
+        release(env, this);
+        new
+    } else {
+        log!(
+            "Warning: -[NSValue initWithBytes:objCType:] unsupported type \
+             {:?}; storing the pointer bits.",
+            env.mem.cstr_at(_type.cast::<u8>())
+        );
+        let bits = value.to_bits();
+        let new: id = msg_class![env; NSNumber numberWithUnsignedInt:bits];
+        release(env, this);
+        new
+    }
+}
+
 // NSCopying implementation
 - (id)copyWithZone:(NSZonePtr)_zone {
     retain(env, this)
@@ -373,9 +770,18 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (MutVoidPtr)pointerValue {
     let class: Class = msg![env; this class];
-    assert!(class == env.objc.get_known_class("NSNumber", &mut env.mem));
-    // According to the docs, `If the value object was not created to hold
-    // a pointer-sized data item, the result is undefined.`
+    let nsnumber_class = env.objc.get_known_class("NSNumber", &mut env.mem);
+    if class != nsnumber_class {
+        // Per the docs the result is undefined when the value was not
+        // created to hold a pointer-sized data item; return NULL instead
+        // of asserting so a struct-valued NSValue can't crash the guest.
+        log!(
+            "Warning: -[NSValue pointerValue] called on non-number {:?}; \
+             returning NULL.",
+            this
+        );
+        return MutVoidPtr::from_bits(0);
+    }
     let val = msg![env; this unsignedIntValue];
     MutVoidPtr::from_bits(val)
 }
@@ -502,6 +908,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 + (id)numberWithUnsignedLong:(u32)value {
     msg_class![env; NSNumber numberWithUnsignedInt:value]
+}
+
++ (id)numberWithCGFloat:(CGFloat)value {
+    let new: id = msg![env; this alloc];
+    let new: id = msg![env; new initWithFloat:value];
+    autorelease(env, new)
 }
 
 // MARK: - Additional NSNumber inits
@@ -814,6 +1226,25 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow::<NSNumberHostObject>(this).as_int()
 }
 
+- (ConstPtr<u8>)objCType {
+    use NSNumberHostObject::*;
+    let encoding = match env.objc.borrow::<NSNumberHostObject>(this) {
+        Bool(_) | Char(_) => "c",
+        UnsignedLongLong(_) => "Q",
+        UnsignedInt(_) => "I",
+        Int(_) => "i",
+        LongLong(_) => "q",
+        Float(_) => "f",
+        Double(_) => "d",
+        Short(_) => "s",
+        UnsignedShort(_) => "S",
+    };
+    let encodings = &mut env.framework_state.foundation.ns_value.encodings;
+    *encodings
+        .entry(encoding)
+        .or_insert_with(|| env.mem.alloc_and_write_cstr(encoding.as_bytes()).cast_const())
+}
+
 - (f32)floatValue {
     env.objc.borrow::<NSNumberHostObject>(this).as_float()
 }
@@ -944,27 +1375,20 @@ pub const CLASSES: ClassExports = objc_classes! {
     from_rust_ordering(ordering)
 }
 
-// Returns the Objective-C type encoding for the wrapped number.
-- (ConstVoidPtr)objCType {
-    let typ: &[u8; 2] = match env.objc.borrow::<NSNumberHostObject>(this) {
-        NSNumberHostObject::Bool(_) | NSNumberHostObject::Char(_) => b"c\0",
-        NSNumberHostObject::UnsignedLongLong(_) => b"Q\0",
-        NSNumberHostObject::UnsignedInt(_) => b"I\0",
-        NSNumberHostObject::Int(_) => b"i\0",
-        NSNumberHostObject::LongLong(_) => b"q\0",
-        NSNumberHostObject::Float(_) => b"f\0",
-        NSNumberHostObject::Double(_) => b"d\0",
-        NSNumberHostObject::Short(_) => b"s\0",
-        NSNumberHostObject::UnsignedShort(_) => b"S\0",
-    };
-    // Переводим [u8; 2] в u16 (little-endian), так как u16 поддерживает
-    // SafeWrite
-    let typ_val = u16::from_le_bytes(*typ);
-    // Выделяем память под u16 и возвращаем указатель
-    env.mem.alloc_and_write(typ_val).cast_void().cast_const()
+// MARK: - CGFloat accessors
+
+// On this 32-bit platform `CGFloat` is a 32-bit float, so these are
+// thin aliases of the float accessors. Core Animation and UIKit
+// key-value coding call these when animating geometry values.
+
+- (id)initWithCGFloat:(CGFloat)value {
+    *env.objc.borrow_mut(this) = NSNumberHostObject::Float(value);
+    this
 }
 
-// TODO: accessors etc
+- (f32)cgFloatValue {
+    env.objc.borrow::<NSNumberHostObject>(this).as_float()
+}
 
 @end
 
@@ -1023,3 +1447,28 @@ pub fn is_conversion_lossless(env: &mut Environment, this: id, type_: CFNumberTy
     msg![env; this isEqualToNumber:num2]
 }
 
+#[cfg(test)]
+mod tests {
+    use super::glk_raw_struct_size;
+
+    #[test]
+    fn glk_opaque_value_sizes_match_guest_encodings() {
+        assert_eq!(
+            glk_raw_struct_size(r"(_GLKMatrix4={?=ffffffffffffffff}[16f])"),
+            Some(64)
+        );
+        assert_eq!(
+            glk_raw_struct_size(r"(_GLKVector2={?=ff}{?=ff}[2f])"),
+            Some(8)
+        );
+        assert_eq!(
+            glk_raw_struct_size(r"(_GLKVector4={?=ffff}{?=ffff}{?=ffff}[4f])"),
+            Some(16)
+        );
+        assert_eq!(
+            glk_raw_struct_size(r"(_GLKVector3={?=fff}{?=fff}{?=fff}[3f])"),
+            Some(12)
+        );
+        assert_eq!(glk_raw_struct_size("{CGPoint=ff}"), None);
+    }
+}

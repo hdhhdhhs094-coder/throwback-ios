@@ -23,8 +23,81 @@ use super::gles_generic::{GLchar, GLES};
 use super::util::{try_decode_pvrtc, PalettedTextureFormat};
 use super::GLESContext;
 use crate::window::{GLContext, GLVersion, Window};
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::marker::PhantomData;
+use std::sync::{Mutex, OnceLock};
+
+// Fallback state for `glMapBufferOES` on drivers whose OES-suffixed entry
+// point resolves to a libEGL stub (see `MapBufferOES` below). Keyed by
+// buffer target: GL allows at most one mapping per buffer object, and only
+// one object is bound to a target at a time, so one entry per target is
+// sufficient to round-trip map -> unmap.
+#[derive(Clone, Copy, PartialEq)]
+enum FallbackMapKind {
+    // Mapped via core `glMapBufferRange`; unmap with core `glUnmapBuffer`.
+    Range,
+    // A CPU-side mirror buffer; upload via `glBufferSubData` on unmap.
+    Mirror,
+}
+
+struct FallbackMapping {
+    ptr: *mut u8,
+    size: usize,
+    kind: FallbackMapKind,
+}
+
+// Only raw pointers are stored, so the registry needs a manual `Send` impl.
+// All uses are on the thread with the current GL context, and access is
+// serialized behind the mutex.
+unsafe impl Send for FallbackMapping {}
+
+static FALLBACK_MAPPINGS: OnceLock<Mutex<HashMap<GLenum, FallbackMapping>>> = OnceLock::new();
+
+fn fallback_mappings() -> &'static Mutex<HashMap<GLenum, FallbackMapping>> {
+    FALLBACK_MAPPINGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+// `glGetBufferParameteriv(GL_BUFFER_SIZE)` for the currently bound buffer.
+unsafe fn query_buffer_size_native(target: GLenum) -> usize {
+    let mut size: GLint = 0;
+    gles30::GetBufferParameteriv(target, gles30::BUFFER_SIZE, &mut size);
+    usize::try_from(size.max(0)).unwrap_or(0)
+}
+
+fn register_fallback_mapping(target: GLenum, ptr: *mut GLvoid, size: usize, kind: FallbackMapKind) {
+    let mut mappings = fallback_mappings().lock().unwrap();
+    // A new map on the same target without a matching unmap is unbalanced
+    // guest state; release the stale mapping instead of leaking it.
+    if let Some(stale) = mappings.remove(&target) {
+        match stale.kind {
+            FallbackMapKind::Range => unsafe {
+                gles30::UnmapBuffer(target);
+            },
+            FallbackMapKind::Mirror => free_mirror(stale.ptr, stale.size),
+        }
+    }
+    mappings.insert(
+        target,
+        FallbackMapping {
+            ptr: ptr as *mut u8,
+            size,
+            kind,
+        },
+    );
+}
+
+fn take_fallback_mapping(target: GLenum) -> Option<FallbackMapping> {
+    fallback_mappings().lock().unwrap().remove(&target)
+}
+
+fn alloc_mirror(size: usize) -> *mut u8 {
+    Box::leak(vec![0u8; size].into_boxed_slice()).as_mut_ptr()
+}
+
+fn free_mirror(ptr: *mut u8, size: usize) {
+    drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, size)) });
+}
 
 pub struct GLES3NativeContext {
     gl_ctx: GLContext,
@@ -60,9 +133,9 @@ impl GLESContext for GLES3NativeContext {
     fn make_current<'gl_ctx, 'win: 'gl_ctx>(
         &'gl_ctx mut self,
         window: &'win mut Window,
-    ) -> Box<dyn GLES + 'gl_ctx> {
+    ) -> crate::gles::CurrentGLES<'gl_ctx> {
         if self.gl_ctx.is_current() && self.is_loaded {
-            return Box::new(GLES3Native {
+            return crate::gles::CurrentGLES::NativeES3(GLES3Native {
                 _gl_lifetime: PhantomData,
                 pvrtc_native: self.pvrtc_native,
             });
@@ -85,7 +158,7 @@ impl GLESContext for GLES3NativeContext {
             self.pvrtc_native = unsafe { detect_pvrtc_support() };
             self.pvrtc_native_checked = true;
         }
-        Box::new(GLES3Native {
+        crate::gles::CurrentGLES::NativeES3(GLES3Native {
             _gl_lifetime: PhantomData,
             pvrtc_native: self.pvrtc_native,
         })
@@ -95,9 +168,9 @@ impl GLESContext for GLES3NativeContext {
         &'gl_ctx mut self,
         make_current_fn: &mut dyn FnMut(&GLContext),
         loader_fn: &mut dyn FnMut(&'static str) -> *const std::ffi::c_void,
-    ) -> Box<dyn GLES + 'gl_ctx> {
+    ) -> crate::gles::CurrentGLES<'gl_ctx> {
         if self.gl_ctx.is_current() && self.is_loaded {
-            return Box::new(GLES3Native {
+            return crate::gles::CurrentGLES::NativeES3(GLES3Native {
                 _gl_lifetime: PhantomData,
                 pvrtc_native: self.pvrtc_native,
             });
@@ -111,7 +184,7 @@ impl GLESContext for GLES3NativeContext {
             self.pvrtc_native = detect_pvrtc_support();
             self.pvrtc_native_checked = true;
         }
-        Box::new(GLES3Native {
+        crate::gles::CurrentGLES::NativeES3(GLES3Native {
             _gl_lifetime: PhantomData,
             pvrtc_native: self.pvrtc_native,
         })
@@ -223,6 +296,9 @@ impl GLES for GLES3Native<'_> {
         // `is_es2` gates the existing shader-aware code paths in
         // `present_renderbuffer` and friends, so keep it true.
         true
+    }
+    fn pvrtc_native(&self) -> bool {
+        self.pvrtc_native
     }
     fn is_es3(&self) -> bool {
         true
@@ -475,12 +551,18 @@ impl GLES for GLES3Native<'_> {
         }
         gles30::TexParameterfv(target, pname, params)
     }
+    unsafe fn GetTexParameteriv(&mut self, target: GLenum, pname: GLenum, params: *mut GLint) {
+        gles30::GetTexParameteriv(target, pname, params)
+    }
+    unsafe fn GetTexParameterfv(&mut self, target: GLenum, pname: GLenum, params: *mut GLfloat) {
+        gles30::GetTexParameterfv(target, pname, params)
+    }
     #[allow(clippy::too_many_arguments)]
     unsafe fn TexImage2D(
         &mut self,
         target: GLenum,
         level: GLint,
-        internalformat: GLint,
+        mut internalformat: GLint,
         width: GLsizei,
         height: GLsizei,
         border: GLint,
@@ -488,6 +570,9 @@ impl GLES for GLES3Native<'_> {
         type_: GLenum,
         pixels: *const GLvoid,
     ) {
+        if format == gles11::BGRA_EXT {
+            internalformat = gles11::BGRA_EXT as GLint;
+        }
         gles30::TexImage2D(
             target,
             level,
@@ -642,6 +727,22 @@ impl GLES for GLES3Native<'_> {
             data,
         )
     }
+    unsafe fn CompressedTexSubImage2D(
+        &mut self,
+        target: GLenum,
+        level: GLint,
+        xoffset: GLint,
+        yoffset: GLint,
+        width: GLsizei,
+        height: GLsizei,
+        format: GLenum,
+        image_size: GLsizei,
+        data: *const GLvoid,
+    ) {
+        gles30::CompressedTexSubImage2D(
+            target, level, xoffset, yoffset, width, height, format, image_size, data,
+        )
+    }
     unsafe fn CopyTexImage2D(
         &mut self,
         target: GLenum,
@@ -760,16 +861,62 @@ impl GLES for GLES3Native<'_> {
     // `--prefer-gles2-context`, they end up here.
     unsafe fn MapBufferOES(&mut self, target: GLenum, access: GLenum) -> *mut GLvoid {
         if gles30::MapBufferOES::is_loaded() {
-            gles30::MapBufferOES(target, access)
-        } else {
-            log!(
-                "Warning: glMapBufferOES called but GL_OES_mapbuffer is not \
-                 available on this ES 2.0 driver; returning NULL"
-            );
-            std::ptr::null_mut()
+            let mapped = gles30::MapBufferOES(target, access);
+            if !mapped.is_null() {
+                return mapped;
+            }
         }
+        // Some Android drivers (e.g. Adreno via SDL's EGL loader) resolve
+        // `glMapBufferOES` to a libEGL stub that reports "called unimplemented
+        // OpenGL ES API" and returns NULL even though the driver advertises
+        // `GL_OES_mapbuffer` (seen with Asphalt 8 1.2.0 on an Adreno 750).
+        // Fall back to the core ES 3.0 `glMapBufferRange`: mapping read+write
+        // keeps the caller's mirror seeded with the buffer's real contents.
+        let buffer_size = unsafe { query_buffer_size_native(target) };
+        if buffer_size > 0 && gles30::MapBufferRange::is_loaded() {
+            let mapped = gles30::MapBufferRange(
+                target,
+                0,
+                buffer_size as GLsizeiptr,
+                gles30::MAP_READ_BIT | gles30::MAP_WRITE_BIT,
+            );
+            if !mapped.is_null() {
+                register_fallback_mapping(target, mapped, buffer_size, FallbackMapKind::Range);
+                return mapped;
+            }
+        }
+        if buffer_size == 0 {
+            // A zero-size (or unqueryable) buffer has nothing to hand out.
+            return std::ptr::null_mut();
+        }
+        // Last resort: a CPU-side mirror. It is seeded with zeros (ES 3.0
+        // has no read-back entry point for buffer data) and uploaded via
+        // `glBufferSubData` on unmap, preserving write-only map semantics.
+        let mirror = alloc_mirror(buffer_size);
+        register_fallback_mapping(target, mirror.cast(), buffer_size, FallbackMapKind::Mirror);
+        log!(
+            "Warning: glMapBufferOES unavailable on this driver; serving a CPU-side mirror \
+             buffer for target {:#x}",
+            target
+        );
+        mirror.cast()
     }
     unsafe fn UnmapBufferOES(&mut self, target: GLenum) -> GLboolean {
+        if let Some(mapping) = take_fallback_mapping(target) {
+            match mapping.kind {
+                FallbackMapKind::Range => return gles30::UnmapBuffer(target),
+                FallbackMapKind::Mirror => {
+                    gles30::BufferSubData(
+                        target,
+                        0,
+                        mapping.size as GLsizeiptr,
+                        mapping.ptr.cast(),
+                    );
+                    free_mirror(mapping.ptr, mapping.size);
+                    return gles30::TRUE;
+                }
+            }
+        }
         if gles30::UnmapBufferOES::is_loaded() {
             gles30::UnmapBufferOES(target)
         } else {
@@ -969,6 +1116,12 @@ impl GLES for GLES3Native<'_> {
     unsafe fn GetUniformLocation(&mut self, program: GLuint, name: *const GLchar) -> GLint {
         gles30::GetUniformLocation(program, name)
     }
+    unsafe fn GetUniformiv(&mut self, program: GLuint, location: GLint, params: *mut GLint) {
+        gles30::GetUniformiv(program, location, params)
+    }
+    unsafe fn GetUniformfv(&mut self, program: GLuint, location: GLint, params: *mut GLfloat) {
+        gles30::GetUniformfv(program, location, params)
+    }
     #[allow(clippy::too_many_arguments)]
     unsafe fn GetActiveAttrib(
         &mut self,
@@ -1012,6 +1165,7 @@ impl GLES for GLES3Native<'_> {
         stride: GLsizei,
         pointer: *const GLvoid,
     ) {
+        let type_ = super::util::core_vertex_attrib_type(type_);
         gles30::VertexAttribPointer(index, size, type_, normalized, stride, pointer)
     }
     unsafe fn VertexAttrib1f(&mut self, index: GLuint, x: GLfloat) {
@@ -1195,107 +1349,7 @@ impl GLES for GLES3Native<'_> {
         gles30::StencilMaskSeparate(face, mask)
     }
 
-    // Fixed-function methods (ES 1.x) – no-ops on a real ES 2.0 driver. This
-    // keeps the existing `present_renderbuffer` save/restore code paths quiet
-    // without crashing. Real apps that rely on a true ES 2.0 driver will not
-    // call these.
-    unsafe fn ClientActiveTexture(&mut self, _texture: GLenum) {}
-    unsafe fn EnableClientState(&mut self, _array: GLenum) {}
-    unsafe fn DisableClientState(&mut self, _array: GLenum) {}
-    unsafe fn GetTexEnviv(&mut self, _target: GLenum, _pname: GLenum, _params: *mut GLint) {}
-    unsafe fn GetTexEnvfv(&mut self, _target: GLenum, _pname: GLenum, _params: *mut GLfloat) {}
-    unsafe fn GetPointerv(&mut self, _pname: GLenum, _params: *mut *const GLvoid) {}
-    unsafe fn AlphaFunc(&mut self, _func: GLenum, _ref_: GLclampf) {}
-    unsafe fn AlphaFuncx(&mut self, _func: GLenum, _ref_: GLclampx) {}
-    unsafe fn Color4f(&mut self, _r: GLfloat, _g: GLfloat, _b: GLfloat, _a: GLfloat) {}
-    unsafe fn Color4x(&mut self, _r: GLfixed, _g: GLfixed, _b: GLfixed, _a: GLfixed) {}
-    unsafe fn Color4ub(&mut self, _r: GLubyte, _g: GLubyte, _b: GLubyte, _a: GLubyte) {}
-    unsafe fn ShadeModel(&mut self, _mode: GLenum) {}
-    unsafe fn LoadIdentity(&mut self) {}
-    unsafe fn LoadMatrixf(&mut self, _m: *const GLfloat) {}
-    unsafe fn LoadMatrixx(&mut self, _m: *const GLfixed) {}
-    unsafe fn MultMatrixf(&mut self, _m: *const GLfloat) {}
-    unsafe fn MultMatrixx(&mut self, _m: *const GLfixed) {}
-    unsafe fn PushMatrix(&mut self) {}
-    unsafe fn PopMatrix(&mut self) {}
-    unsafe fn MatrixMode(&mut self, _mode: GLenum) {}
-    unsafe fn Frustumf(
-        &mut self,
-        _left: GLfloat,
-        _right: GLfloat,
-        _bottom: GLfloat,
-        _top: GLfloat,
-        _near: GLfloat,
-        _far: GLfloat,
-    ) {
-    }
-    unsafe fn Frustumx(
-        &mut self,
-        _left: GLfixed,
-        _right: GLfixed,
-        _bottom: GLfixed,
-        _top: GLfixed,
-        _near: GLfixed,
-        _far: GLfixed,
-    ) {
-    }
-    unsafe fn Orthof(
-        &mut self,
-        _left: GLfloat,
-        _right: GLfloat,
-        _bottom: GLfloat,
-        _top: GLfloat,
-        _near: GLfloat,
-        _far: GLfloat,
-    ) {
-    }
-    unsafe fn Orthox(
-        &mut self,
-        _left: GLfixed,
-        _right: GLfixed,
-        _bottom: GLfixed,
-        _top: GLfixed,
-        _near: GLfixed,
-        _far: GLfixed,
-    ) {
-    }
-    unsafe fn Rotatef(&mut self, _a: GLfloat, _x: GLfloat, _y: GLfloat, _z: GLfloat) {}
-    unsafe fn Rotatex(&mut self, _a: GLfixed, _x: GLfixed, _y: GLfixed, _z: GLfixed) {}
-    unsafe fn Scalef(&mut self, _x: GLfloat, _y: GLfloat, _z: GLfloat) {}
-    unsafe fn Scalex(&mut self, _x: GLfixed, _y: GLfixed, _z: GLfixed) {}
-    unsafe fn Translatef(&mut self, _x: GLfloat, _y: GLfloat, _z: GLfloat) {}
-    unsafe fn Translatex(&mut self, _x: GLfixed, _y: GLfixed, _z: GLfixed) {}
-    unsafe fn TexEnvf(&mut self, _target: GLenum, _pname: GLenum, _param: GLfloat) {}
-    unsafe fn TexEnvx(&mut self, _target: GLenum, _pname: GLenum, _param: GLfixed) {}
-    unsafe fn TexEnvi(&mut self, _target: GLenum, _pname: GLenum, _param: GLint) {}
-    unsafe fn TexEnvfv(&mut self, _target: GLenum, _pname: GLenum, _params: *const GLfloat) {}
-    unsafe fn TexEnvxv(&mut self, _target: GLenum, _pname: GLenum, _params: *const GLfixed) {}
-    unsafe fn TexEnviv(&mut self, _target: GLenum, _pname: GLenum, _params: *const GLint) {}
-    unsafe fn VertexPointer(
-        &mut self,
-        _size: GLint,
-        _type_: GLenum,
-        _stride: GLsizei,
-        _pointer: *const GLvoid,
-    ) {
-    }
-    unsafe fn ColorPointer(
-        &mut self,
-        _size: GLint,
-        _type_: GLenum,
-        _stride: GLsizei,
-        _pointer: *const GLvoid,
-    ) {
-    }
-    unsafe fn NormalPointer(&mut self, _type_: GLenum, _stride: GLsizei, _pointer: *const GLvoid) {}
-    unsafe fn TexCoordPointer(
-        &mut self,
-        _size: GLint,
-        _type_: GLenum,
-        _stride: GLsizei,
-        _pointer: *const GLvoid,
-    ) {
-    }
+    crate::impl_unsupported_gles1_methods!();
 
     // ===== OpenGL ES 3.0 entry points =====
     //
@@ -1321,6 +1375,9 @@ impl GLES for GLES3Native<'_> {
     }
 
     // -- Buffer object operations --
+    fn supports_map_buffer_range(&self) -> bool {
+        true
+    }
     unsafe fn MapBufferRange(
         &mut self,
         target: GLenum,
@@ -1346,12 +1403,7 @@ impl GLES for GLES3Native<'_> {
     ) {
         gles30::GetBufferPointerv(target, pname, params)
     }
-    unsafe fn GetBufferParameteri64v(
-        &mut self,
-        target: GLenum,
-        pname: GLenum,
-        params: *mut i64,
-    ) {
+    unsafe fn GetBufferParameteri64v(&mut self, target: GLenum, pname: GLenum, params: *mut i64) {
         gles30::GetBufferParameteri64v(target, pname, params as *mut gles30::types::GLint64)
     }
     unsafe fn CopyBufferSubData(
@@ -1423,8 +1475,7 @@ impl GLES for GLES3Native<'_> {
         pixels: *const GLvoid,
     ) {
         gles30::TexSubImage3D(
-            target, level, xoffset, yoffset, zoffset, width, height, depth, format, type_,
-            pixels,
+            target, level, xoffset, yoffset, zoffset, width, height, depth, format, type_, pixels,
         )
     }
     unsafe fn CopyTexSubImage3D(
@@ -1536,6 +1587,16 @@ impl GLES for GLES3Native<'_> {
     ) {
         gles30::RenderbufferStorageMultisample(target, samples, internalformat, width, height)
     }
+    unsafe fn RenderbufferStorageMultisampleAPPLE(
+        &mut self,
+        target: GLenum,
+        samples: GLsizei,
+        internalformat: GLenum,
+        width: GLsizei,
+        height: GLsizei,
+    ) {
+        gles30::RenderbufferStorageMultisample(target, samples, internalformat, width, height)
+    }
     unsafe fn ResolveMultisampleFramebufferAPPLE(&mut self) {
         let mut color_rb: GLint = 0;
         gles30::GetFramebufferAttachmentParameteriv(
@@ -1605,15 +1666,7 @@ impl GLES for GLES3Native<'_> {
         width: GLsizei,
         height: GLsizei,
     ) {
-        gles30::InvalidateSubFramebuffer(
-            target,
-            num_attachments,
-            attachments,
-            x,
-            y,
-            width,
-            height,
-        )
+        gles30::InvalidateSubFramebuffer(target, num_attachments, attachments, x, y, width, height)
     }
     unsafe fn ReadBuffer(&mut self, src: GLenum) {
         gles30::ReadBuffer(src)
@@ -1632,28 +1685,13 @@ impl GLES for GLES3Native<'_> {
     ) {
         gles30::DrawRangeElements(mode, start, end, count, type_, indices)
     }
-    unsafe fn ClearBufferiv(
-        &mut self,
-        buffer: GLenum,
-        drawbuffer: GLint,
-        value: *const GLint,
-    ) {
+    unsafe fn ClearBufferiv(&mut self, buffer: GLenum, drawbuffer: GLint, value: *const GLint) {
         gles30::ClearBufferiv(buffer, drawbuffer, value)
     }
-    unsafe fn ClearBufferuiv(
-        &mut self,
-        buffer: GLenum,
-        drawbuffer: GLint,
-        value: *const GLuint,
-    ) {
+    unsafe fn ClearBufferuiv(&mut self, buffer: GLenum, drawbuffer: GLint, value: *const GLuint) {
         gles30::ClearBufferuiv(buffer, drawbuffer, value)
     }
-    unsafe fn ClearBufferfv(
-        &mut self,
-        buffer: GLenum,
-        drawbuffer: GLint,
-        value: *const GLfloat,
-    ) {
+    unsafe fn ClearBufferfv(&mut self, buffer: GLenum, drawbuffer: GLint, value: *const GLfloat) {
         gles30::ClearBufferfv(buffer, drawbuffer, value)
     }
     unsafe fn ClearBufferfi(
@@ -1705,12 +1743,7 @@ impl GLES for GLES3Native<'_> {
     unsafe fn SamplerParameteri(&mut self, sampler: GLuint, pname: GLenum, param: GLint) {
         gles30::SamplerParameteri(sampler, pname, param)
     }
-    unsafe fn SamplerParameteriv(
-        &mut self,
-        sampler: GLuint,
-        pname: GLenum,
-        params: *const GLint,
-    ) {
+    unsafe fn SamplerParameteriv(&mut self, sampler: GLuint, pname: GLenum, params: *const GLint) {
         gles30::SamplerParameteriv(sampler, pname, params)
     }
     unsafe fn SamplerParameterf(&mut self, sampler: GLuint, pname: GLenum, param: GLfloat) {
@@ -1724,12 +1757,7 @@ impl GLES for GLES3Native<'_> {
     ) {
         gles30::SamplerParameterfv(sampler, pname, params)
     }
-    unsafe fn GetSamplerParameteriv(
-        &mut self,
-        sampler: GLuint,
-        pname: GLenum,
-        params: *mut GLint,
-    ) {
+    unsafe fn GetSamplerParameteriv(&mut self, sampler: GLuint, pname: GLenum, params: *mut GLint) {
         gles30::GetSamplerParameteriv(sampler, pname, params)
     }
     unsafe fn GetSamplerParameterfv(
@@ -1785,9 +1813,7 @@ impl GLES for GLES3Native<'_> {
         type_: *mut GLenum,
         name: *mut GLchar,
     ) {
-        gles30::GetTransformFeedbackVarying(
-            program, index, buf_size, length, size, type_, name,
-        )
+        gles30::GetTransformFeedbackVarying(program, index, buf_size, length, size, type_, name)
     }
 
     // -- Integer vertex attributes --
@@ -1801,30 +1827,13 @@ impl GLES for GLES3Native<'_> {
     ) {
         gles30::VertexAttribIPointer(index, size, type_, stride, pointer)
     }
-    unsafe fn GetVertexAttribIiv(
-        &mut self,
-        index: GLuint,
-        pname: GLenum,
-        params: *mut GLint,
-    ) {
+    unsafe fn GetVertexAttribIiv(&mut self, index: GLuint, pname: GLenum, params: *mut GLint) {
         gles30::GetVertexAttribIiv(index, pname, params)
     }
-    unsafe fn GetVertexAttribIuiv(
-        &mut self,
-        index: GLuint,
-        pname: GLenum,
-        params: *mut GLuint,
-    ) {
+    unsafe fn GetVertexAttribIuiv(&mut self, index: GLuint, pname: GLenum, params: *mut GLuint) {
         gles30::GetVertexAttribIuiv(index, pname, params)
     }
-    unsafe fn VertexAttribI4i(
-        &mut self,
-        index: GLuint,
-        x: GLint,
-        y: GLint,
-        z: GLint,
-        w: GLint,
-    ) {
+    unsafe fn VertexAttribI4i(&mut self, index: GLuint, x: GLint, y: GLint, z: GLint, w: GLint) {
         gles30::VertexAttribI4i(index, x, y, z, w)
     }
     unsafe fn VertexAttribI4ui(
@@ -1876,12 +1885,7 @@ impl GLES for GLES3Native<'_> {
     unsafe fn Uniform4uiv(&mut self, location: GLint, count: GLsizei, value: *const GLuint) {
         gles30::Uniform4uiv(location, count, value)
     }
-    unsafe fn GetUniformuiv(
-        &mut self,
-        program: GLuint,
-        location: GLint,
-        params: *mut GLuint,
-    ) {
+    unsafe fn GetUniformuiv(&mut self, program: GLuint, location: GLint, params: *mut GLuint) {
         gles30::GetUniformuiv(program, location, params)
     }
     unsafe fn UniformMatrix2x3fv(
@@ -2030,6 +2034,9 @@ impl GLES for GLES3Native<'_> {
     // of touchHLE as `usize` for portability — guest code never holds the
     // pointer directly; it goes via a host->guest GLsync handle table in
     // `gles_guest.rs`.
+    fn supports_sync_objects(&self) -> bool {
+        true
+    }
     unsafe fn FenceSync(&mut self, condition: GLenum, flags: GLbitfield) -> usize {
         gles30::FenceSync(condition, flags) as usize
     }
@@ -2039,12 +2046,7 @@ impl GLES for GLES3Native<'_> {
     unsafe fn DeleteSync(&mut self, sync: usize) {
         gles30::DeleteSync(sync as gles30::types::GLsync)
     }
-    unsafe fn ClientWaitSync(
-        &mut self,
-        sync: usize,
-        flags: GLbitfield,
-        timeout: u64,
-    ) -> GLenum {
+    unsafe fn ClientWaitSync(&mut self, sync: usize, flags: GLbitfield, timeout: u64) -> GLenum {
         gles30::ClientWaitSync(sync as gles30::types::GLsync, flags, timeout)
     }
     unsafe fn WaitSync(&mut self, sync: usize, flags: GLbitfield, timeout: u64) {
@@ -2058,7 +2060,13 @@ impl GLES for GLES3Native<'_> {
         length: *mut GLsizei,
         values: *mut GLint,
     ) {
-        gles30::GetSynciv(sync as gles30::types::GLsync, pname, buf_size, length, values)
+        gles30::GetSynciv(
+            sync as gles30::types::GLsync,
+            pname,
+            buf_size,
+            length,
+            values,
+        )
     }
 
     // -- 64-bit / indexed getters --
@@ -2100,11 +2108,7 @@ impl GLES for GLES3Native<'_> {
     unsafe fn GetStringi(&mut self, name: GLenum, index: GLuint) -> *const GLubyte {
         gles30::GetStringi(name, index)
     }
-    unsafe fn GetFragDataLocation(
-        &mut self,
-        program: GLuint,
-        name: *const GLchar,
-    ) -> GLint {
+    unsafe fn GetFragDataLocation(&mut self, program: GLuint, name: *const GLchar) -> GLint {
         gles30::GetFragDataLocation(program, name)
     }
     unsafe fn GetInternalformativ(

@@ -19,37 +19,251 @@
 //! `gl_FragColor` is fine; built-in attribute names; integer textures; …) are
 //! not handled. We can extend this when needed.
 
-/// Translate a GLSL ES 1.00 shader source to GLSL 1.20.
+/// Patch legacy ES 2.0 shadow-sampler shaders for the capabilities of the host driver.
+/// The extension is fragment-only; some apps require it in their shared vertex prefix.
+/// On hosts without it, emulate comparison sampling with an ordinary depth-texture sample.
+/// <https://registry.khronos.org/OpenGL/extensions/EXT/EXT_shadow_samplers.txt>
+pub fn patch_shadow_samplers_extension(
+    source: &str,
+    is_vertex_shader: bool,
+    shadow_samplers_ext_supported: bool,
+) -> String {
+    let mut output = String::with_capacity(source.len() + 160);
+    for line in source.split_inclusive('\n') {
+        let line_without_comment = line.split("//").next().unwrap_or(line);
+        let directive = line_without_comment
+            .trim_start()
+            .strip_prefix('#')
+            .map(str::trim_start);
+        let extension_action = directive.and_then(|directive| {
+            let rest = directive.strip_prefix("extension")?;
+            let keyword_boundary = rest
+                .chars()
+                .next()
+                .map_or(true, |c| !c.is_ascii_alphanumeric() && c != '_');
+            if !keyword_boundary {
+                return None;
+            }
+            let mut parts = rest.trim_start().split_whitespace();
+            if parts.next()? != "GL_EXT_shadow_samplers" {
+                return None;
+            }
+            Some(parts.last().unwrap_or(""))
+        });
+
+        if extension_action.is_some() && (is_vertex_shader || !shadow_samplers_ext_supported) {
+            if line.ends_with("\r\n") {
+                output.push_str("\r\n");
+            } else if line.ends_with('\n') {
+                output.push('\n');
+            }
+        } else {
+            output.push_str(line);
+        }
+    }
+
+    if is_vertex_shader || shadow_samplers_ext_supported || !output.contains("shadow2DEXT") {
+        return output;
+    }
+
+    let sample_function = if output
+        .lines()
+        .any(|line| line.trim_start().starts_with("#version 300 es"))
+    {
+        "texture"
+    } else {
+        "texture2D"
+    };
+    let mut output = output
+        .replace("sampler2DShadow", "sampler2D")
+        .replace("shadow2DEXT", "touchHLE_shadow2DEXT");
+    let helper = format!(
+        "highp float touchHLE_shadow2DEXT(highp sampler2D shadow_map, highp vec3 shadow_coord) {{\n    highp float depth = {sample_function}(shadow_map, shadow_coord.xy).r;\n    return step(shadow_coord.z, depth);\n}}\n\n"
+    );
+    let mut offset = 0;
+    let mut insertion_point = None;
+    for line in output.split_inclusive('\n') {
+        if line.trim() == "#define FRAGMENT" {
+            insertion_point = Some(offset + line.len());
+            break;
+        }
+        offset += line.len();
+    }
+    let insertion_point = insertion_point.or_else(|| {
+        output.find("void main").map(|main_start| {
+            output[..main_start]
+                .rfind('\n')
+                .map_or(0, |newline| newline + 1)
+        })
+    });
+    if let Some(insertion_point) = insertion_point {
+        output.insert_str(insertion_point, &helper);
+    }
+    output
+}
+
+/// Translate ES shaders to the desktop core dialect. Legacy ES interfaces
+/// and texture functions were removed from the desktop core profile.
+pub fn translate_glsl_es_to_330(source: &str, vertex: bool) -> String {
+    let mut body = String::with_capacity(source.len());
+    let mut preamble_end = 0;
+    let mut conditional_depth = 0_u32;
+    let mut in_preamble = true;
+    let mut source_version = "100";
+    let mut output_name = "touchHLE_fragOutput".to_owned();
+    while source.contains(&output_name) {
+        output_name.push('_');
+    }
+
+    let mut fragment_color = false;
+    let mut fragment_data = false;
+    let mut block_comment = false;
+    for line in source.lines() {
+        // Skip only promoted extensions. Keep other directives in their
+        // original conditional scope and let the host compiler handle them.
+        if !block_comment {
+            if let Some(directive) = line.trim_start().strip_prefix('#') {
+                let mut words = directive
+                    .split(|c: char| c.is_ascii_whitespace() || c == ':')
+                    .filter(|word| !word.is_empty());
+                match words.next() {
+                    Some("version") => {
+                        if words.next() == Some("300") {
+                            source_version = "300";
+                        }
+                        body.push('\n');
+                        continue;
+                    }
+                    Some("extension")
+                        if matches!(
+                            words.next(),
+                            Some(
+                                "GL_OES_standard_derivatives"
+                                    | "GL_EXT_shader_texture_lod"
+                                    | "GL_OES_texture_3D"
+                                    | "GL_EXT_draw_buffers"
+                                    | "GL_EXT_frag_depth"
+                                    | "GL_EXT_shadow_samplers"
+                            )
+                        ) =>
+                    {
+                        body.push('\n');
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if in_preamble {
+            let t = line.trim_start();
+            if let Some(directive) = t.strip_prefix('#') {
+                match directive.split_whitespace().next() {
+                    Some("if" | "ifdef" | "ifndef") => conditional_depth += 1,
+                    Some("endif") => conditional_depth = conditional_depth.saturating_sub(1),
+                    _ => {}
+                }
+            } else if !(block_comment || t.is_empty() || t.starts_with("//") || t.starts_with("/*"))
+            {
+                in_preamble = false;
+            }
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < line.len() {
+            let rest = &line[i..];
+            if block_comment || rest.starts_with("/*") {
+                if let Some(end) = rest.find("*/") {
+                    body.push_str(&rest[..end + 2]);
+                    i += end + 2;
+                    block_comment = false;
+                    continue;
+                }
+                body.push_str(rest);
+                block_comment = true;
+                break;
+            }
+            if rest.starts_with("//") {
+                body.push_str(rest);
+                break;
+            }
+            if !is_ident_char(bytes[i]) {
+                let c = rest.chars().next().unwrap();
+                body.push(c);
+                i += c.len_utf8();
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() && is_ident_char(bytes[i]) {
+                i += 1;
+            }
+            let token = &line[start..i];
+            let replacement = match token {
+                "attribute" => "in",
+                "varying" if vertex => "out",
+                "varying" => "in",
+                "texture2D" | "textureCube" | "texture3D" | "texture3DOES" | "shadow2DEXT" => {
+                    "texture"
+                }
+                "texture2DProj" | "texture3DProj" | "texture3DProjOES" | "shadow2DProjEXT" => {
+                    "textureProj"
+                }
+                "texture2DLod" | "textureCubeLod" | "texture2DLodEXT" | "textureCubeLodEXT" => {
+                    "textureLod"
+                }
+                "texture2DProjLod" | "texture2DProjLodEXT" => "textureProjLod",
+                "texture2DGradEXT" | "textureCubeGradEXT" => "textureGrad",
+                "texture2DProjGradEXT" => "textureProjGrad",
+                "gl_FragDepthEXT" => "gl_FragDepth",
+                "gl_FragColor" if !vertex => {
+                    fragment_color = true;
+                    body.push_str(&output_name);
+                    "[0]"
+                }
+                "gl_FragData" if !vertex => {
+                    fragment_data = true;
+                    &output_name
+                }
+                // Guest preprocessors commonly guard stage precision and
+                // version-specific interfaces with these ES built-ins.
+                "GL_ES" => "touchHLE_GLSL_ES",
+                "__VERSION__" => "touchHLE_ES_VERSION",
+                "float16_t" => "float",
+                "f16vec2" => "vec2",
+                "f16vec3" => "vec3",
+                "f16vec4" => "vec4",
+                "f16mat2" => "mat2",
+                "f16mat3" => "mat3",
+                "f16mat4" => "mat4",
+                _ => token,
+            };
+            body.push_str(replacement);
+        }
+        body.push('\n');
+        if in_preamble && conditional_depth == 0 {
+            preamble_end = body.len();
+        }
+    }
+    let mut translated = format!(
+        "#version 330 core\n#define touchHLE_GLSL_ES 1\n#define touchHLE_ES_VERSION {source_version}\n"
+    );
+    translated.push_str(&body[..preamble_end]);
+    if fragment_color || fragment_data {
+        let extent = if fragment_data {
+            "gl_MaxDrawBuffers"
+        } else {
+            "1"
+        };
+        translated.push_str(&format!(
+            "layout(location = 0) out vec4 {output_name}[{extent}];\n"
+        ));
+    }
+    translated.push_str(&body[preamble_end..]);
+    translated
+}
+
+/// Translate legacy ES source for a GL 2.1 compatibility context.
 pub fn translate_glsl_es_to_120(source: &str) -> String {
-    translate_glsl_es_with_version(source, "#version 120\n")
-}
-
-/// Translate a GLSL ES 3.00 shader source to desktop GLSL 3.30 Core.
-///
-/// GLSL ES 3.00 and desktop GLSL 3.30 are syntactically very similar (both
-/// have `in`/`out`/`uniform`, named uniform blocks, integer textures, etc.).
-/// The differences this translator handles:
-///
-/// 1. Rewrite the `#version 300 es` directive to `#version 330 core`.
-/// 2. Drop standalone `precision <qualifier> <type>;` declarations.
-/// 3. Strip inline `lowp`/`mediump`/`highp` qualifiers.
-///
-/// Things this translator does **not** handle — pre-3.20 desktop GLSL also
-/// disallows them but they require non-trivial AST work and we haven't seen
-/// guest shaders that use them yet:
-///
-/// - Implicit conversions from `int` to `uint` that ES allows but desktop
-///   doesn't (rare in hand-written shaders).
-/// - The ES-only built-in `gl_FragData[]` (legacy ES 2 fallback; ES 3 apps
-///   use named `out` variables).
-///
-/// When a guest app trips one of these, extend this function rather than
-/// patching the guest shader source.
-pub fn translate_glsl_es_300_to_330(source: &str) -> String {
-    translate_glsl_es_with_version(source, "#version 330 core\n")
-}
-
-fn translate_glsl_es_with_version(source: &str, version_directive: &'static str) -> String {
     let mut out = String::with_capacity(source.len() + 32);
     let mut emitted_version = false;
 
@@ -65,7 +279,8 @@ fn translate_glsl_es_with_version(source: &str, version_directive: &'static str)
             if trimmed.starts_with("#version") {
                 emitted_version = true;
                 continue; // We'll emit our own version directive
-            } else if !trimmed.is_empty() && !trimmed.starts_with("//") && !trimmed.starts_with('#') {
+            } else if !trimmed.is_empty() && !trimmed.starts_with("//") && !trimmed.starts_with('#')
+            {
                 emitted_version = true;
             }
         }
@@ -91,12 +306,12 @@ fn translate_glsl_es_with_version(source: &str, version_directive: &'static str)
         }
 
         let stripped = strip_precision_qualifiers(raw_line);
-let stripped = strip_half_types(&stripped);
+        let stripped = strip_half_types(&stripped);
         body_lines.push(stripped);
     }
 
     // Emit version directive first.
-    out.push_str(version_directive);
+    out.push_str("#version 120\n");
 
     // Emit hoisted #extension lines right after version.
     for ext in &extension_lines {
@@ -110,16 +325,15 @@ let stripped = strip_half_types(&stripped);
         out.push('\n');
     }
 
-    // Replace texture*LodEXT calls with their desktop equivalents.
-    // In GLSL 1.20 we have texture2DLod as a built-in (from GL_ARB_shader_texture_lod
-    // which is required by GL 2.1). In GLSL 3.30 we have textureLod.
-    if version_directive.contains("120") {
-        out = replace_texture_lod_ext_desktop_120(&out);
-    } else if version_directive.contains("330") {
-        out = replace_texture_lod_ext_desktop_330(&out);
-    }
+    // ES 1.00 fragment shaders may write to `gl_FragData[n]`. Desktop GLSL
+    // 1.20 has no `gl_FragData` built-in (GL 2.1 has a single color
+    // attachment), so map `gl_FragData[0]` to `gl_FragColor` and treat any
+    // other index as a write to `gl_FragColor` too — the extra attachments
+    // do not exist and their contents are never read back by our
+    // single-buffer surface model.
+    out = translate_frag_data(&out);
 
-    out
+    replace_texture_lod_ext_desktop_120(&out)
 }
 
 /// In desktop GLSL 1.20, `texture2DLod` is available as a built-in (via
@@ -131,16 +345,6 @@ fn replace_texture_lod_ext_desktop_120(source: &str) -> String {
         .replace("texture2DProjLodEXT", "texture2DProjLod")
         .replace("textureCubeLodEXT", "textureCubeLod")
         .replace("texture2DGradEXT", "texture2DGrad")
-}
-
-/// In desktop GLSL 3.30, the generic `textureLod` function replaces all
-/// type-specific LOD sampling functions.
-fn replace_texture_lod_ext_desktop_330(source: &str) -> String {
-    source
-        .replace("texture2DLodEXT", "textureLod")
-        .replace("texture2DProjLodEXT", "textureProjLod")
-        .replace("textureCubeLodEXT", "textureLod")
-        .replace("texture2DGradEXT", "textureGrad")
 }
 
 /// Strip occurrences of `lowp`, `mediump`, and `highp` from a line, while
@@ -196,6 +400,73 @@ fn strip_half_types(line: &str) -> String {
         .replace("f16vec2", "vec2")
         .replace("float16_t", "float")
 }
+
+/// Rewrite `gl_FragData[n]` references to legal desktop-GLSL equivalents.
+///
+/// - `gl_FragData[0]` is exactly `gl_FragColor` in ES 1.00 semantics.
+/// - Higher indices only exist with GL_EXT_draw_buffers, which a single-
+///   attachment desktop context cannot honor; those writes become plain
+///   `gl_FragColor`/`out` writes (the last write wins, which matches the
+///   behavior guests observe on single-buffer surfaces).
+/// - A non-constant index (e.g. `gl_FragData[i]`) is left untouched; that is
+///   invalid ES usage anyway and the driver will reject it with a clear
+///   error rather than us guessing.
+fn translate_frag_data(source: &str) -> String {
+    if !source.contains("gl_FragData") {
+        return source.to_string();
+    }
+    let bytes = source.as_bytes();
+    let needle = b"gl_FragData";
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(needle) {
+            let mut k = i + needle.len();
+            while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                k += 1;
+            }
+            if k < bytes.len() && bytes[k] == b'[' {
+                let mut m = k + 1;
+                while m < bytes.len() && (bytes[m] == b' ' || bytes[m] == b'\t') {
+                    m += 1;
+                }
+                let idx_start = m;
+                while m < bytes.len() && bytes[m].is_ascii_digit() {
+                    m += 1;
+                }
+                // Skip trailing whitespace and expect ']'.
+                while m < bytes.len() && (bytes[m] == b' ' || bytes[m] == b'\t') {
+                    m += 1;
+                }
+                if m < bytes.len() && bytes[m] == b']' {
+                    let idx: Option<u32> = source[i + needle.len()..k]
+                        .trim()
+                        .parse()
+                        .ok()
+                        .or_else(|| source[i + needle.len()..m].trim().parse().ok());
+                    let idx = idx.unwrap_or(u32::MAX);
+                    if idx == 0 {
+                        out.push_str("gl_FragColor");
+                    } else {
+                        // Attachments > 0 do not exist on the desktop target;
+                        // keep the expression syntactically valid by routing
+                        // the write to the primary color output.
+                        out.push_str("gl_FragColor");
+                    }
+                    i = m + 1;
+                    continue;
+                }
+            }
+            out.push_str("gl_FragData");
+            i += needle.len();
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
 fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -203,6 +474,60 @@ fn is_ident_char(b: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_stages_use_matching_interfaces_and_keep_distinct_color_outputs() {
+        // https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.3.30.pdf
+        let v = translate_glsl_es_to_330(
+            "#version 100\nattribute vec4 pos; varying vec2 uv; // varying unchanged\n",
+            true,
+        );
+        assert!(v.contains("in vec4 pos; out vec2 uv; // varying unchanged"));
+        let f = translate_glsl_es_to_330(
+            "#extension GL_EXT_draw_buffers : require\nvarying vec2 uv;\nvoid main() { gl_FragData[1] = texture2D(s, uv); }", false);
+        assert!(f.starts_with("#version 330 core\n"));
+        assert!(f.contains("out vec4 touchHLE_fragOutput[gl_MaxDrawBuffers]"));
+        assert!(f.contains("in vec2 uv;"));
+        assert!(f.contains("touchHLE_fragOutput[1] = texture(s, uv)"));
+        assert!(!f.contains("#extension GL_EXT_draw_buffers"));
+    }
+
+    #[test]
+    fn core_preserves_version_guards_and_es3_declared_outputs() {
+        let f = translate_glsl_es_to_330(
+            "// header\n#version 300 es\n#if defined(GL_ES) && __VERSION__ >= 300\nlayout(location=0) out vec4 color;\n#endif", false);
+        assert!(f.contains("#define touchHLE_ES_VERSION 300"));
+        assert!(f.contains("#if defined(touchHLE_GLSL_ES) && touchHLE_ES_VERSION >= 300"));
+        assert!(f.contains("layout(location=0) out vec4 color;"));
+        assert!(!f.contains("touchHLE_fragOutput"));
+    }
+
+    #[test]
+    fn patches_shadow_sampler_extension_by_shader_stage() {
+        let src = "#version 100\n#  extension GL_EXT_shadow_samplers : require\nvoid main() {}\n";
+        let vertex = patch_shadow_samplers_extension(src, true, false);
+        assert!(!vertex.contains("GL_EXT_shadow_samplers"));
+        assert_eq!(vertex, "#version 100\n\nvoid main() {}\n");
+
+        let supported_fragment = patch_shadow_samplers_extension(src, false, true);
+        assert!(supported_fragment.contains("#  extension GL_EXT_shadow_samplers : require"));
+    }
+
+    #[test]
+    fn emulates_shadow_sampler_when_the_host_lacks_the_extension() {
+        let src = "#version 100\n#define FRAGMENT\n#extension GL_EXT_shadow_samplers : require\nprecision highp float;\nuniform highp sampler2DShadow u_shadowMap;\nvoid main() { highp float result = shadow2DEXT(u_shadowMap, vec3(0.5)); gl_FragColor = vec4(result); }\n";
+        let patched = patch_shadow_samplers_extension(src, false, false);
+        assert!(!patched.contains("GL_EXT_shadow_samplers"));
+        assert!(!patched.contains("sampler2DShadow"));
+        assert!(patched.contains("uniform highp sampler2D u_shadowMap;"));
+        assert!(patched.contains("touchHLE_shadow2DEXT(u_shadowMap, vec3(0.5))"));
+        assert!(patched.contains("texture2D(shadow_map, shadow_coord.xy).r"));
+        assert!(patched.contains("step(shadow_coord.z, depth)"));
+        assert!(
+            patched.find("highp float touchHLE_shadow2DEXT").unwrap()
+                < patched.find("void main").unwrap()
+        );
+    }
 
     #[test]
     fn rewrites_version_directive() {

@@ -16,9 +16,10 @@ use super::{
     IMP, SEL,
 };
 use crate::bundle;
+use crate::fastmap::FxHashMap;
 use crate::mach_o::MachO;
 use crate::mem::{
-    guest_size_of, ConstPtr, ConstVoidPtr, GuestUSize, Mem, MutVoidPtr, Ptr, SafeRead,
+    guest_size_of, ConstPtr, ConstVoidPtr, GuestUSize, Mem, MutPtr, MutVoidPtr, Ptr, SafeRead,
 };
 use std::collections::{HashMap, VecDeque};
 
@@ -31,6 +32,13 @@ use std::collections::{HashMap, VecDeque};
 /// get the same unidirectional type safety.
 pub type Class = id;
 
+#[derive(Copy, Clone)]
+pub(super) struct IvarInfo {
+    pub(super) offset: ConstPtr<GuestUSize>,
+    pub(super) alignment: u32,
+    pub(super) metadata: ConstVoidPtr,
+}
+
 /// Our internal representation of a class, e.g. this is where `objc_msgSend`
 /// will look up method implementations.
 ///
@@ -40,15 +48,21 @@ pub(super) struct ClassHostObject {
     pub(super) name: String,
     pub(super) is_metaclass: bool,
     pub(super) superclass: Class,
-    pub(super) methods: HashMap<SEL, IMP>,
-    pub(super) guest_method_signatures: HashMap<SEL, ConstPtr<u8>>,
-    /// Maps ivar name to a tuple of an offset (as pointer) and an alignment.
-    /// (Alignment is used during ivar reconciliation.)
-    pub(super) ivars: HashMap<String, (ConstPtr<GuestUSize>, u32)>,
+    pub(super) methods: FxHashMap<SEL, IMP>,
+    pub(super) guest_method_signatures: FxHashMap<SEL, ConstPtr<u8>>,
+    /// Maps ivar names to metadata used by Objective-C runtime ivar APIs.
+    pub(super) ivars: HashMap<String, IvarInfo>,
+    /// Scalar encodings/sizes for read-only trainer field identification.
+    pub(super) scalar_ivars: HashMap<String, (u8, u32)>,
     /// Maps declared @property name to the guest-memory pointer of its
     /// `property_t` entry (as read from the binary's property list).
     /// This is what `class_getProperty` queries.
     pub(super) properties: HashMap<String, ConstVoidPtr>,
+    /// Protocols directly adopted by the class or one of its categories.
+    pub(super) protocols: Vec<id>,
+    /// Whether this class comes from the app binary, so that `protocols` is
+    /// complete. touchHLE doesn't model which protocols host classes adopt.
+    pub(super) is_from_bin: bool,
     /// Offset into the allocated memory for the object where the ivars of
     /// instances of this class or metaclass (respectively: normal objects or
     /// classes) should live. This is always >= the value in the superclass.
@@ -56,6 +70,11 @@ pub(super) struct ClassHostObject {
     /// Size of the allocated memory for instances of this class or metaclass.
     /// This is always >= the value in the superclass.
     pub(super) instance_size: GuestUSize,
+    /// Dynamic pairs are unpublished while their ivars are being constructed.
+    pub(super) is_constructing: bool,
+    pub(super) is_dynamic: bool,
+    /// Runtime-owned ivar metadata and strings, freed with a dynamic class.
+    pub(super) dynamic_allocations: Vec<MutVoidPtr>,
 }
 impl HostObject for ClassHostObject {}
 
@@ -90,9 +109,18 @@ struct class_t {
     superclass: Class,
     _cache: ConstVoidPtr,
     _vtable: ConstVoidPtr,
-    data: ConstPtr<class_rw_t>,
+    data_bits: u32,
 }
 unsafe impl SafeRead for class_t {}
+
+impl class_t {
+    /// The low two bits describe Swift ABI variants on 32-bit iOS.
+    /// Apple's class_data_bits_t::data() masks them with FAST_DATA_MASK.
+    /// https://github.com/apple-oss-distributions/objc4/blob/objc4-779.1/runtime/objc-runtime-new.h
+    fn data(&self) -> ConstPtr<class_rw_t> {
+        Ptr::from_bits(self.data_bits & 0xffff_fffc)
+    }
+}
 
 /// The layout of the main class data in an app binary.
 ///
@@ -106,7 +134,7 @@ struct class_rw_t {
     _reserved: u32,
     name: ConstPtr<u8>,
     base_methods: ConstPtr<method_list_t>,
-    _base_protocols: ConstVoidPtr, // protocol list (TODO)
+    base_protocols: ConstVoidPtr,
     ivars: ConstPtr<ivar_list_t>,
     _weak_ivar_layout: u32,
     _base_properties: ConstVoidPtr, // property list (TODO)
@@ -122,10 +150,22 @@ struct category_t {
     class: Class,
     instance_methods: ConstPtr<method_list_t>,
     class_methods: ConstPtr<method_list_t>,
-    _protocols: ConstVoidPtr,     // protocol list (TODO)
+    protocols: ConstVoidPtr,
     _property_list: ConstVoidPtr, // property list (TODO)
 }
 unsafe impl SafeRead for category_t {}
+
+fn protocol_list_entries(mem: &Mem, protocol_list: ConstVoidPtr) -> Vec<id> {
+    if protocol_list.is_null() {
+        return Vec::new();
+    }
+    let list: ConstPtr<u32> = protocol_list.cast();
+    let count = mem.read(list).min(256);
+    (0..count)
+        .map(|index| Ptr::from_bits(mem.read(list + 1 + index)))
+        .filter(|protocol: &id| !protocol.is_null())
+        .collect()
+}
 
 /// A template for a class defined with [objc_classes].
 ///
@@ -309,23 +349,29 @@ impl ClassHostObject {
             instance_start: size,
             instance_size: size,
             ivars: HashMap::default(),
+            scalar_ivars: Default::default(),
             properties: HashMap::default(),
+            protocols: Vec::new(),
+            is_from_bin: false,
+            is_constructing: false,
+            is_dynamic: false,
+            dynamic_allocations: Vec::new(),
         }
     }
 
     fn from_bin(class: Class, is_metaclass: bool, mem: &Mem, objc: &mut ObjC) -> Self {
-        let class_t {
-            superclass, data, ..
-        } = mem.read(class.cast());
+        let class_struct: class_t = mem.read(class.cast());
+        let superclass = class_struct.superclass;
         let class_rw_t {
             instance_start,
             instance_size,
             name,
             base_methods,
+            base_protocols,
             ivars,
             _base_properties,
             ..
-        } = mem.read(data);
+        } = mem.read(class_struct.data());
         // Apple's Objective-C 2.0 runtime stores `class_rw_t.name` as a
         // pointer to a NUL-terminated UTF-8 C string in `__objc_classname`
         // (see <objc/runtime.h> and `class_getName`). Some real-world
@@ -344,10 +390,7 @@ impl ClassHostObject {
                     class,
                     name,
                 );
-                format!(
-                    "_touchHLE_UnreadableClass_{:08x}",
-                    class.to_bits()
-                )
+                format!("_touchHLE_UnreadableClass_{:08x}", class.to_bits())
             }
         };
 
@@ -355,12 +398,18 @@ impl ClassHostObject {
             name,
             is_metaclass,
             superclass,
-            methods: HashMap::new(),
-            guest_method_signatures: HashMap::new(),
+            methods: FxHashMap::default(),
+            guest_method_signatures: FxHashMap::default(),
             instance_start,
             instance_size,
             ivars: HashMap::new(),
+            scalar_ivars: Default::default(),
             properties: HashMap::new(),
+            protocols: protocol_list_entries(mem, base_protocols),
+            is_from_bin: true,
+            is_constructing: false,
+            is_dynamic: false,
+            dynamic_allocations: Vec::new(),
         };
         if !base_methods.is_null() {
             host_object.add_methods_from_bin(base_methods, mem, objc);
@@ -388,8 +437,8 @@ fn substitute_classes(
     class: Class,
     metaclass: Class,
 ) -> Option<(Box<FakeClass>, Box<FakeClass>)> {
-    let class_t { data, .. } = mem.read(class.cast());
-    let class_rw_t { name, .. } = mem.read(data);
+    let class_struct: class_t = mem.read(class.cast());
+    let class_rw_t { name, .. } = mem.read(class_struct.data());
     // If the class name bytes aren't valid UTF-8 the metadata is almost
     // certainly corrupt / still-encrypted (see comment in
     // `ClassHostObject::from_bin`). Don't try to fake-substitute such a
@@ -400,10 +449,18 @@ fn substitute_classes(
     };
     // Substitute classes that seem to be from various third-party advertising
     // or social network SDKs.
-    if !(name.starts_with("AdMob")
+    if !(
+        name.starts_with("AdMob")
         || name.starts_with("AltAds")
         || name.starts_with("Mobclix")
-        || name.starts_with("FB") // Facebook
+        // Note: the Facebook SDK namespace ("FB…") is deliberately *not*
+        // substituted here. Classes handled by this function come from the
+        // app's own binary, so a bundled Facebook SDK (e.g. the 3.x SDK inside
+        // Subway Surfers 1.11.0) has real, working code. Faking it turns
+        // `+[FBSession activeSession]` into nil, the app's `FacebookSession`
+        // wrapper then dereferences it, Unity throws, and mono ends up in its
+        // internal `g_assert_not_reached` trap. Classes that are only *looked
+        // up* and never shipped with the app are still faked by `link_class`.
         || name.starts_with("Flurry")
         || name.starts_with("OpenFeint")
         || name.starts_with("Tapjoy")
@@ -416,7 +473,16 @@ fn substitute_classes(
         || name.starts_with("ALEvent") // AppLovin events
         || name.starts_with("ALIncentivized") // AppLovin incentivized ads
         || name.starts_with("ALTargeting") // AppLovin targeting
-        || name.starts_with("ALPrivacy") // AppLovin privacy settings
+        || name.starts_with("ALPrivacy")
+        // AppLovin privacy settings
+        || name.starts_with("Everyplay")
+        // Everyplay gameplay video-recording SDK. Its capture proxy hooks the
+        // GL context and installs a CCGLView frame-completion handler that
+        // re-renders every frame through APPLE fence sync objects. Under
+        // touchHLE that handler spins forever inside -[CCGLView presentFrame],
+        // so the game never gets past its first frame. Recording is optional,
+        // so faking the whole Everyplay class namespace (messages behave as if
+        // sent to nil) disables capture and lets the game run.
     )
     // <-- ДОБАВЛЕНО ЗДЕСЬ
     {
@@ -431,11 +497,11 @@ fn substitute_classes(
     }
 
     {
-        let class_t { data, .. } = mem.read(metaclass.cast());
+        let class_struct: class_t = mem.read(metaclass.cast());
         let class_rw_t {
             name: metaclass_name,
             ..
-        } = mem.read(data);
+        } = mem.read(class_struct.data());
         // Same defensive handling as the class-name read above. In Apple's
         // runtime, `class_getName(cls) == class_getName(object_getClass(cls))`,
         // but a corrupt binary can violate that invariant; an `assert!`
@@ -454,7 +520,7 @@ fn substitute_classes(
         }
     }
 
-    log!(
+    log_dbg!(
         "Note: substituting fake class for {} to improve compatibility",
         name
     );
@@ -547,8 +613,7 @@ impl ObjC {
             let Some(host_object) = self.get_host_object(class) else {
                 continue;
             };
-            let Some(class_host_object) =
-                host_object.as_any().downcast_ref::<ClassHostObject>()
+            let Some(class_host_object) = host_object.as_any().downcast_ref::<ClassHostObject>()
             else {
                 continue;
             };
@@ -754,9 +819,25 @@ impl ObjC {
 
         assert!(list.size % 4 == 0);
         let base: ConstPtr<Class> = Ptr::from_bits(list.addr);
-        for i in 0..(list.size / 4) {
+        let total_entries = list.size / 4;
+        let mut garbage_entries: u32 = 0;
+        for i in 0..total_entries {
             let class = mem.read(base + i);
             let metaclass = Self::read_isa(class, mem);
+
+            // A truncated Mach-O (e.g. Bug Heroes Quest's trimmed armv6 slice,
+            // whose __DATA is entirely past EOF and therefore zero-filled) can
+            // have __objc_classlist entries pointing into zeroed memory: the
+            // class pointer itself reads as nil, or the class struct is zeroed
+            // so its isa (the metaclass) reads as nil. A real class always has
+            // both. Skip garbage entries *before* anything else: registering a
+            // nil object is a no-op in register_static_object, so the name
+            // would still be inserted into `self.classes` below and the
+            // inheritance pass would panic on `get_host_object(nil).unwrap()`.
+            if class == nil || metaclass == nil {
+                garbage_entries += 1;
+                continue;
+            }
 
             let name = if let Some(fakes) = substitute_classes(bundle, mem, class, metaclass) {
                 let (class_host_object, metaclass_host_object) = fakes;
@@ -814,6 +895,23 @@ impl ObjC {
             self.classes.insert(name.to_string(), class);
         }
 
+        if garbage_entries > 0 {
+            log!(
+                "Warning: register_bin_classes: {garbage_entries} of {total_entries} ObjC class entries were garbage (truncated/zero-filled binary — the .ipa is likely damaged); the app may fail to start or misbehave."
+            );
+        }
+    }
+
+    pub(crate) fn reconcile_bin_class_ivars(&mut self, mem: &mut Mem) {
+        // Host classes are linked lazily. A class list can be empty, contain
+        // only independent roots, or have every entry skipped above. In those
+        // cases non-lazy symbol binding need not have loaded NSObject at all.
+        // Materialize the real host implementation before building the graph,
+        // rather than assuming a guest class import has already done so.
+        // get_known_class preserves an already registered class and its identity;
+        // it does not reparent independent guest roots to NSObject.
+        self.get_known_class("NSObject", mem);
+
         let mut queue = VecDeque::<Class>::new();
         let mut found_ns_object = false;
         // Second pass to build an inverted inheritance graph
@@ -858,14 +956,43 @@ impl ObjC {
         while !queue.is_empty() {
             let next = queue.pop_front().unwrap();
             let (need, mut diff) = self.need_ivar_reconciliation(next);
+            if crate::env_flag_cached!("TOUCHHLE_TRACE_IVARS") {
+                let (class_name, superclass, instance_start, instance_size) = {
+                    let host = self.borrow::<ClassHostObject>(next);
+                    (
+                        host.name.clone(),
+                        host.superclass,
+                        host.instance_start,
+                        host.instance_size,
+                    )
+                };
+                if class_name.starts_with("CC") {
+                    let superclass_size = if superclass == nil {
+                        0
+                    } else {
+                        self.borrow::<ClassHostObject>(superclass).instance_size
+                    };
+                    log!(
+                        "IVAR-LAYOUT class={} start={} size={} superclass_size={} need={} diff={}",
+                        class_name,
+                        instance_start,
+                        instance_size,
+                        superclass_size,
+                        need,
+                        diff
+                    );
+                }
+            }
             if need {
-                let ClassHostObject {
-                    name, superclass, ..
-                } = self.borrow(next);
+                let (name, superclass) = {
+                    let host = self.borrow::<ClassHostObject>(next);
+                    (host.name.clone(), host.superclass)
+                };
+                let superclass_name = self.borrow::<ClassHostObject>(superclass).name.clone();
                 log_dbg!(
                     "Class {} need ivar reconciliation with superclass {}!",
                     name,
-                    &self.borrow::<ClassHostObject>(*superclass).name
+                    superclass_name
                 );
                 let ClassHostObject {
                     ref mut instance_start,
@@ -876,18 +1003,39 @@ impl ObjC {
 
                 if !ivars.is_empty() {
                     let mut max_alignment: u32 = 1;
-                    for (offset, align) in ivars.values() {
-                        if !offset.is_null() {
-                            max_alignment = max_alignment.max(*align);
+                    for ivar in ivars.values() {
+                        if !ivar.offset.is_null() {
+                            max_alignment = max_alignment.max(ivar.alignment);
                         }
                     }
 
                     let align_mask = max_alignment - 1;
                     diff = (diff + align_mask) & !align_mask;
 
-                    for (offset, _) in ivars.values_mut() {
-                        if !offset.is_null() {
-                            *offset = Ptr::from_bits((*offset).to_bits() + diff);
+                    for ivar in ivars.values() {
+                        if !ivar.offset.is_null() {
+                            let old_offset = mem.read(ivar.offset);
+                            if let Some(adjusted_offset) = old_offset.checked_add(diff) {
+                                if crate::env_flag_cached!("TOUCHHLE_TRACE_IVARS")
+                                    && name.starts_with("CC")
+                                {
+                                    log!(
+                                        "IVAR-OFFSET class={} slot={:?} old={} diff={} new={}",
+                                        name,
+                                        ivar.offset,
+                                        old_offset,
+                                        diff,
+                                        adjusted_offset
+                                    );
+                                }
+                                mem.write(ivar.offset.cast_mut(), adjusted_offset);
+                            } else {
+                                log!(
+                                    "Warning: class {} ivar offset overflow while reconciling by {} bytes; leaving offset unchanged.",
+                                    name,
+                                    diff
+                                );
+                            }
                         }
                     }
                 }
@@ -1041,6 +1189,29 @@ impl ObjC {
                 }
             };
             let class = data.class;
+            let category_protocol_list = data.protocols;
+            // In a truncated binary the category entry itself can live in
+            // zero-filled memory (nil/garbage class pointer), or it can target
+            // a class that was skipped as garbage in register_bin_classes.
+            // Skip instead of panicking on get_host_object().unwrap().
+            if class == nil || !self.objects.contains_key(&class) {
+                log!(
+                    "Warning: register_bin_categories: skipping category #{i} — its class ({class:?}) is nil or was not registered (truncated binary)"
+                );
+                continue;
+            }
+            let category_protocols = protocol_list_entries(mem, category_protocol_list);
+            let is_class_host_object = self
+                .get_host_object(class)
+                .is_some_and(|host| host.as_any().is::<ClassHostObject>());
+            if is_class_host_object {
+                let class_host_object = self.borrow_mut::<ClassHostObject>(class);
+                for protocol in category_protocols {
+                    if !class_host_object.protocols.contains(&protocol) {
+                        class_host_object.protocols.push(protocol);
+                    }
+                }
+            }
             let metaclass = Self::read_isa(class, mem);
             for (class, methods) in [
                 (class, data.instance_methods),
@@ -1068,7 +1239,13 @@ impl ObjC {
                         instance_start: Default::default(),
                         instance_size: Default::default(),
                         ivars: Default::default(),
+                        scalar_ivars: Default::default(),
                         properties: Default::default(),
+                        protocols: Default::default(),
+                        is_from_bin: Default::default(),
+                        is_constructing: false,
+                        is_dynamic: false,
+                        dynamic_allocations: Vec::new(),
                     },
                 );
                 log_dbg!(
@@ -1161,6 +1338,61 @@ impl ObjC {
         })
     }
 
+    /// Whether instances of `class` conform to `protocol`, a `protocol_t` from
+    /// the app binary (touchHLE doesn't fix up protocol references, so that's
+    /// what `@protocol()` gives). Protocols are compared by name. Returns
+    /// `None` if this can't be known because the class inherits from a host
+    /// class other than `NSObject`.
+    pub fn class_conforms_to_bin_protocol(
+        &self,
+        mem: &Mem,
+        class: Class,
+        protocol: id,
+    ) -> Option<bool> {
+        if protocol == nil {
+            return Some(false);
+        }
+        let name_ptr = protocol_get_name(mem, protocol);
+        if name_ptr.is_null() {
+            return None;
+        }
+        let name = mem.cstr_at(name_ptr);
+        if name == b"NSObject" {
+            return Some(true);
+        }
+        let mut class = class;
+        while class != nil {
+            let ClassHostObject {
+                name: class_name,
+                protocols,
+                is_from_bin,
+                superclass,
+                ..
+            } = self.get_host_object(class)?.as_any().downcast_ref()?;
+            if protocols
+                .iter()
+                .any(|&adopted| protocol_adopts_protocol_named(mem, adopted, name, 0))
+            {
+                return Some(true);
+            }
+            if !is_from_bin {
+                return if class_name == "NSObject" {
+                    Some(false)
+                } else {
+                    None
+                };
+            }
+            class = *superclass;
+        }
+        Some(false)
+    }
+
+    pub fn class_is_metaclass(&self, class: Class) -> bool {
+        self.get_host_object(class)
+            .and_then(|host_object| host_object.as_any().downcast_ref::<ClassHostObject>())
+            .is_some_and(|class| class.is_metaclass)
+    }
+
     pub fn get_superclass(&self, class: Class) -> Class {
         let &ClassHostObject { superclass, .. } = self.borrow(class);
         superclass
@@ -1200,66 +1432,6 @@ pub fn objc_getClass(env: &mut crate::Environment, name: ConstPtr<u8>) -> Class 
     nil
 }
 
-pub fn objc_begin_catch(env: &mut crate::Environment, name: ConstPtr<u8>) -> Class {
-    if name.is_null() {
-        return nil;
-    }
-
-    let name_str = match env.mem.cstr_at_utf8(name) {
-        Ok(s) => s.to_string(),
-        Err(_) => return nil,
-    };
-    if let Some(class) = env.objc.get_class(&name_str, false, &env.mem) {
-        return class;
-    }
-
-    if ObjC::find_template(&name_str).is_some() {
-        return env.objc.link_class(&name_str, false, &mut env.mem);
-    }
-
-    nil
-}
-
-pub fn objc_end_catch(env: &mut crate::Environment, name: ConstPtr<u8>) -> Class {
-    if name.is_null() {
-        return nil;
-    }
-
-    let name_str = match env.mem.cstr_at_utf8(name) {
-        Ok(s) => s.to_string(),
-        Err(_) => return nil,
-    };
-    if let Some(class) = env.objc.get_class(&name_str, false, &env.mem) {
-        return class;
-    }
-
-    if ObjC::find_template(&name_str).is_some() {
-        return env.objc.link_class(&name_str, false, &mut env.mem);
-    }
-
-    nil
-}
-
-pub fn objc_exception_throw(env: &mut crate::Environment, name: ConstPtr<u8>) -> Class {
-    if name.is_null() {
-        return nil;
-    }
-
-    let name_str = match env.mem.cstr_at_utf8(name) {
-        Ok(s) => s.to_string(),
-        Err(_) => return nil,
-    };
-    if let Some(class) = env.objc.get_class(&name_str, false, &env.mem) {
-        return class;
-    }
-
-    if ObjC::find_template(&name_str).is_some() {
-        return env.objc.link_class(&name_str, false, &mut env.mem);
-    }
-
-    nil
-}
-
 pub fn object_getClassName(env: &mut crate::Environment, obj: id) -> Class {
     if obj.is_null() {
         return nil;
@@ -1267,6 +1439,16 @@ pub fn object_getClassName(env: &mut crate::Environment, obj: id) -> Class {
 
     let objc_obj: objc_object = env.mem.read(obj.cast());
     objc_obj.isa
+}
+
+/// https://developer.apple.com/documentation/objectivec/object_setclass(_:_:)
+pub fn object_setClass(env: &mut crate::Environment, object: id, class: Class) -> Class {
+    if object == nil {
+        return nil;
+    }
+    let previous = super::ObjC::read_isa(object, &env.mem);
+    env.mem.write(object.cast::<Class>(), class);
+    previous
 }
 
 pub fn object_getClass(env: &mut crate::Environment, obj: id) -> Class {
@@ -1278,97 +1460,33 @@ pub fn object_getClass(env: &mut crate::Environment, obj: id) -> Class {
     objc_obj.isa
 }
 
-pub fn objc_retainAutoreleasedReturnValue(
-    env: &mut crate::Environment,
-    name: ConstPtr<u8>,
-) -> Class {
-    if name.is_null() {
-        return nil;
-    }
-
-    let name_str = match env.mem.cstr_at_utf8(name) {
-        Ok(s) => s.to_string(),
-        Err(_) => return nil,
-    };
-    if let Some(class) = env.objc.get_class(&name_str, false, &env.mem) {
-        return class;
-    }
-
-    if ObjC::find_template(&name_str).is_some() {
-        return env.objc.link_class(&name_str, false, &mut env.mem);
-    }
-
-    nil
+/// ARC return-value helpers use the ordinary retain/autorelease fallback.
+/// We do not implement the caller/callee optimisation that elides the pair.
+/// Their argument is an object, not a C string naming an Objective-C class.
+pub fn objc_retainAutoreleasedReturnValue(env: &mut crate::Environment, obj: id) -> id {
+    crate::objc::retain(env, obj)
 }
 
-pub fn objc_autoreleaseReturnValue(env: &mut crate::Environment, name: ConstPtr<u8>) -> Class {
-    if name.is_null() {
-        return nil;
-    }
-
-    let name_str = match env.mem.cstr_at_utf8(name) {
-        Ok(s) => s.to_string(),
-        Err(_) => return nil,
-    };
-    if let Some(class) = env.objc.get_class(&name_str, false, &env.mem) {
-        return class;
-    }
-
-    if ObjC::find_template(&name_str).is_some() {
-        return env.objc.link_class(&name_str, false, &mut env.mem);
-    }
-
-    nil
+pub fn objc_autoreleaseReturnValue(env: &mut crate::Environment, obj: id) -> id {
+    crate::objc::autorelease(env, obj)
 }
 
-pub fn objc_retainAutoreleaseReturnValue(
-    env: &mut crate::Environment,
-    name: ConstPtr<u8>,
-) -> Class {
-    if name.is_null() {
-        return nil;
-    }
-
-    let name_str = match env.mem.cstr_at_utf8(name) {
-        Ok(s) => s.to_string(),
-        Err(_) => return nil,
-    };
-    if let Some(class) = env.objc.get_class(&name_str, false, &env.mem) {
-        return class;
-    }
-
-    if ObjC::find_template(&name_str).is_some() {
-        return env.objc.link_class(&name_str, false, &mut env.mem);
-    }
-
-    nil
+pub fn objc_retainAutoreleaseReturnValue(env: &mut crate::Environment, obj: id) -> id {
+    objc_retainAutorelease(env, obj)
 }
 
-pub fn objc_autoreleasePoolPush(env: &mut crate::Environment, name: ConstPtr<u8>) -> Class {
-    if name.is_null() {
-        return nil;
-    }
-
-    let name_str = match env.mem.cstr_at_utf8(name) {
-        Ok(s) => s.to_string(),
-        Err(_) => return nil,
-    };
-    if let Some(class) = env.objc.get_class(&name_str, false, &env.mem) {
-        return class;
-    }
-
-    if ObjC::find_template(&name_str).is_some() {
-        return env.objc.link_class(&name_str, false, &mut env.mem);
-    }
-
-    nil
+/// The opaque token is a retained NSAutoreleasePool. Its implementation
+/// already tracks nested pools per guest thread and drains inner pools first.
+pub fn objc_autoreleasePoolPush(env: &mut crate::Environment) -> MutVoidPtr {
+    let pool: id = crate::objc::msg_class![env; NSAutoreleasePool new];
+    pool.cast_void()
 }
 
-pub fn objc_autoreleasePoolPop(_env: &mut crate::Environment, _context: MutVoidPtr) {
-    // touchHLE manages autorelease pools through NSAutoreleasePool objects, so
-    // the matching `objc_autoreleasePoolPush` is a no-op stub that returns
-    // nil, and there is nothing to drain here. iPhone OS 2.x/3.x apps target
-    // this path very rarely (it's primarily used by ARC).
+pub fn objc_autoreleasePoolPop(env: &mut crate::Environment, context: MutVoidPtr) {
+    if !context.is_null() {
+        let pool: id = context.cast();
+        let (): () = crate::objc::msg![env; pool drain];
+    }
 }
 
 pub fn class_getSuperclass(env: &mut crate::Environment, cls: Class) -> Class {
@@ -1378,27 +1496,37 @@ pub fn class_getSuperclass(env: &mut crate::Environment, cls: Class) -> Class {
     env.objc.get_superclass(cls)
 }
 
-pub fn class_getInstanceSize(env: &mut crate::Environment, cls: Class, name: SEL) -> ConstVoidPtr {
+/// The instance's ivar storage rounded to a guest pointer boundary.
+/// https://github.com/apple-oss-distributions/objc4/blob/objc4-779.1/runtime/objc-class.mm
+pub fn class_getInstanceSize(env: &mut crate::Environment, cls: Class) -> GuestUSize {
     if cls.is_null() {
-        return ConstVoidPtr::null();
+        return 0;
     }
+    let size = env.objc.class_instance_size(cls);
+    size.checked_add(3).expect("Class instance size overflows") & !3
+}
 
-    let mut curr = cls;
-    while !curr.is_null() {
-        if let Some(host_obj) = env.objc.get_host_object(curr) {
-            if let Some(class_obj) = host_obj.as_any().downcast_ref::<ClassHostObject>() {
-                if class_obj.methods.contains_key(&name) {
-                    return curr.cast_const().cast();
-                }
-            }
-        }
-        let next = env.objc.get_superclass(curr);
-        if next == curr {
-            break;
-        }
-        curr = next;
+/// Allocate zeroed instance storage without sending +alloc or -init.
+/// Apple's runtime reserves at least 16 bytes and runs C++ constructors.
+/// https://github.com/apple-oss-distributions/objc4/blob/objc4-779.1/runtime/objc-runtime-new.mm
+pub fn class_createInstance(
+    env: &mut crate::Environment,
+    cls: Class,
+    extra_bytes: GuestUSize,
+) -> id {
+    if cls == nil {
+        return nil;
     }
-    ConstVoidPtr::null()
+    let Some(size) = class_getInstanceSize(env, cls).checked_add(extra_bytes) else {
+        return nil;
+    };
+    let object = env.objc.alloc_object_sized(
+        cls,
+        size.max(16),
+        Box::new(super::TrivialHostObject),
+        &mut env.mem,
+    );
+    crate::frameworks::foundation::ns_object::invoke_cxx_constructors(env, object)
 }
 
 // ──────────────────────────────────────────────────────────────────
@@ -1438,7 +1566,11 @@ fn find_defining_class(env: &crate::Environment, cls: Class, sel: SEL) -> Class 
 
 /// Get-or-create the stable opaque `Method` handle for a (defining class,
 /// selector) pair.
-fn method_handle_for(env: &mut crate::Environment, defining_class: Class, sel: SEL) -> ConstVoidPtr {
+fn method_handle_for(
+    env: &mut crate::Environment,
+    defining_class: Class,
+    sel: SEL,
+) -> ConstVoidPtr {
     if let Some(&existing) = env.objc.method_handles.get(&(defining_class, sel)) {
         return existing.cast_const();
     }
@@ -1446,9 +1578,7 @@ fn method_handle_for(env: &mut crate::Environment, defining_class: Class, sel: S
     env.mem.write(handle, defining_class.to_bits());
     env.mem.write(handle + 1, sel.to_bits());
     let vp: MutVoidPtr = handle.cast();
-    env.objc
-        .method_handles
-        .insert((defining_class, sel), vp);
+    env.objc.method_handles.insert((defining_class, sel), vp);
     vp.cast_const()
 }
 
@@ -1491,18 +1621,37 @@ fn set_imp_at(env: &mut crate::Environment, cls: Class, sel: SEL, imp: IMP) {
 /// Convert an [IMP] into the guest pointer that Apple's `IMP` type is (a
 /// function pointer). Guest implementations expose their real code address;
 /// host (Rust-backed) implementations have no guest address, so we mint a
-/// stable token pointer for the (class, selector) and remember which host
-/// IMP it stands for, allowing it to be round-tripped back through
+/// stable, callable stub for the host IMP and remember which IMP it stands
+/// for, allowing it to be round-tripped back through
 /// `method_setImplementation` / `method_exchangeImplementations`.
-fn imp_to_guest_ptr(env: &mut crate::Environment, cls: Class, sel: SEL, imp: IMP) -> ConstVoidPtr {
+fn imp_to_guest_ptr(
+    env: &mut crate::Environment,
+    _cls: Class,
+    _sel: SEL,
+    imp: IMP,
+) -> ConstVoidPtr {
     match imp {
         IMP::Guest(gf) => gf.to_ptr(),
-        IMP::Host(_) => {
-            let token = if let Some(&t) = env.objc.host_imp_tokens.get(&(cls, sel)) {
+        IMP::Host(host_imp) => {
+            // The token must be callable: swizzling code commonly stores the
+            // original IMP and later calls it directly (Firebase Analytics'
+            // screen tracking does this for -[UIViewController viewDidAppear:]).
+            // So it is a real SVC stub that calls the host implementation with
+            // the caller's registers, just like a message send would. Tokens
+            // are keyed by the implementation itself rather than by
+            // (class, selector), because a stub keeps calling the host
+            // function it was made for even after the method is swizzled.
+            let key = host_imp as *const dyn HostIMP as *const () as usize;
+            let token = if let Some(&t) = env.objc.host_imp_tokens.get(&key) {
                 t
             } else {
-                let t = env.mem.alloc(4);
-                env.objc.host_imp_tokens.insert((cls, sel), t);
+                let stub = env
+                    .dyld
+                    .create_guest_function(&mut env.mem, "[host IMP]", host_imp);
+                env.cpu
+                    .invalidate_cache_range(stub.addr_without_thumb_bit(), 8);
+                let t = MutVoidPtr::from_bits(stub.addr_with_thumb_bit());
+                env.objc.host_imp_tokens.insert(key, t);
                 t
             };
             env.objc.imp_tokens.insert(token.to_bits(), imp);
@@ -1521,9 +1670,9 @@ fn guest_ptr_to_imp(env: &crate::Environment, imp: ConstVoidPtr) -> Option<IMP> 
     if let Some(host_imp) = env.objc.imp_tokens.get(&imp.to_bits()) {
         return Some(*host_imp);
     }
-    Some(IMP::Guest(crate::abi::GuestFunction::from_addr_with_thumb_bit(
-        imp.to_bits(),
-    )))
+    Some(IMP::Guest(
+        crate::abi::GuestFunction::from_addr_with_thumb_bit(imp.to_bits()),
+    ))
 }
 
 /// `Method class_getInstanceMethod(Class cls, SEL name)`
@@ -1561,11 +1710,7 @@ pub fn class_getInstanceMethod(
 /// guests that use this entry point to gate optional behaviour
 /// (e.g. `class_respondsToSelector([NSString class], @selector(...))` for
 /// runtime-availability checks in older SDKs).
-pub fn class_respondsToSelector(
-    env: &mut crate::Environment,
-    cls: Class,
-    sel: SEL,
-) -> bool {
+pub fn class_respondsToSelector(env: &mut crate::Environment, cls: Class, sel: SEL) -> bool {
     if cls.is_null() || sel.is_null() {
         return false;
     }
@@ -1661,6 +1806,152 @@ pub fn method_getTypeEncoding(env: &mut crate::Environment, m: ConstVoidPtr) -> 
     }
 }
 
+/// The method's type-encoding string as host bytes, if one is recorded.
+fn method_type_encoding_bytes(env: &mut crate::Environment, m: ConstVoidPtr) -> Option<Vec<u8>> {
+    let types = method_getTypeEncoding(env, m);
+    if types.is_null() {
+        return None;
+    }
+    Some(env.mem.cstr_at(types.cast()).to_vec())
+}
+
+/// Copy `bytes` into a fresh `malloc`-compatible, NUL-terminated guest
+/// string, as the `method_copy*Type` functions must return.
+fn copy_type_string_to_guest(env: &mut crate::Environment, bytes: &[u8]) -> ConstVoidPtr {
+    env.mem.alloc_and_write_cstr(bytes).cast_const().cast()
+}
+
+/// `strncpy`-style copy of `bytes` into the guest buffer `dst`, as
+/// `method_getReturnType` / `method_getArgumentType` specify: the remainder
+/// of the buffer is zero-filled and the result is not NUL-terminated if
+/// `bytes` doesn't fit.
+fn strncpy_type_string_to_guest(
+    env: &mut crate::Environment,
+    bytes: &[u8],
+    dst: MutVoidPtr,
+    dst_len: GuestUSize,
+) {
+    if dst.is_null() || dst_len == 0 {
+        return;
+    }
+    let buf = env.mem.bytes_at_mut(dst.cast(), dst_len);
+    let n = bytes.len().min(buf.len());
+    buf[..n].copy_from_slice(&bytes[..n]);
+    buf[n..].fill(0);
+}
+
+/// `unsigned int method_getNumberOfArguments(Method m)`
+///
+/// Per Apple's [Objective-C Runtime Reference](https://developer.apple.com/documentation/objectivec/1418968-method_getnumberofarguments?language=objc):
+///
+/// > Returns the number of arguments accepted by a method.
+///
+/// The count includes the implicit `self` and `_cmd` arguments, and is
+/// derived from the method's type encoding exactly like objc4's
+/// `encoding_getNumberOfArguments`. Methods implemented by the host have no
+/// recorded encoding; for those the count follows from the selector (one
+/// argument per `:`, plus `self` and `_cmd`), which is the same rule
+/// `-[NSObject methodSignatureForSelector:]` uses here.
+pub fn method_getNumberOfArguments(env: &mut crate::Environment, m: ConstVoidPtr) -> u32 {
+    let Some((_cls, sel)) = method_handle_decode(env, m) else {
+        return 0;
+    };
+    if let Some(types) = method_type_encoding_bytes(env, m) {
+        return super::type_encoding::method_argument_count(&types) as u32;
+    }
+    let colons = sel.as_str(&env.mem).bytes().filter(|&b| b == b':').count();
+    (colons + 2) as u32
+}
+
+/// `char *method_copyReturnType(Method m)`
+///
+/// Per Apple's [Objective-C Runtime Reference](https://developer.apple.com/documentation/objectivec/1418783-method_copyreturntype?language=objc):
+///
+/// > Returns a string describing a method's return type. You must free the
+/// > string with `free()`.
+pub fn method_copyReturnType(env: &mut crate::Environment, m: ConstVoidPtr) -> ConstVoidPtr {
+    if method_handle_decode(env, m).is_none() {
+        return ConstVoidPtr::null();
+    }
+    let ret = method_type_encoding_bytes(env, m)
+        .and_then(|types| super::type_encoding::method_return_type(&types).map(<[u8]>::to_vec));
+    match ret {
+        Some(ret) => copy_type_string_to_guest(env, &ret),
+        None => ConstVoidPtr::null(),
+    }
+}
+
+/// `char *method_copyArgumentType(Method m, unsigned int index)`
+///
+/// Per Apple's [Objective-C Runtime Reference](https://developer.apple.com/documentation/objectivec/1418642-method_copyargumenttype?language=objc):
+///
+/// > Returns a string describing a single parameter type of a method, or
+/// > `NULL` if method has no parameter at the specified index. You must free
+/// > the string with `free()`.
+pub fn method_copyArgumentType(
+    env: &mut crate::Environment,
+    m: ConstVoidPtr,
+    index: u32,
+) -> ConstVoidPtr {
+    if method_handle_decode(env, m).is_none() {
+        return ConstVoidPtr::null();
+    }
+    let arg = method_type_encoding_bytes(env, m).and_then(|types| {
+        super::type_encoding::method_argument_type(&types, index as usize).map(<[u8]>::to_vec)
+    });
+    match arg {
+        Some(arg) => copy_type_string_to_guest(env, &arg),
+        None => ConstVoidPtr::null(),
+    }
+}
+
+/// `void method_getReturnType(Method m, char *dst, size_t dst_len)`
+///
+/// Per Apple's [Objective-C Runtime Reference](https://developer.apple.com/documentation/objectivec/1418617-method_getreturntype?language=objc):
+///
+/// > The method's return type string is copied to `dst`. `dst` is filled as
+/// > if `strncpy(dst, parameter_type, dst_len)` were called.
+pub fn method_getReturnType(
+    env: &mut crate::Environment,
+    m: ConstVoidPtr,
+    dst: MutVoidPtr,
+    dst_len: GuestUSize,
+) {
+    let ret = if method_handle_decode(env, m).is_some() {
+        method_type_encoding_bytes(env, m)
+            .and_then(|types| super::type_encoding::method_return_type(&types).map(<[u8]>::to_vec))
+    } else {
+        None
+    };
+    strncpy_type_string_to_guest(env, ret.as_deref().unwrap_or(&[]), dst, dst_len);
+}
+
+/// `void method_getArgumentType(Method m, unsigned int index, char *dst,
+///                              size_t dst_len)`
+///
+/// Per Apple's [Objective-C Runtime Reference](https://developer.apple.com/documentation/objectivec/1418989-method_getargumenttype?language=objc):
+///
+/// > The parameter type string is copied to `dst`. `dst` is filled as if
+/// > `strncpy(dst, parameter_type, dst_len)` were called. If the method
+/// > contains no parameter with that index, `dst` is filled as if
+/// > `strncpy(dst, "", dst_len)` were called.
+pub fn method_getArgumentType(
+    env: &mut crate::Environment,
+    m: ConstVoidPtr,
+    index: u32,
+    dst: MutVoidPtr,
+    dst_len: GuestUSize,
+) {
+    let arg = if method_handle_decode(env, m).is_some() {
+        method_type_encoding_bytes(env, m).and_then(|types| {
+            super::type_encoding::method_argument_type(&types, index as usize).map(<[u8]>::to_vec)
+        })
+    } else {
+        None
+    };
+    strncpy_type_string_to_guest(env, arg.as_deref().unwrap_or(&[]), dst, dst_len);
+}
+
 /// `SEL method_getName(Method m)`
 ///
 /// Per Apple's [Objective-C Runtime Reference](https://developer.apple.com/documentation/objectivec/1418758-method_getname?language=objc):
@@ -1673,27 +1964,61 @@ pub fn method_getName(env: &mut crate::Environment, m: ConstVoidPtr) -> SEL {
     }
 }
 
-pub fn objc_getMetaClass(env: &mut crate::Environment, cls: Class, name: SEL) -> ConstVoidPtr {
+/// `BOOL class_isMetaClass(Class cls)`
+///
+/// Per Apple's [Objective-C Runtime Reference](https://developer.apple.com/documentation/objectivec/1418629-class_ismetaclass):
+/// returns `YES` if `cls` is a metaclass, `NO` otherwise (including when
+/// `cls` is `Nil` or not a class at all).
+///
+/// Chrome's networking layer calls this during Objective-C runtime
+/// introspection.
+pub fn class_isMetaClass(env: &mut crate::Environment, cls: Class) -> bool {
     if cls.is_null() {
-        return ConstVoidPtr::null();
+        return false;
     }
+    if let Some(host_obj) = env.objc.get_host_object(cls) {
+        if let Some(class_obj) = host_obj.as_any().downcast_ref::<ClassHostObject>() {
+            return class_obj.is_metaclass;
+        }
+        if let Some(unimpl) = host_obj.as_any().downcast_ref::<UnimplementedClass>() {
+            return unimpl.is_metaclass;
+        }
+        if let Some(fake) = host_obj.as_any().downcast_ref::<FakeClass>() {
+            return fake.is_metaclass;
+        }
+    }
+    // Guest-defined class: read the class struct from guest memory and check
+    // the CLS_META flag in its class_rw_t data (flags bit 0x2, matching the
+    // legacy Objective-C runtime this project targets).
+    let class_t_size = std::mem::size_of::<class_t>() as GuestUSize;
+    if env
+        .mem
+        .get_bytes_fallible(cls.cast_const().cast(), class_t_size)
+        .is_none()
+    {
+        return false;
+    }
+    let class_struct: class_t = env.mem.read(cls.cast());
+    if class_struct.data().is_null() {
+        return false;
+    }
+    let rw_size = std::mem::size_of::<class_rw_t>() as GuestUSize;
+    if env
+        .mem
+        .get_bytes_fallible(class_struct.data().cast(), rw_size)
+        .is_none()
+    {
+        return false;
+    }
+    let rw: class_rw_t = env.mem.read(class_struct.data());
+    (rw._flags & 0x2) != 0
+}
 
-    let mut curr = cls;
-    while !curr.is_null() {
-        if let Some(host_obj) = env.objc.get_host_object(curr) {
-            if let Some(class_obj) = host_obj.as_any().downcast_ref::<ClassHostObject>() {
-                if class_obj.methods.contains_key(&name) {
-                    return curr.cast_const().cast();
-                }
-            }
-        }
-        let next = env.objc.get_superclass(curr);
-        if next == curr {
-            break;
-        }
-        curr = next;
-    }
-    ConstVoidPtr::null()
+/// Look up the metaclass by the class's name.
+/// https://github.com/apple-oss-distributions/objc4/blob/objc4-779.1/runtime/objc-runtime.mm
+pub fn objc_getMetaClass(env: &mut crate::Environment, name: ConstPtr<u8>) -> Class {
+    let class = objc_getClass(env, name);
+    ObjC::read_isa(class, &env.mem)
 }
 
 /// `IMP class_replaceMethod(Class cls, SEL name, IMP imp, const char *types)`
@@ -1813,8 +2138,7 @@ pub fn class_addMethod(
     // `id (*)(id, SEL, ...)` — i.e. a C function pointer. Method names
     // ending with `:` are encoded for the Thumb bit by the linker, so we
     // pass the raw bits straight through.
-    let guest_imp =
-        crate::abi::GuestFunction::from_addr_with_thumb_bit(imp.to_bits());
+    let guest_imp = crate::abi::GuestFunction::from_addr_with_thumb_bit(imp.to_bits());
 
     // Install the new method. `borrow_mut::<ClassHostObject>` walks any
     // host-object inheritance chain so this works for both classes and
@@ -1850,22 +2174,20 @@ pub fn class_addMethod(
 /// class pointer itself (matching what `class_getInstanceMethod` returns).
 /// Class methods live on the metaclass, so we resolve the metaclass first
 /// and then walk its chain looking for the selector.
-pub fn class_getClassMethod(
-    env: &mut crate::Environment,
-    cls: Class,
-    name: SEL,
-) -> ConstVoidPtr {
-    if cls.is_null() {
+pub fn class_getClassMethod(env: &mut crate::Environment, cls: Class, name: SEL) -> ConstVoidPtr {
+    if cls.is_null() || name.is_null() {
         return ConstVoidPtr::null();
     }
     // The metaclass holds the class-method table. `ObjC::read_isa` of a
     // class returns its metaclass.
     let mut curr = crate::objc::ObjC::read_isa(cls, &env.mem);
+    let mut defining = nil;
     while !curr.is_null() {
         if let Some(host_obj) = env.objc.get_host_object(curr) {
             if let Some(class_obj) = host_obj.as_any().downcast_ref::<ClassHostObject>() {
                 if class_obj.methods.contains_key(&name) {
-                    return curr.cast_const().cast();
+                    defining = curr;
+                    break;
                 }
             }
         }
@@ -1875,7 +2197,18 @@ pub fn class_getClassMethod(
         }
         curr = next;
     }
-    ConstVoidPtr::null()
+    if defining.is_null() {
+        return ConstVoidPtr::null();
+    }
+    // Like `class_getInstanceMethod`, hand out the opaque `Method` handle
+    // for the (defining metaclass, selector) pair — NOT the class pointer.
+    // Guests feed the result to `method_getImplementation` /
+    // `method_setImplementation` (the classic swizzling idiom, e.g.
+    // ObjectAL's `SynthesizeSingleton` macro replacing `+sharedInstance`);
+    // a raw class pointer fails to decode as a `Method` handle, so the
+    // swizzle silently no-ops and the guest's "method did not get
+    // swizzled" assertions fire forever.
+    method_handle_for(env, defining, name)
 }
 
 pub fn objc_retain(env: &mut crate::Environment, obj: id) -> id {
@@ -1908,27 +2241,6 @@ pub fn __objc_deallocOnMainThreadHelper(env: &mut crate::Environment, context: M
     if !obj.is_null() {
         crate::objc::release(env, obj);
     }
-}
-
-pub fn ___objc_personality_v0(
-    _env: &mut crate::Environment,
-    version: i32,
-    actions: i32,
-    exception_class: u64,
-    exception_object: MutVoidPtr,
-    context: MutVoidPtr,
-) -> i32 {
-    log!(
-        "___objc_personality_v0 called! Exception handling is not fully implemented in touchHLE.\n\
-        version: {}, actions: {}, class: {:x}, object: {:?}, context: {:?}",
-        version,
-        actions,
-        exception_class,
-        exception_object,
-        context
-    );
-    // _URC_FATAL_PHASE1_ERROR
-    3
 }
 
 /// `_objc_msgForward` — the ObjC runtime's message forwarding trampoline.
@@ -1984,15 +2296,22 @@ pub fn objc_msgForward_stret(
 /// implement it line-by-line so the reference counts of both the old
 /// and new objects stay consistent with how a non-ARC manual
 /// retain/release would have managed them.
-pub fn objc_storeStrong(
-    env: &mut crate::Environment,
-    location: crate::mem::MutPtr<id>,
-    obj: id,
-) {
+pub fn objc_storeStrong(env: &mut crate::Environment, location: crate::mem::MutPtr<id>, obj: id) {
+    static TRACE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     if location.is_null() {
         return;
     }
     let prev = env.mem.read(location);
+    if crate::env_flag_cached!("TOUCHHLE_TRACE_IVARS")
+        && TRACE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 256
+    {
+        log!(
+            "ARC-STORE location={:?} prev={:?} new={:?}",
+            location,
+            prev,
+            obj
+        );
+    }
     if prev == obj {
         return;
     }
@@ -2031,6 +2350,20 @@ pub fn class_getMethodImplementation(
     }
     // Unlike `method_getImplementation` (which takes an opaque `Method`),
     // this call resolves the selector through the inheritance chain.
+    // Apple's lookup uses LOOKUP_INITIALIZE, including when querying a
+    // metaclass. Initialization can replace the method before lookup.
+    // https://github.com/apple-oss-distributions/objc4/blob/objc4-779.1/runtime/objc-class.mm
+    let class_to_initialize = env.objc.get_host_object(cls).and_then(|object| {
+        let class = object.as_any().downcast_ref::<ClassHostObject>()?;
+        if class.is_metaclass {
+            env.objc.get_class(&class.name, false, &env.mem)
+        } else {
+            Some(cls)
+        }
+    });
+    if let Some(class) = class_to_initialize {
+        super::messages::ensure_class_initialized(env, class);
+    }
     let defining = find_defining_class(env, cls, name);
     if defining.is_null() {
         return ConstVoidPtr::null();
@@ -2042,8 +2375,10 @@ pub fn class_getMethodImplementation(
 }
 
 /// `IMP class_getMethodImplementation_stret(Class cls, SEL name)` — same
-/// as above but for selectors whose return type uses `objc_msgSend_stret`
-/// (large struct returns). The IMP slot is the same in touchHLE.
+/// as above, using struct-return forwarding if the method is missing.
+/// For an implemented method, both variants return its actual IMP, whose
+/// calling convention already includes any hidden result pointer.
+/// https://github.com/apple-oss-distributions/objc4/blob/objc4-779.1/runtime/objc-class.mm
 pub fn class_getMethodImplementation_stret(
     env: &mut crate::Environment,
     cls: Class,
@@ -2094,15 +2429,88 @@ pub fn objc_autorelease(env: &mut crate::Environment, obj: id) -> id {
 /// id objc_retainBlock(id x) { return (id)_Block_copy(x); }
 /// ```
 ///
-/// touchHLE's `_Block_copy` (see `src/libc/blocks.rs`) does not physically
-/// duplicate the block — global blocks (the common case for static literal
-/// blocks) are not reference-counted, and stack-block promotion needs deeper
-/// Block ABI work — so it returns the same pointer. Mirroring that here keeps
-/// `objc_retainBlock` consistent with the rest of the Block runtime, while
-/// still providing the correct return value the ARC-generated code expects.
+/// ARC emits this whenever a block is stored, so a stack block has to be
+/// promoted to the heap here like in `_Block_copy` (see `src/libc/blocks.rs`).
+/// Returning the stack block itself left a dangling pointer once its frame
+/// was gone: Bolts' `BFExecutor` (Charlie, the Steak) then jumped to whatever
+/// the reused stack held in place of the invoke function.
 pub fn objc_retainBlock(env: &mut crate::Environment, block: id) -> id {
-    let _ = env;
-    block
+    let copy = crate::libc::blocks::_Block_copy(env, block.cast().cast_const());
+    copy.cast_mut().cast()
+}
+
+/// `IMP imp_implementationWithBlock(id block)` — returns an IMP that invokes
+/// `block` when called. Per the Objective-C runtime documentation the block
+/// is copied by the runtime (callers routinely pass stack blocks, e.g.
+/// Crittercism's NSURLConnection hooks), and its signature is
+/// `^(id self, method_args...)`: there is no `_cmd` argument. Like Apple's
+/// `objc-blocktramps-arm.s`, the returned IMP therefore just overwrites
+/// `_cmd` with `self` and `self` with the block, then tail-calls the
+/// block's invoke function, leaving all other arguments (and callee-saved
+/// registers) untouched:
+///
+/// ```text
+/// mov r1, r0            ; _cmd = self
+/// ldr r0, [pc, #0]      ; self = block literal
+/// ldr pc, [r0, #12]     ; tail-call block->invoke (interworking)
+/// <block literal>       ; literal pool
+/// ```
+///
+/// Blocks flagged `BLOCK_USE_STRET` get the same sequence shifted by one
+/// register, as their first argument is the struct-return pointer.
+pub fn imp_implementationWithBlock(
+    env: &mut crate::Environment,
+    block: id,
+) -> crate::mem::ConstVoidPtr {
+    const BLOCK_USE_STRET: u32 = 1 << 29;
+
+    if block.to_bits() == 0 {
+        // `imp_implementationWithBlock(NULL)` is documented to crash the
+        // process; returning NULL is the closest non-fatal behaviour.
+        return crate::mem::ConstVoidPtr::from_bits(0);
+    }
+    let block = crate::libc::blocks::_Block_copy(env, block.cast().cast_const());
+    let flags: u32 = env.mem.read(block.cast::<u32>() + 1);
+    let tramp: crate::mem::MutPtr<u32> = env.mem.alloc(16).cast();
+    if flags & BLOCK_USE_STRET != 0 {
+        env.mem.write(tramp + 0, 0xe1a0_2001); // mov r2, r1
+        env.mem.write(tramp + 1, 0xe59f_1000); // ldr r1, [pc, #0]
+        env.mem.write(tramp + 2, 0xe591_f00c); // ldr pc, [r1, #12]
+    } else {
+        env.mem.write(tramp + 0, 0xe1a0_1000); // mov r1, r0
+        env.mem.write(tramp + 1, 0xe59f_0000); // ldr r0, [pc, #0]
+        env.mem.write(tramp + 2, 0xe590_f00c); // ldr pc, [r0, #12]
+    }
+    env.mem.write(tramp + 3, block.to_bits()); // literal: block literal
+    env.objc.block_imps.insert(tramp.to_bits(), block);
+    tramp.cast().cast_const()
+}
+
+/// Return the block owned by an IMP, or nil for a non-block IMP.
+/// https://developer.apple.com/documentation/objectivec/imp_getblock(_:)
+pub fn imp_getBlock(env: &mut crate::Environment, implementation: crate::mem::ConstVoidPtr) -> id {
+    env.objc
+        .block_imps
+        .get(&implementation.to_bits())
+        .copied()
+        .unwrap_or(crate::mem::ConstVoidPtr::null())
+        .cast_mut()
+        .cast()
+}
+
+/// Removing a block IMP releases the runtime's copy and its executable thunk.
+/// https://developer.apple.com/documentation/objectivec/imp_removeblock(_:)
+pub fn imp_removeBlock(
+    env: &mut crate::Environment,
+    implementation: crate::mem::ConstVoidPtr,
+) -> bool {
+    let Some(block) = env.objc.block_imps.remove(&implementation.to_bits()) else {
+        return false;
+    };
+    crate::libc::blocks::_Block_release(env, block);
+    env.cpu.invalidate_cache_range(implementation.to_bits(), 16);
+    env.mem.free(implementation.cast_mut());
+    true
 }
 
 /// `id objc_unsafeClaimAutoreleasedReturnValue(id obj)` — ARC runtime
@@ -2182,30 +2590,203 @@ pub fn objc_getRequiredClass(env: &mut crate::Environment, name: ConstPtr<u8>) -
     class
 }
 
-/// `Class objc_allocateClassPair(Class superclass, const char *name,
-/// size_t extraBytes)` — used to dynamically create a new class.
-/// Implementing this properly requires wiring into our `ClassHostObject`
-/// machinery; until that's done, we install a placeholder
-/// (UnimplementedClass) so the symbol resolves and the guest can decide
-/// to fall back. Calls to `+[NewClass alloc]` etc. will go through the
-/// usual UnimplementedClass path.
+/// Create an unpublished class/metaclass pair with the given superclass.
+/// Apple's objc4-532.2 creates real pairs before registering their names.
+/// https://github.com/apple-oss-distributions/objc4/blob/objc4-532.2/runtime/objc-runtime-new.mm
 pub fn objc_allocateClassPair(
     env: &mut crate::Environment,
-    _superclass: Class,
+    superclass: Class,
     name: ConstPtr<u8>,
-    _extra_bytes: u32,
+    extra_bytes: GuestUSize,
 ) -> Class {
-    let Ok(s) = env.mem.cstr_at_utf8(name) else {
+    if name.is_null() {
+        return nil;
+    }
+    let Ok(name) = env.mem.cstr_at_utf8(name) else {
         return nil;
     };
-    let name_str = s.to_string();
-    log!(
-        "Warning: objc_allocateClassPair({:?}, …): dynamic class registration is \
-         not fully supported; installing an UnimplementedClass placeholder.",
-        name_str
+    let name = name.to_owned();
+    if env.objc.get_class(&name, false, &env.mem).is_some() || ObjC::find_template(&name).is_some()
+    {
+        return nil;
+    }
+    let (instance_start, instance_size, meta_superclass, meta_isa, meta_size) = if superclass == nil
+    {
+        (
+            0,
+            guest_size_of::<objc_object>(),
+            nil,
+            nil,
+            guest_size_of::<class_t>(),
+        )
+    } else {
+        let Some(parent) = env
+            .objc
+            .get_host_object(superclass)
+            .and_then(|object| object.as_any().downcast_ref::<ClassHostObject>())
+        else {
+            return nil;
+        };
+        if parent.is_constructing || parent.is_metaclass {
+            return nil;
+        }
+        let size = parent.instance_size;
+        let parent_meta = ObjC::read_isa(superclass, &env.mem);
+        let meta_size = env
+            .objc
+            .class_instance_size(parent_meta)
+            .max(guest_size_of::<class_t>());
+        (
+            size,
+            size,
+            parent_meta,
+            ObjC::read_isa(parent_meta, &env.mem),
+            meta_size,
+        )
+    };
+    let Some(class_size) = meta_size.checked_add(extra_bytes) else {
+        return nil;
+    };
+    let Some(metaclass_size) = guest_size_of::<class_t>().checked_add(extra_bytes) else {
+        return nil;
+    };
+    let class: Class = env.mem.calloc(class_size).cast();
+    if class == nil {
+        return nil;
+    }
+    let metaclass: Class = env.mem.calloc(metaclass_size).cast();
+    if metaclass == nil {
+        env.mem.free(class.cast());
+        return nil;
+    }
+    env.mem.write(class, objc_object { isa: metaclass });
+    env.mem.write(class.cast::<Class>() + 1, superclass);
+    env.mem.write(
+        metaclass,
+        objc_object {
+            isa: if superclass == nil {
+                metaclass
+            } else {
+                meta_isa
+            },
+        },
     );
-    env.objc
-        .link_class(&name_str, /* is_metaclass: */ false, &mut env.mem)
+    let meta_superclass = if superclass == nil {
+        class
+    } else {
+        meta_superclass
+    };
+    env.mem
+        .write(metaclass.cast::<Class>() + 1, meta_superclass);
+    env.objc.register_static_object(
+        class,
+        Box::new(ClassHostObject {
+            name: name.clone(),
+            superclass,
+            instance_start,
+            instance_size,
+            is_from_bin: true,
+            is_constructing: true,
+            is_dynamic: true,
+            ..Default::default()
+        }),
+    );
+    env.objc.register_static_object(
+        metaclass,
+        Box::new(ClassHostObject {
+            name,
+            is_metaclass: true,
+            superclass: meta_superclass,
+            instance_start: meta_size,
+            instance_size: meta_size,
+            is_from_bin: true,
+            is_constructing: true,
+            is_dynamic: true,
+            ..Default::default()
+        }),
+    );
+    class
+}
+
+/// Add an ivar only while a non-metaclass is under construction.
+/// Alignment is log2(bytes); offsets follow the superclass's unaligned size.
+/// https://developer.apple.com/documentation/objectivec/class_addivar(_:_:_:_:_:)
+/// https://github.com/apple-oss-distributions/objc4/blob/objc4-532.2/runtime/objc-runtime-new.mm
+pub fn class_addIvar(
+    env: &mut crate::Environment,
+    class: Class,
+    name: ConstPtr<u8>,
+    size: GuestUSize,
+    alignment: u8,
+    types: ConstPtr<u8>,
+) -> bool {
+    let Some(host) = env
+        .objc
+        .get_host_object(class)
+        .and_then(|object| object.as_any().downcast_ref::<ClassHostObject>())
+    else {
+        return false;
+    };
+    if host.is_metaclass || !host.is_constructing {
+        return false;
+    }
+    let current_size = host.instance_size;
+    let name = if name.is_null() {
+        String::new()
+    } else {
+        let Ok(name) = env.mem.cstr_at_utf8(name) else {
+            return false;
+        };
+        name.to_owned()
+    };
+    if !name.is_empty() && env.objc.class_lookup_ivar(class, &name).is_some() {
+        return false;
+    }
+    let Some(alignment_bytes) = 1u32.checked_shl(alignment.into()) else {
+        return false;
+    };
+    let mask = alignment_bytes - 1;
+    let Some(offset) = current_size.checked_add(mask).map(|size| size & !mask) else {
+        return false;
+    };
+    let Some(instance_size) = offset.checked_add(size) else {
+        return false;
+    };
+    let types = if types.is_null() {
+        Vec::new()
+    } else {
+        env.mem.cstr_at(types).to_vec()
+    };
+    let name_ptr = if name.is_empty() {
+        Ptr::null()
+    } else {
+        env.mem.alloc_and_write_cstr(name.as_bytes())
+    };
+    let type_ptr = env.mem.alloc_and_write_cstr(&types);
+    let offset_ptr = env.mem.alloc_and_write(offset);
+    let metadata = env.mem.alloc_and_write(super::properties::ivar_t {
+        name: name_ptr.cast_const(),
+        type_: type_ptr.cast_const(),
+        offset: offset_ptr.cast_const(),
+        alignment: alignment.into(),
+        size,
+    });
+    let host = env.objc.borrow_mut::<ClassHostObject>(class);
+    host.instance_size = instance_size;
+    if !name_ptr.is_null() {
+        host.dynamic_allocations.push(name_ptr.cast());
+        host.ivars.insert(
+            name,
+            IvarInfo {
+                offset: offset_ptr.cast_const(),
+                alignment: alignment.into(),
+                metadata: metadata.cast().cast_const(),
+            },
+        );
+    }
+    host.dynamic_allocations
+        .extend([type_ptr.cast(), offset_ptr.cast(), metadata.cast()]);
+    true
 }
 
 /// `Class objc_readClassPair(Class cls, const struct objc_image_info *info)` —
@@ -2216,17 +2797,14 @@ pub fn objc_readClassPair(_env: &mut crate::Environment, cls: Class, _info: Cons
     cls
 }
 
-pub fn swift_getInitializedObjCClass(
-    env: &mut crate::Environment,
-    cls: Class,
-) -> Class {
+pub fn swift_getInitializedObjCClass(env: &mut crate::Environment, cls: Class) -> Class {
     if cls.is_null() {
         return nil;
     }
-    let initialize_sel = env
-        .objc
-        .lookup_selector("initialize")
-        .unwrap_or_else(|| env.objc.register_host_selector("initialize".to_string(), &mut env.mem));
+    let initialize_sel = env.objc.lookup_selector("initialize").unwrap_or_else(|| {
+        env.objc
+            .register_host_selector("initialize".to_string(), &mut env.mem)
+    });
     if env.objc.object_has_method(&env.mem, cls, initialize_sel) {
         let _: id = crate::objc::msg_send_no_initialize(env, (cls, initialize_sel));
     }
@@ -2244,31 +2822,80 @@ pub fn objc_allocWithZone(
     crate::objc::msg![env; cls allocWithZone:zone]
 }
 
-/// `void objc_registerClassPair(Class cls)` — finalise the registration
-/// of a dynamically created class. touchHLE's [`objc_allocateClassPair`]
-/// already inserts the class into the runtime tables; the matching
-/// `register` call is therefore a no-op that just publishes the class.
-/// <https://developer.apple.com/documentation/objectivec/1418414-objc_registerclasspair>
-pub fn objc_registerClassPair(_env: &mut crate::Environment, _cls: Class) {}
+/// Publish a dynamically allocated class after its methods and ivars are set.
+/// https://developer.apple.com/documentation/objectivec/objc_registerclasspair(_:)
+pub fn objc_registerClassPair(env: &mut crate::Environment, class: Class) {
+    let Some(host) = env
+        .objc
+        .get_host_object(class)
+        .and_then(|object| object.as_any().downcast_ref::<ClassHostObject>())
+    else {
+        return;
+    };
+    if !host.is_dynamic || !host.is_constructing || host.is_metaclass {
+        return;
+    }
+    let name = host.name.clone();
+    let metaclass = ObjC::read_isa(class, &env.mem);
+    env.objc
+        .borrow_mut::<ClassHostObject>(class)
+        .is_constructing = false;
+    env.objc
+        .borrow_mut::<ClassHostObject>(metaclass)
+        .is_constructing = false;
+    env.objc.classes.insert(name, class);
+}
 
-/// `void objc_disposeClassPair(Class cls)` — destroys a class created
-/// with [`objc_allocateClassPair`] that has not yet been registered.
-/// touchHLE doesn't reclaim class storage, so we just drop the reference
-/// on the floor (Apple's runtime is also lazy about this for very small
-/// allocations).
-/// <https://developer.apple.com/documentation/objectivec/1418912-objc_disposeclasspair>
-pub fn objc_disposeClassPair(_env: &mut crate::Environment, _cls: Class) {}
+/// Dispose a dynamic class after all its instances and subclasses are gone.
+/// https://developer.apple.com/documentation/objectivec/objc_disposeclasspair(_:)
+pub fn objc_disposeClassPair(env: &mut crate::Environment, class: Class) {
+    let Some(host) = env
+        .objc
+        .get_host_object(class)
+        .and_then(|object| object.as_any().downcast_ref::<ClassHostObject>())
+    else {
+        return;
+    };
+    if !host.is_dynamic || host.is_metaclass {
+        return;
+    }
+    let name = host.name.clone();
+    let metaclass = ObjC::read_isa(class, &env.mem);
+    if env.objc.classes.get(&name) == Some(&class) {
+        env.objc.classes.remove(&name);
+    }
+    for object in [class, metaclass] {
+        env.objc.initialized_classes.remove(&object);
+        let metadata = std::mem::take(
+            &mut env
+                .objc
+                .borrow_mut::<ClassHostObject>(object)
+                .dynamic_allocations,
+        );
+        for allocation in metadata {
+            env.mem.free(allocation);
+        }
+        let method_handles: Vec<_> = env
+            .objc
+            .method_handles
+            .iter()
+            .filter(|((owner, _), _)| *owner == object)
+            .map(|(key, pointer)| (*key, *pointer))
+            .collect();
+        for (key, pointer) in method_handles {
+            env.objc.method_handles.remove(&key);
+            env.mem.free(pointer);
+        }
+        env.objc.dealloc_object(object, &mut env.mem);
+    }
+}
 
 /// `Class class_setSuperclass(Class cls, Class newSuper)` — deprecated
 /// since OS X 10.5 but still exported by libobjc and used by older
 /// hooking libraries. Returns the previous superclass and rewrites the
 /// class's inheritance chain in-place.
 /// <https://developer.apple.com/documentation/objectivec/1418687-class_setsuperclass>
-pub fn class_setSuperclass(
-    env: &mut crate::Environment,
-    cls: Class,
-    new_super: Class,
-) -> Class {
+pub fn class_setSuperclass(env: &mut crate::Environment, cls: Class, new_super: Class) -> Class {
     if cls.is_null() {
         return nil;
     }
@@ -2277,19 +2904,25 @@ pub fn class_setSuperclass(
     old
 }
 
-/// `Protocol *objc_getProtocol(const char *name)` — touchHLE doesn't
-/// model protocols separately; return nil so any defensive
-/// `if (proto)` check skips the protocol-specific path.
+/// `Protocol *objc_getProtocol(const char *name)` — the runtime does not
+/// maintain a global registry for protocol definitions that are not adopted
+/// by a loaded class, so name-based lookup is unavailable.
 pub fn objc_getProtocol(_env: &mut crate::Environment, _name: ConstPtr<u8>) -> id {
     nil
 }
 
-/// `const char *protocol_getName(Protocol *p)` — paired with
-/// `objc_getProtocol`. Returns NULL since we never hand out a real
-/// Protocol pointer to the guest.
-pub fn protocol_getName(_env: &mut crate::Environment, _p: id) -> ConstPtr<u8> {
-    use crate::mem::Ptr;
-    Ptr::null()
+/// Reads the `name` field from an app's 32-bit `protocol_t` metadata.
+fn protocol_get_name(mem: &Mem, protocol: id) -> ConstPtr<u8> {
+    if protocol.is_null() {
+        return Ptr::null();
+    }
+    let words: ConstPtr<u32> = Ptr::from_bits(protocol.to_bits());
+    Ptr::from_bits(mem.read(words + 1))
+}
+
+/// `const char *protocol_getName(Protocol *p)`.
+pub fn protocol_getName(env: &mut crate::Environment, protocol: id) -> ConstPtr<u8> {
+    protocol_get_name(&env.mem, protocol)
 }
 
 /// `BOOL protocol_conformsToProtocol(Protocol *proto, Protocol *other)`
@@ -2298,11 +2931,173 @@ pub fn protocol_getName(_env: &mut crate::Environment, _p: id) -> ConstPtr<u8> {
 ///
 /// > Returns a Boolean value that indicates whether one protocol
 /// > conforms to another.
-pub fn protocol_conformsToProtocol(_env: &mut crate::Environment, proto: id, other: id) -> bool {
-    if proto.is_null() || other.is_null() {
+pub fn protocol_conformsToProtocol(env: &mut crate::Environment, proto: id, other: id) -> bool {
+    protocol_conforms_to_protocol(&env.mem, proto, other, 0, &mut Vec::new())
+}
+
+fn protocol_conforms_to_protocol(
+    mem: &Mem,
+    proto: id,
+    other: id,
+    depth: u32,
+    visited: &mut Vec<id>,
+) -> bool {
+    if proto.is_null() || other.is_null() || depth > 16 {
         return false;
     }
-    proto == other
+    if proto == other {
+        return true;
+    }
+    if visited.contains(&proto) {
+        return false;
+    }
+    visited.push(proto);
+    let words: ConstPtr<u32> = Ptr::from_bits(proto.to_bits());
+    let adopted_list: ConstVoidPtr = Ptr::from_bits(mem.read(words + 2));
+    let conforms = protocol_list_entries(mem, adopted_list)
+        .into_iter()
+        .any(|adopted| protocol_conforms_to_protocol(mem, adopted, other, depth + 1, visited));
+    visited.pop();
+    conforms
+}
+
+fn class_conforms_to_protocol(objc: &ObjC, mem: &Mem, cls: Class, protocol: id) -> bool {
+    if cls.is_null() || protocol.is_null() {
+        return false;
+    }
+    let mut current = cls;
+    let mut visited = Vec::new();
+    while !current.is_null() && !visited.contains(&current) {
+        visited.push(current);
+        let Some(host_object) = objc.get_host_object(current) else {
+            return false;
+        };
+        let Some(class_object) = host_object.as_any().downcast_ref::<ClassHostObject>() else {
+            return false;
+        };
+        let superclass = class_object.superclass;
+        let protocols = class_object.protocols.clone();
+        if protocols.into_iter().any(|adopted| {
+            protocol_conforms_to_protocol(mem, adopted, protocol, 0, &mut Vec::new())
+        }) {
+            return true;
+        }
+        current = superclass;
+    }
+    false
+}
+
+/// `BOOL class_conformsToProtocol(Class cls, Protocol *protocol)`.
+/// Checks protocols adopted by the class, its categories, and its superclasses.
+pub fn class_conformsToProtocol(env: &mut crate::Environment, cls: Class, protocol: id) -> bool {
+    class_conforms_to_protocol(&env.objc, &env.mem, cls, protocol)
+}
+
+/// `struct objc_method_description`, as returned by
+/// [protocol_getMethodDescription].
+#[allow(non_camel_case_types)]
+#[derive(Debug)]
+#[repr(C, packed)]
+pub struct objc_method_description {
+    name: SEL,
+    types: ConstPtr<u8>,
+}
+unsafe impl crate::mem::SafeRead for objc_method_description {}
+crate::abi::impl_GuestRet_for_large_struct!(objc_method_description);
+
+/// `struct objc_method_description protocol_getMethodDescription(Protocol *p,
+/// SEL aSel, BOOL isRequiredMethod, BOOL isInstanceMethod)`.
+///
+/// Protocol pointers the guest has are the `protocol_t` structures in its own
+/// binary (touchHLE doesn't fix them up), so this walks their method lists,
+/// and those of the protocols they adopt. Returns `{NULL, NULL}` if the
+/// method isn't found. Crittercism uses this to find out which
+/// `NSURLConnection` delegate methods to hook; the struct is returned via a
+/// hidden pointer, so this mustn't be left to a return-0 stub.
+pub fn protocol_getMethodDescription(
+    env: &mut crate::Environment,
+    proto: id,
+    sel: SEL,
+    is_required: bool,
+    is_instance: bool,
+) -> objc_method_description {
+    let types = find_protocol_method_types(&env.mem, proto, sel, is_required, is_instance, 0);
+    if types.is_null() {
+        return objc_method_description {
+            name: SEL::null(),
+            types: Ptr::null(),
+        };
+    }
+    objc_method_description { name: sel, types }
+}
+
+/// Whether `protocol` is named `name` or adopts a protocol named `name`.
+fn protocol_adopts_protocol_named(mem: &Mem, protocol: id, name: &[u8], depth: u32) -> bool {
+    if protocol.is_null() || depth > 16 {
+        return false;
+    }
+    let name_ptr = protocol_get_name(mem, protocol);
+    if !name_ptr.is_null() && mem.cstr_at(name_ptr) == name {
+        return true;
+    }
+    // Layout of the 32-bit `protocol_t`, in words: isa, name, protocols, ...
+    let words: ConstPtr<u32> = Ptr::from_bits(protocol.to_bits());
+    let adopted_list: ConstVoidPtr = Ptr::from_bits(mem.read(words + 2));
+    protocol_list_entries(mem, adopted_list)
+        .into_iter()
+        .any(|adopted| protocol_adopts_protocol_named(mem, adopted, name, depth + 1))
+}
+
+fn find_protocol_method_types(
+    mem: &Mem,
+    proto: id,
+    sel: SEL,
+    is_required: bool,
+    is_instance: bool,
+    depth: u32,
+) -> ConstPtr<u8> {
+    // Layout of the 32-bit `protocol_t`, in words: isa, name, protocols,
+    // instanceMethods, classMethods, optionalInstanceMethods,
+    // optionalClassMethods, ...
+    if proto.is_null() || sel.is_null() || depth > 16 {
+        return Ptr::null();
+    }
+    let words: ConstPtr<u32> = Ptr::from_bits(proto.to_bits());
+    let list_index = match (is_required, is_instance) {
+        (true, true) => 3,
+        (true, false) => 4,
+        (false, true) => 5,
+        (false, false) => 6,
+    };
+    let list: ConstPtr<u32> = Ptr::from_bits(mem.read(words + list_index));
+    if !list.is_null() {
+        // `method_list_t`: entsize (low bits are flags), count, then entries
+        // of name, types, imp.
+        let entsize = (mem.read(list) & !3).max(8);
+        let count: u32 = mem.read(list + 1);
+        let sel_name = sel.as_str(mem).as_bytes();
+        for i in 0..count.min(4096) {
+            let entry: ConstPtr<ConstPtr<u8>> = Ptr::from_bits(list.to_bits() + 8 + i * entsize);
+            let name = mem.read(entry);
+            if !name.is_null() && mem.cstr_eq(name, sel_name) {
+                return mem.read(entry + 1);
+            }
+        }
+    }
+    // `protocol_list_t`: count, then that many protocol pointers.
+    let adopted: ConstPtr<u32> = Ptr::from_bits(mem.read(words + 2));
+    if !adopted.is_null() {
+        let count: u32 = mem.read(adopted);
+        for i in 0..count.min(256) {
+            let other: id = Ptr::from_bits(mem.read(adopted + 1 + i));
+            let types =
+                find_protocol_method_types(mem, other, sel, is_required, is_instance, depth + 1);
+            if !types.is_null() {
+                return types;
+            }
+        }
+    }
+    Ptr::null()
 }
 
 /// `int objc_getClassList(Class *buffer, int bufferLen)` per Apple's
@@ -2335,6 +3130,43 @@ pub fn objc_getClassList(
     i32::try_from(total).unwrap_or(i32::MAX)
 }
 
+fn copy_class_list_to_guest(
+    mem: &mut Mem,
+    classes: &[Class],
+    out_count: crate::mem::MutPtr<u32>,
+) -> crate::mem::MutPtr<Class> {
+    if !out_count.is_null() {
+        mem.write(out_count, 0);
+    }
+    let Ok(count) = u32::try_from(classes.len()) else {
+        return Ptr::null();
+    };
+    if count == 0 {
+        return Ptr::null();
+    }
+    let Some(size) = count.checked_mul(guest_size_of::<Class>()) else {
+        return Ptr::null();
+    };
+    let buffer: crate::mem::MutPtr<Class> = mem.alloc(size).cast();
+    for (index, class) in classes.iter().enumerate() {
+        mem.write(buffer + index as u32, *class);
+    }
+    if !out_count.is_null() {
+        mem.write(out_count, count);
+    }
+    buffer
+}
+
+/// `Class *objc_copyClassList(unsigned int *outCount)`.
+/// Returns a malloc-allocated array containing every currently registered class.
+pub fn objc_copyClassList(
+    env: &mut crate::Environment,
+    out_count: crate::mem::MutPtr<u32>,
+) -> crate::mem::MutPtr<Class> {
+    let classes: Vec<Class> = env.objc.classes.values().copied().collect();
+    copy_class_list_to_guest(&mut env.mem, &classes, out_count)
+}
+
 /// `const char **objc_copyClassNamesForImage(const char *image,
 /// unsigned int *outCount)` — enumerate class names defined by a
 /// loaded image. We don't track image membership, so write 0 to
@@ -2352,14 +3184,59 @@ pub fn objc_copyClassNamesForImage(
     Ptr::null()
 }
 
-/// `void *object_getIndexedIvars(id obj)` — returns a pointer to the
-/// extra bytes allocated for a class created with
-/// `objc_allocateClassPair(super, name, extraBytes)`. We don't allocate
-/// extra bytes (see [objc_allocateClassPair]), so just return the
-/// object pointer itself; callers that try to use it as scratch space
-/// will get a no-op buffer rather than crashing on NULL.
-pub fn object_getIndexedIvars(_env: &mut crate::Environment, obj: id) -> ConstVoidPtr {
-    obj.cast().cast_const()
+/// `const char **objc_copyImageNames(unsigned int *outCount)` — the names of
+/// all loaded images, as a malloc-allocated array of C strings, with the
+/// count written to `outCount`. Firebase's FIRCoreDiagnostics calls this at
+/// launch and loops over `outCount` entries, so `outCount` must always be
+/// written: leaving it unset (as the old return-0 stub did) made Stickman
+/// Rope Hero walk billions of garbage pointers and never draw a frame.
+pub fn objc_copyImageNames(
+    env: &mut crate::Environment,
+    out_count: crate::mem::MutPtr<u32>,
+) -> crate::mem::MutPtr<ConstPtr<u8>> {
+    use crate::mem::Ptr;
+    let names: Vec<String> = env.bins.iter().map(|bin| bin.name.clone()).collect();
+    let count = names.len() as u32;
+    if !out_count.is_null() {
+        env.mem.write(out_count, count);
+    }
+    if count == 0 {
+        return Ptr::null();
+    }
+    let array: crate::mem::MutPtr<ConstPtr<u8>> = env
+        .mem
+        .alloc(count * guest_size_of::<ConstPtr<u8>>())
+        .cast();
+    for (index, name) in names.iter().enumerate() {
+        let name_ptr = env.mem.alloc_and_write_cstr(name.as_bytes());
+        env.mem.write(array + index as u32, name_ptr.cast_const());
+    }
+    array
+}
+
+/// Return the extra storage following the object's ordinary instance bytes.
+/// For dynamic class objects this follows the class header, preserving isa.
+/// https://github.com/apple-oss-distributions/objc4/blob/objc4-532.2/runtime/objc-runtime-new.mm
+pub fn object_getIndexedIvars(env: &mut crate::Environment, object: id) -> ConstVoidPtr {
+    if object == nil {
+        return Ptr::null();
+    }
+    let class = ObjC::read_isa(object, &env.mem);
+    let mut size = class_getInstanceSize(env, class);
+    if env
+        .objc
+        .get_host_object(object)
+        .and_then(|host| host.as_any().downcast_ref::<ClassHostObject>())
+        .is_some_and(|class| class.is_dynamic)
+    {
+        size = size.max(guest_size_of::<class_t>());
+    }
+    Ptr::from_bits(
+        object
+            .to_bits()
+            .checked_add(size)
+            .expect("Indexed ivar offset overflows"),
+    )
 }
 
 /// `void method_exchangeImplementations(Method m1, Method m2)`
@@ -2368,7 +3245,7 @@ pub fn object_getIndexedIvars(_env: &mut crate::Environment, obj: id) -> ConstVo
 ///
 /// > Exchanges the implementations of two methods. This is an atomic
 /// > version of the following:
-/// > ```
+/// > ```text
 /// > IMP imp1 = method_getImplementation(m1);
 /// > IMP imp2 = method_getImplementation(m2);
 /// > method_setImplementation(m1, imp2);
@@ -2385,10 +3262,9 @@ pub fn method_exchangeImplementations(
     m1: ConstVoidPtr,
     m2: ConstVoidPtr,
 ) {
-    let (Some((cls1, sel1)), Some((cls2, sel2))) = (
-        method_handle_decode(env, m1),
-        method_handle_decode(env, m2),
-    ) else {
+    let (Some((cls1, sel1)), Some((cls2, sel2))) =
+        (method_handle_decode(env, m1), method_handle_decode(env, m2))
+    else {
         log!(
             "Warning: method_exchangeImplementations({:?}, {:?}) — unknown Method handle(s); ignoring.",
             m1,
@@ -2560,12 +3436,10 @@ pub fn class_copyMethodList(
     buf
 }
 
-/// `Ivar *class_copyIvarList(Class cls, unsigned int *outCount)` — Apple's
-/// documented contract is the same NULL-terminated/malloc'd shape as the
-/// other `class_copy*List` calls. touchHLE doesn't model ivars as opaque
-/// `Ivar` structs (they're stored in a plain `host_object` map keyed by
-/// name), so we return NULL with `*outCount = 0`, which is the documented
-/// behaviour for a class that declares no ivars.
+/// `Ivar *class_copyIvarList(Class cls, unsigned int *outCount)` —
+/// `class_getInstanceVariable` and `object_getIvar` use the original opaque
+/// metadata pointers, but this class representation does not retain ivars in
+/// declaration order, so this list API currently returns NULL with `*outCount = 0`.
 pub fn class_copyIvarList(
     env: &mut crate::Environment,
     _cls: Class,
@@ -2577,19 +3451,43 @@ pub fn class_copyIvarList(
     Ptr::null()
 }
 
-/// `Protocol * __unsafe_unretained *class_copyProtocolList(Class cls, unsigned int *outCount)` —
-/// same shape. We don't model adopted protocols, so return NULL with
-/// `*outCount = 0`, which is also the spec-compliant answer for a class
-/// adopting no protocols.
+/// `Protocol * __unsafe_unretained *class_copyProtocolList(Class cls, unsigned int *outCount)`.
+/// Returns only protocols adopted by `cls` and its categories, not inherited protocols.
 pub fn class_copyProtocolList(
     env: &mut crate::Environment,
-    _cls: Class,
+    cls: Class,
     out_count: crate::mem::MutPtr<u32>,
 ) -> crate::mem::MutPtr<ConstVoidPtr> {
     if !out_count.is_null() {
         env.mem.write(out_count, 0);
     }
-    Ptr::null()
+    if cls.is_null() {
+        return Ptr::null();
+    }
+    let protocols = env
+        .objc
+        .get_host_object(cls)
+        .and_then(|host| host.as_any().downcast_ref::<ClassHostObject>())
+        .map(|class| class.protocols.clone())
+        .unwrap_or_default();
+    let Ok(count) = u32::try_from(protocols.len()) else {
+        return Ptr::null();
+    };
+    if count == 0 {
+        return Ptr::null();
+    }
+    let Some(size) = count.checked_mul(guest_size_of::<ConstVoidPtr>()) else {
+        return Ptr::null();
+    };
+    let buffer: crate::mem::MutPtr<ConstVoidPtr> = env.mem.alloc(size).cast();
+    for (index, protocol) in protocols.iter().enumerate() {
+        env.mem
+            .write(buffer + index as u32, protocol.cast_const().cast());
+    }
+    if !out_count.is_null() {
+        env.mem.write(out_count, count);
+    }
+    buffer
 }
 
 /// `objc_property_t class_getProperty(Class cls, const char *name)` —
@@ -2632,4 +3530,393 @@ pub fn class_getProperty(
 
     // Property not found in hierarchy — return NULL (spec-compliant).
     ConstVoidPtr::null()
+}
+
+/// `BOOL class_addProtocol(Class cls, Protocol *protocol)` — adds the
+/// protocol to the class's declared protocol list. HyperHLE only needs the
+/// list for `class_conformsToProtocol:` / `class_copyProtocolList:`, which
+/// read this vector directly.
+/// <https://developer.apple.com/documentation/objectivec/1418767-class_addprotocol>
+pub fn class_addProtocol(env: &mut crate::Environment, cls: Class, protocol: id) -> bool {
+    if cls.is_null() || protocol.is_null() {
+        return false;
+    }
+    let Some(class_obj) = env
+        .objc
+        .get_host_object(cls)
+        .and_then(|host| host.as_any().downcast_ref::<ClassHostObject>())
+    else {
+        return false;
+    };
+    if class_obj.protocols.contains(&protocol) {
+        return false;
+    }
+    env.objc
+        .borrow_mut::<ClassHostObject>(cls)
+        .protocols
+        .push(protocol);
+    true
+}
+
+/// `const uint8_t *class_getIvarLayout(Class cls)` — weak-ivar layout.
+/// HyperHLE does not implement generational GC/weak references, so there is
+/// no layout to return; NULL is the documented answer for a class without
+/// weak ivars.
+/// <https://developer.apple.com/documentation/objectivec/1418606-class_getivarlayout>
+pub fn class_getIvarLayout(_env: &mut crate::Environment, _cls: Class) -> ConstPtr<u8> {
+    ConstPtr::null()
+}
+
+/// `BOOL class_addProperty(Class cls, const char *name,
+///     const objc_property_attribute_t *attributes, unsigned int count)`
+///
+/// HyperHLE's class metadata is built from the binary and has no writable
+/// property-list representation, so runtime-added properties are rejected
+/// rather than exposed as half-initialised metadata.
+/// <https://developer.apple.com/documentation/objectivec/1418666-class_addproperty>
+pub fn class_addProperty(
+    _env: &mut crate::Environment,
+    _cls: Class,
+    _name: ConstPtr<u8>,
+    _attributes: ConstVoidPtr,
+    _count: u32,
+) -> bool {
+    false
+}
+
+/// `struct objc_method_description *protocol_copyMethodDescriptionList(
+///     Protocol *p, BOOL isRequiredMethod, BOOL isInstanceMethod,
+///     unsigned int *outCount)` — our protocol metadata is read-only and
+/// reader helpers only look up one selector at a time, so there is no list
+/// to copy. Report an empty list instead of a NULL count.
+/// <https://developer.apple.com/documentation/objectivec/1418640-protocol_copymethoddescription>
+pub fn protocol_copyMethodDescriptionList(
+    env: &mut crate::Environment,
+    _proto: id,
+    _is_required: bool,
+    _is_instance: bool,
+    out_count: MutPtr<u32>,
+) -> ConstPtr<objc_method_description> {
+    if !out_count.is_null() {
+        env.mem.write(out_count, 0);
+    }
+    ConstPtr::null()
+}
+
+/// `Protocol **protocol_copyProtocolList(Protocol *proto,
+///     unsigned int *outCount)` — copies the protocol's directly adopted
+/// protocols from the guest `protocol_t` layout.
+/// <https://developer.apple.com/documentation/objectivec/1418762-protocol_copyprotocollist>
+pub fn protocol_copyProtocolList(
+    env: &mut crate::Environment,
+    proto: id,
+    out_count: MutPtr<u32>,
+) -> MutPtr<ConstVoidPtr> {
+    if !out_count.is_null() {
+        env.mem.write(out_count, 0);
+    }
+    if proto.is_null() {
+        return Ptr::null();
+    }
+    // `protocol_t` words: isa, name, protocols, ...
+    let words: ConstPtr<u32> = Ptr::from_bits(proto.to_bits());
+    let adopted_list: ConstVoidPtr = Ptr::from_bits(env.mem.read(words + 2));
+    let protocols = protocol_list_entries(&env.mem, adopted_list);
+    let Ok(count) = u32::try_from(protocols.len()) else {
+        return Ptr::null();
+    };
+    if count == 0 {
+        return Ptr::null();
+    }
+    let array: MutPtr<ConstVoidPtr> = env.mem.alloc(count * 4).cast();
+    for (index, protocol) in protocols.iter().enumerate() {
+        env.mem
+            .write(array + index as u32, protocol.cast_const().cast());
+    }
+    env.mem.write(out_count, count);
+    array
+}
+
+/// `id objc_constructInstance(Class cls, void *bytes)` — initialises an
+/// object from preallocated storage. HyperHLE always owns object storage
+/// (the host side needs a host-object record), so allocate a fresh instance
+/// with the same class; the guest-visible isa and ivar offsets are identical.
+/// <https://developer.apple.com/documentation/objectivec/1418643-objc_constructinstance>
+pub fn objc_constructInstance(env: &mut crate::Environment, cls: Class, bytes: MutVoidPtr) -> id {
+    if cls.is_null() {
+        return nil;
+    }
+    if !bytes.is_null() {
+        log_dbg!(
+            "objc_constructInstance({:?}, {:?}): host-owned storage required, allocating instead",
+            cls,
+            bytes
+        );
+    }
+    class_createInstance(env, cls, 0)
+}
+
+/// `Class objc_initializeClassPair(Class superclass, const char *name,
+///     Class cls, Class metalass)` (legacy runtime). The guest-provided
+/// class storage cannot carry HyperHLE host state, so allocate an equivalent
+/// dynamic pair and return it.
+/// <https://developer.apple.com/documentation/objectivec/1418697-objc_initializeclasspair>
+pub fn objc_initializeClassPair(
+    env: &mut crate::Environment,
+    superclass: Class,
+    name: ConstPtr<u8>,
+    cls: Class,
+    _meta_cls: Class,
+) -> Class {
+    let allocated = objc_allocateClassPair(env, superclass, name, 0);
+    if !allocated.is_null() {
+        log_dbg!(
+            "objc_initializeClassPair({:?}, ...): allocated dynamic pair {:?} (requested {:?})",
+            superclass,
+            allocated,
+            cls
+        );
+    }
+    allocated
+}
+
+/// Termination must use the guest C++ handler and must never return normally.
+/// https://github.com/apple-oss-distributions/objc4/blob/main/runtime/objc-exception.mm
+pub fn objc_terminate(env: &mut crate::Environment) {
+    let address = env
+        .dyld
+        .guest_cxxabi_export("__ZSt9terminatev")
+        .expect("objc_terminate requires the guest C++ termination handler");
+    env.cpu
+        .branch(crate::abi::GuestFunction::from_addr_with_thumb_bit(address));
+    env.note_guest_control_flow_redirect();
+}
+
+#[cfg(test)]
+mod class_registration_tests {
+    use super::*;
+
+    fn runtime() -> (ObjC, Mem) {
+        let mut mem = Mem::new();
+        mem.set_null_segment_size(0x1000);
+        let mut objc = ObjC::new();
+        objc.register_host_selectors(&mut mem);
+        (objc, mem)
+    }
+
+    // Swift legacy/stable classes carry flags in class_data_bits_t. The
+    // loader must still find their real name, instance size, and methods.
+    // https://github.com/apple-oss-distributions/objc4/blob/objc4-779.1/runtime/objc-runtime-new.h
+    #[test]
+    fn binary_class_registration_reads_swift_tagged_metadata() {
+        for flags in [0, 1, 2] {
+            let (mut objc, mut mem) = runtime();
+            let name = mem.alloc_and_write_cstr(b"TaggedMetadataClass");
+            let selector_name = mem.alloc_and_write_cstr(b"fixtureMethod");
+            let types = mem.alloc_and_write_cstr(b"v8@0:4");
+            let method_list: crate::mem::MutPtr<u32> = mem.alloc(20).cast();
+            mem.write(method_list, 12);
+            mem.write(method_list + 1, 1);
+            mem.write(method_list + 2, selector_name.to_bits());
+            mem.write(method_list + 3, types.to_bits());
+            mem.write(method_list + 4, 0x2001);
+            let metadata: crate::mem::MutPtr<u32> = mem.calloc(40).cast();
+            mem.write(metadata + 1, 4);
+            mem.write(metadata + 2, 16);
+            mem.write(metadata + 4, name.to_bits());
+            mem.write(metadata + 5, method_list.to_bits());
+            let class: crate::mem::MutPtr<u32> = mem.calloc(20).cast();
+            mem.write(class + 4, metadata.to_bits() | flags);
+
+            let host = ClassHostObject::from_bin(class.cast(), false, &mem, &mut objc);
+
+            assert_eq!(host.name, "TaggedMetadataClass", "data flags {flags}");
+            assert_eq!(host.instance_start, 4);
+            assert_eq!(host.instance_size, 16);
+            let selector = objc.lookup_selector("fixtureMethod").unwrap();
+            assert_eq!(host.methods.len(), 1);
+            assert_eq!(host.guest_method_signatures[&selector], types.cast_const());
+            assert!(matches!(
+                host.methods[&selector],
+                IMP::Guest(function)
+                    if function.addr_with_thumb_bit() == 0x2001
+            ));
+        }
+    }
+
+    #[test]
+    fn reconciliation_loads_nsobject_without_guest_class_imports() {
+        let (mut objc, mut mem) = runtime();
+        assert!(objc.classes.is_empty());
+
+        // Same graph as an empty class list or one with all entries skipped.
+        objc.reconcile_bin_class_ivars(&mut mem);
+
+        let class = objc.get_class("NSObject", false, &mem).unwrap();
+        let root = objc.borrow::<ClassHostObject>(class);
+        assert!(root.superclass == nil);
+        assert!(!root.methods.is_empty()); // Real implementation, not a placeholder.
+        let meta = ObjC::read_isa(class, &mem);
+        assert!(ObjC::read_isa(meta, &mem) == meta);
+        assert!(objc.borrow::<ClassHostObject>(meta).superclass == class);
+    }
+
+    #[test]
+    fn reconciliation_preserves_existing_nsobject_identity() {
+        let (mut objc, mut mem) = runtime();
+        let original = objc.get_known_class("NSObject", &mut mem);
+        let meta = ObjC::read_isa(original, &mem);
+        let class_count = objc.classes.len();
+
+        objc.reconcile_bin_class_ivars(&mut mem);
+        objc.reconcile_bin_class_ivars(&mut mem);
+
+        assert!(objc.get_class("NSObject", false, &mem) == Some(original));
+        assert!(ObjC::read_isa(original, &mem) == meta);
+        assert_eq!(objc.classes.len(), class_count);
+    }
+
+    #[test]
+    fn reconciliation_preserves_independent_roots_and_visits_their_children() {
+        let (mut objc, mut mem) = runtime();
+        let offset = mem.alloc_and_write(8u32).cast_const();
+        // Synthetic graph nodes: reconciliation uses class metadata, not isa.
+        let root = objc.alloc_static_object(
+            nil,
+            Box::new(ClassHostObject {
+                name: "IndependentRoot".to_string(),
+                instance_start: 4,
+                instance_size: 16,
+                ..Default::default()
+            }),
+            &mut mem,
+        );
+        let child = objc.alloc_static_object(
+            nil,
+            Box::new(ClassHostObject {
+                name: "IndependentChild".to_string(),
+                superclass: root,
+                instance_start: 4,
+                instance_size: 8,
+                ..Default::default()
+            }),
+            &mut mem,
+        );
+        objc.borrow_mut::<ClassHostObject>(child).ivars.insert(
+            "_field".to_string(),
+            IvarInfo {
+                offset,
+                alignment: 4,
+                metadata: ConstVoidPtr::null(),
+            },
+        );
+        objc.classes.insert("IndependentRoot".to_string(), root);
+        objc.classes.insert("IndependentChild".to_string(), child);
+        assert!(objc.get_class("NSObject", false, &mem).is_none());
+
+        objc.reconcile_bin_class_ivars(&mut mem);
+
+        assert!(objc.borrow::<ClassHostObject>(root).superclass == nil);
+        let child_host = objc.borrow::<ClassHostObject>(child);
+        assert_eq!(child_host.superclass, root);
+        assert_eq!(child_host.instance_start, 16);
+        assert_eq!(child_host.instance_size, 20);
+        assert_eq!(mem.read(offset), 20);
+        assert_eq!(child_host.ivars["_field"].offset, offset);
+        objc.reconcile_bin_class_ivars(&mut mem);
+        assert_eq!(objc.borrow::<ClassHostObject>(child).instance_size, 20);
+        assert_eq!(mem.read(offset), 20);
+    }
+
+    fn synthetic_protocol(mem: &mut Mem, adopted: &[id]) -> id {
+        let protocol: crate::mem::MutPtr<u32> = mem.alloc(12).cast();
+        let adopted_list: ConstVoidPtr = if adopted.is_empty() {
+            Ptr::null()
+        } else {
+            let size = (adopted.len() as u32 + 1) * guest_size_of::<u32>();
+            let list: crate::mem::MutPtr<u32> = mem.alloc(size).cast();
+            mem.write(list, adopted.len() as u32);
+            for (index, adopted_protocol) in adopted.iter().enumerate() {
+                mem.write(list + 1 + index as u32, adopted_protocol.to_bits());
+            }
+            Ptr::from_bits(list.to_bits())
+        };
+        mem.write(protocol + 2, adopted_list.to_bits());
+        protocol.cast()
+    }
+
+    #[test]
+    fn protocol_get_name_reads_guest_metadata() {
+        let mut mem = Mem::new();
+        mem.set_null_segment_size(0x1000);
+        let name = mem.alloc_and_write_cstr(b"FixtureProtocol");
+        let protocol: crate::mem::MutPtr<u32> = mem.alloc(3 * guest_size_of::<u32>()).cast();
+        mem.write(protocol + 1, name.to_bits());
+
+        assert_eq!(protocol_get_name(&mem, protocol.cast()), name.cast_const());
+        assert!(protocol_get_name(&mem, nil).is_null());
+    }
+
+    #[test]
+    fn class_conformance_includes_protocol_adoption_and_superclasses() {
+        let (mut objc, mut mem) = runtime();
+        let base_protocol = synthetic_protocol(&mut mem, &[]);
+        let derived_protocol = synthetic_protocol(&mut mem, &[base_protocol]);
+        let unrelated_protocol = synthetic_protocol(&mut mem, &[]);
+        let superclass = objc.alloc_static_object(
+            nil,
+            Box::new(ClassHostObject {
+                name: "ProtocolSuperclass".to_string(),
+                protocols: vec![derived_protocol],
+                ..Default::default()
+            }),
+            &mut mem,
+        );
+        let subclass = objc.alloc_static_object(
+            nil,
+            Box::new(ClassHostObject {
+                name: "ProtocolSubclass".to_string(),
+                superclass,
+                ..Default::default()
+            }),
+            &mut mem,
+        );
+
+        assert!(protocol_conforms_to_protocol(
+            &mem,
+            derived_protocol,
+            base_protocol,
+            0,
+            &mut Vec::new(),
+        ));
+        assert!(class_conforms_to_protocol(
+            &objc,
+            &mem,
+            subclass,
+            base_protocol,
+        ));
+        assert!(!class_conforms_to_protocol(
+            &objc,
+            &mem,
+            subclass,
+            unrelated_protocol,
+        ));
+        assert!(!class_conforms_to_protocol(&objc, &mem, nil, base_protocol));
+    }
+
+    #[test]
+    fn copied_class_list_is_allocated_and_reports_its_count() {
+        let mut mem = Mem::new();
+        mem.set_null_segment_size(0x1000);
+        let classes: [Class; 2] = [Ptr::from_bits(0x2000), Ptr::from_bits(0x2004)];
+        let out_count: crate::mem::MutPtr<u32> = mem.alloc(guest_size_of::<u32>()).cast();
+
+        let buffer = copy_class_list_to_guest(&mut mem, &classes, out_count);
+
+        assert_eq!(mem.read(out_count), classes.len() as u32);
+        assert_eq!(mem.read(buffer), classes[0]);
+        assert_eq!(mem.read(buffer + 1), classes[1]);
+        assert!(copy_class_list_to_guest(&mut mem, &[], out_count).is_null());
+        assert_eq!(mem.read(out_count), 0);
+    }
 }

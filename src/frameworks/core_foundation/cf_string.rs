@@ -227,6 +227,57 @@ fn CFStringGetSmallestEncoding(env: &mut Environment, the_string: CFStringRef) -
     CFStringConvertNSStringEncodingToEncoding(env, ns_enc)
 }
 
+/// `CFStringRef CFStringConvertEncodingToIANACharSetName(CFStringEncoding encoding)`
+///
+/// Apple docs: returns the IANA character-set name registered for `encoding`,
+/// or NULL if the encoding has no IANA equivalent. Games use this when building
+/// HTTP headers (e.g. `Content-Type: text/html; charset=...`). We return the
+/// canonical IANA names for the encodings touchHLE supports and NULL for the
+/// rest, matching real CFString behavior.
+fn CFStringConvertEncodingToIANACharSetName(
+    env: &mut Environment,
+    encoding: CFStringEncoding,
+) -> CFStringRef {
+    let name: &'static str = match encoding {
+        kCFStringEncodingMacRoman => "macintosh",
+        kCFStringEncodingASCII => "us-ascii",
+        kCFStringEncodingUTF8 => "utf-8",
+        kCFStringEncodingUTF16 | kCFStringEncodingUnicode => "utf-16",
+        kCFStringEncodingUTF16BE => "utf-16be",
+        kCFStringEncodingUTF16LE => "utf-16le",
+        kCFStringEncodingUTF32 => "utf-32",
+        kCFStringEncodingUTF32BE => "utf-32be",
+        kCFStringEncodingUTF32LE => "utf-32le",
+        kCFStringEncodingISOLatin1 => "iso-8859-1",
+        kCFStringEncodingWindowsLatin1 => "windows-1252",
+        kCFStringEncodingNextStepLatin => "x-nextstep",
+        _ => return nil,
+    };
+    ns_string::get_static_str(env, name)
+}
+
+// IANA charset names are ASCII case-insensitive. Unsupported names return
+// kCFStringEncodingInvalidId, rather than silently becoming UTF-8.
+// https://developer.apple.com/documentation/corefoundation/cfstringconvertianacharsetnametoencoding(_:)
+fn CFStringConvertIANACharSetNameToEncoding(env: &mut Environment, name: CFStringRef) -> CFStringEncoding {
+    let name = ns_string::to_rust_string(env, name).to_ascii_lowercase();
+    match name.as_str() {
+        "macintosh" | "mac" | "macroman" | "x-mac-roman" => kCFStringEncodingMacRoman,
+        "us-ascii" | "ascii" | "ansi_x3.4-1968" | "iso-ir-6" => kCFStringEncodingASCII,
+        "utf-8" | "utf8" => kCFStringEncodingUTF8,
+        "utf-16" | "utf16" => kCFStringEncodingUTF16,
+        "utf-16be" => kCFStringEncodingUTF16BE,
+        "utf-16le" => kCFStringEncodingUTF16LE,
+        "utf-32" => kCFStringEncodingUTF32,
+        "utf-32be" => kCFStringEncodingUTF32BE,
+        "utf-32le" => kCFStringEncodingUTF32LE,
+        "iso-8859-1" | "iso_8859-1" | "latin1" | "iso-ir-100" | "l1" => kCFStringEncodingISOLatin1,
+        "windows-1252" | "cp1252" => kCFStringEncodingWindowsLatin1,
+        "x-nextstep" => kCFStringEncodingNextStepLatin,
+        _ => u32::MAX,
+    }
+}
+
 fn CFStringGetMostCompatibleMacStringEncoding(
     _env: &mut Environment,
     encoding: CFStringEncoding,
@@ -308,11 +359,17 @@ fn CFStringCreateWithBytes(
             }
             kCFStringEncodingUTF32 => {
                 // Check for UTF-32 BOM
-                if len >= 4 && raw[0] == 0xFF && raw[1] == 0xFE && raw[2] == 0x00 && raw[3] == 0x00 {
+                if len >= 4 && raw[0] == 0xFF && raw[1] == 0xFE && raw[2] == 0x00 && raw[3] == 0x00
+                {
                     // Little-endian BOM — skip 4 bytes
                     let new_ptr = ConstPtr::<u8>::from_bits(bytes.to_bits() + 4);
                     (new_ptr, (len - 4) as CFIndex, kCFStringEncodingUTF32LE)
-                } else if len >= 4 && raw[0] == 0x00 && raw[1] == 0x00 && raw[2] == 0xFE && raw[3] == 0xFF {
+                } else if len >= 4
+                    && raw[0] == 0x00
+                    && raw[1] == 0x00
+                    && raw[2] == 0xFE
+                    && raw[3] == 0xFF
+                {
                     // Big-endian BOM — skip 4 bytes
                     let new_ptr = ConstPtr::<u8>::from_bits(bytes.to_bits() + 4);
                     (new_ptr, (len - 4) as CFIndex, kCFStringEncodingUTF32BE)
@@ -633,6 +690,32 @@ fn CFStringGetLength(env: &mut Environment, the_string: CFStringRef) -> CFIndex 
     length.try_into().unwrap_or(0)
 }
 
+/// `CFIndex CFStringGetMaximumSizeForEncoding(CFIndex length,
+///                                            CFStringEncoding encoding)`
+///
+/// Per Apple's Core Foundation reference, returns "the maximum number of
+/// bytes a string of a specified length (in UTF-16 code units) could occupy
+/// after conversion to the specified encoding". This is an upper bound used
+/// by callers to size buffers; it never inspects the actual string.
+///
+/// Worst-case bytes per UTF-16 code unit: 3 for UTF-8 (a code unit maps to
+/// at most 3 bytes on its own; surrogate pairs map to 4 bytes but consume
+/// two code units), 4 for UTF-32, 2 for UTF-16, 1 for 8-bit encodings that
+/// cannot represent everything (the caller must handle truncation).
+/// Chrome calls this before converting URLs and header strings to UTF-8.
+fn CFStringGetMaximumSizeForEncoding(_env: &mut Environment, length: CFIndex, encoding: CFStringEncoding) -> CFIndex {
+    if length < 0 {
+        return 0;
+    }
+    // Mirror CoreFoundation's own constants for the encodings that matter;
+    // anything else gets a conservative 4-bytes-per-unit bound.
+    match encoding {
+        kCFStringEncodingUTF8 => length * 3,
+        kCFStringEncodingUTF16 | kCFStringEncodingUTF16BE | kCFStringEncodingUTF16LE => length * 2,
+        _ => length * 4,
+    }
+}
+
 fn CFStringGetCharacterAtIndex(
     env: &mut Environment,
     the_string: CFStringRef,
@@ -667,7 +750,12 @@ fn CFStringGetCharacters(
         None => return,
     };
     let length = CFStringGetLength(env, string);
-    if range.location + range.length > length {
+    // Use checked arithmetic so a hostile range cannot overflow CFIndex
+    // (which panics in debug builds).
+    let Some(range_end) = range.location.checked_add(range.length) else {
+        return;
+    };
+    if range_end > length {
         return;
     }
 
@@ -675,21 +763,41 @@ fn CFStringGetCharacters(
 }
 
 fn CFStringGetCharacterFromInlineBuffer(
-    _env: &mut Environment,
+    env: &mut Environment,
     buf: MutVoidPtr,
     idx: CFIndex,
 ) -> unichar {
-    // This would normally use an inline buffer cache
-    // For simplicity, we extract the string and get the character
-    // In real implementation, this would be optimized
     if buf.is_null() || idx < 0 {
         return 0;
     }
 
-    // The inline buffer structure would contain the string pointer
-    // For now, we just return 0 as this is an optimization function
-    log!("TODO: CFStringGetCharacterFromInlineBuffer not fully implemented");
-    0
+    // Apple's 32-bit layout of CFStringInlineBuffer (from CFString.h):
+    //     UniChar buffer[32];
+    //     CFStringRef theString;
+    //     const UniChar *chars;
+    //     CFRange rangeToBuffer; // two CFIndex fields
+    //     CFIndex bufferIndex;
+    //     CFIndex stringIndex;
+    // The caller (usually inlined guest code) fills the cache itself, so we
+    // just fetch the character from the referenced string, which is always
+    // correct regardless of what is currently cached.
+    const INLINE_BUFFER_STRING_OFFSET: GuestUSize = 32 * 2;
+
+    let the_string_ptr: MutPtr<CFStringRef> =
+        (buf.cast::<u8>() + INLINE_BUFFER_STRING_OFFSET).cast();
+    let the_string: CFStringRef = env.mem.read(the_string_ptr);
+    if the_string.is_null() {
+        return 0;
+    }
+
+    let length = CFStringGetLength(env, the_string);
+    if idx >= length {
+        return 0;
+    }
+
+    let idx_u: NSUInteger = idx.try_into().unwrap();
+    msg![env;
+    the_string characterAtIndex:idx_u]
 }
 
 fn CFStringGetCString(
@@ -740,8 +848,9 @@ fn CFStringGetPascalString(
     );
     let len = CFStringGetLength(env, the_string);
 
-    // Pascal string needs length byte + content
-    if (len + 1) > buffer_size || len > 255 {
+    // Pascal string needs length byte + content. Use checked arithmetic
+    // so len + 1 cannot overflow CFIndex for a hostile string.
+    if len.checked_add(1).is_none_or(|needed| needed > buffer_size) || len > 255 {
         return false;
     }
 
@@ -772,7 +881,12 @@ fn CFStringGetBytes(
         None => return 0,
     };
     let length = CFStringGetLength(env, the_string);
-    if range.location + range.length > length {
+    // Use checked arithmetic so a hostile range cannot overflow CFIndex
+    // (which panics in debug builds).
+    let Some(range_end) = range.location.checked_add(range.length) else {
+        return 0;
+    };
+    if range_end > length {
         return 0;
     }
 
@@ -899,11 +1013,12 @@ fn cf_string_bytes_for_encoding(
             rust_string.as_bytes().to_vec()
         }
         // (NSUnicodeStringEncoding == NSUTF16StringEncoding)
-        ns_string::NSUTF16LittleEndianStringEncoding
-        | ns_string::NSUTF16StringEncoding => rust_string
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect(),
+        ns_string::NSUTF16LittleEndianStringEncoding | ns_string::NSUTF16StringEncoding => {
+            rust_string
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        }
         ns_string::NSUTF16BigEndianStringEncoding => rust_string
             .encode_utf16()
             .flat_map(u16::to_be_bytes)
@@ -1039,7 +1154,7 @@ fn CFStringFindCharacterFromSet(
 // MARK: - Comparison
 
 pub type CFStringCompareFlags = CFOptionFlags;
-fn CFStringCompare(
+pub fn CFStringCompare(
     env: &mut Environment,
     a: CFStringRef,
     b: CFStringRef,
@@ -1238,7 +1353,12 @@ fn CFStringDelete(env: &mut Environment, string: CFMutableStringRef, range: CFRa
         None => return,
     };
     let length = CFStringGetLength(env, string);
-    if range.location + range.length > length {
+    // Use checked arithmetic so a hostile range cannot overflow CFIndex
+    // (which panics in debug builds).
+    let Some(range_end) = range.location.checked_add(range.length) else {
+        return;
+    };
+    if range_end > length {
         return;
     }
 
@@ -1260,7 +1380,12 @@ fn CFStringReplace(
         None => return,
     };
     let length = CFStringGetLength(env, string);
-    if range.location + range.length > length {
+    // Use checked arithmetic so a hostile range cannot overflow CFIndex
+    // (which panics in debug builds).
+    let Some(range_end) = range.location.checked_add(range.length) else {
+        return;
+    };
+    if range_end > length {
         return;
     }
 
@@ -1292,7 +1417,12 @@ fn CFStringFindAndReplace(
         None => return 0,
     };
     let length = CFStringGetLength(env, string);
-    if range_to_search.location + range_to_search.length > length {
+    // Use checked arithmetic so a hostile range cannot overflow CFIndex
+    // (which panics in debug builds).
+    let Some(range_end) = range_to_search.location.checked_add(range_to_search.length) else {
+        return 0;
+    };
+    if range_end > length {
         return 0;
     }
 
@@ -1375,7 +1505,8 @@ fn CFStringLowercase(env: &mut Environment, string: CFMutableStringRef, _locale:
         return;
     }
 
-    // TODO: account for locale
+    // Locale-specific rules (e.g. Turkish dotless i) are not emulated; the
+    // default Unicode mapping matches the vast majority of app usage.
     let lowercase: id = msg![env;
     string lowercaseString];
     () = msg![env; string setString:lowercase];
@@ -1386,7 +1517,7 @@ fn CFStringUppercase(env: &mut Environment, string: CFMutableStringRef, _locale:
         return;
     }
 
-    // TODO: account for locale
+    // See CFStringLowercase: locale-specific rules are not emulated.
     let uppercase: id = msg![env;
     string uppercaseString];
     () = msg![env; string setString:uppercase];
@@ -1397,7 +1528,7 @@ fn CFStringCapitalize(env: &mut Environment, string: CFMutableStringRef, _locale
         return;
     }
 
-    // TODO: account for locale
+    // See CFStringLowercase: locale-specific rules are not emulated.
     let capitalized: id = msg![env;
     string capitalizedString];
     () = msg![env; string setString:capitalized];
@@ -1479,15 +1610,25 @@ fn CFStringTransform(
     }
 
     let transform_name = ns_string::to_rust_string(env, transform);
-    log!(
-        "TODO: CFStringTransform('{}', reverse={})",
+    log_dbg!(
+        "CFStringTransform('{}', reverse={})",
         transform_name,
         reverse
     );
-    // For now, basic implementation of common transforms
-    match transform_name.as_ref() {
-        kCFStringTransformStripDiacritics | kCFStringTransformStripCombiningMarks => {
-            // Strip accents/diacritics - approximate implementation
+
+    // Apple's public constants (e.g. kCFStringTransformStripDiacritics) hold
+    // names without a "StringTransform" prefix, but guest code may also pass
+    // the prefixed or ICU-style spelling; accept all of them.
+    let name = transform_name
+        .strip_prefix("StringTransform")
+        .unwrap_or(&transform_name);
+
+    // Approximate but adequate for the transforms real apps actually use.
+    // Transliterations we cannot perform (e.g. CJK -> Latin) are reported as
+    // success with the string unchanged, so callers do not take error paths.
+    match name {
+        "StripDiacritics" | "StripCombiningMarks" | "Latin-ASCII" => {
+            // NSDiacriticInsensitiveSearch strips accents/diacritics.
             let folded: id = msg![env;
             string
                 stringByFoldingWithOptions:128 // NSCaseInsensitiveSearch + NSDiacriticInsensitiveSearch
@@ -1495,12 +1636,36 @@ fn CFStringTransform(
             () = msg![env; string setString:folded];
             true
         }
-        kCFStringTransformToLatin => {
-            // For non-Latin scripts, transliterate to Latin
-            // This is very complex - just log for now
+        "ToLatin" | "Any-Latin" => {
+            let content = ns_string::to_rust_string(env, string);
+            if !content.bytes().all(|b| b < 0x80) {
+                // Best-effort: fold away diacritics; leave other scripts
+                // untouched.
+                let folded: id = msg![env;
+                string
+                    stringByFoldingWithOptions:128 // NSCaseInsensitiveSearch + NSDiacriticInsensitiveSearch
+                    locale:nil];
+                () = msg![env; string setString:folded];
+            }
+            true
+        }
+        "Lower" => {
+            let lowered: id = msg![env; string lowercaseString];
+            () = msg![env; string setString:lowered];
+            true
+        }
+        "Upper" => {
+            let uppered: id = msg![env; string uppercaseString];
+            () = msg![env; string setString:uppered];
+            true
+        }
+        _ => {
+            log_dbg!(
+                "CFStringTransform: unsupported transform '{}'; returning false",
+                name
+            );
             false
         }
-        _ => false,
     }
 }
 
@@ -1596,16 +1761,16 @@ fn canonical_combining_class(ch: char) -> u8 {
         0x0315 => 232,          // Above Right
         0x0316..=0x0319 => 220, // Below
         0x031A => 232,
-        0x031B => 216,          // Attached Below Left (horn)
+        0x031B => 216, // Attached Below Left (horn)
         0x031C..=0x0320 => 220,
         0x0321..=0x0322 => 202, // Attached Below
         0x0323..=0x0326 => 220,
         0x0327..=0x0328 => 202, // Attached Below (cedilla, ogonek)
         0x0329..=0x0333 => 220,
-        0x0334..=0x0338 => 1,   // Overlay
+        0x0334..=0x0338 => 1, // Overlay
         0x0339..=0x033C => 220,
         0x033D..=0x0344 => 230,
-        0x0345 => 240,          // Iota subscript
+        0x0345 => 240, // Iota subscript
         0x0346..=0x034E => 230,
         0x0350..=0x0352 => 230,
         0x0353..=0x0356 => 220,
@@ -1654,7 +1819,7 @@ fn canonical_combining_class(ch: char) -> u8 {
         // Combining Diacritical Marks Extended / Supplement (common ones)
         0x1DC0..=0x1DFF => 230,
         0x20D0..=0x20DC => 230,
-        0x20DD..=0x20E0 => 0,   // Enclosing marks
+        0x20DD..=0x20E0 => 0, // Enclosing marks
         0x20E1 => 230,
         0x20E2..=0x20E4 => 0,
         0x20E5..=0x20F0 => 230,
@@ -1725,59 +1890,218 @@ fn decompose_canonical(ch: char, output: &mut Vec<char>) {
     // Common precomposed Latin characters (NFC -> NFD mappings)
     // This covers the vast majority of characters apps will encounter.
     match ch {
-        '\u{00C0}' => { output.push('A'); output.push('\u{0300}'); } // À
-        '\u{00C1}' => { output.push('A'); output.push('\u{0301}'); } // Á
-        '\u{00C2}' => { output.push('A'); output.push('\u{0302}'); } // Â
-        '\u{00C3}' => { output.push('A'); output.push('\u{0303}'); } // Ã
-        '\u{00C4}' => { output.push('A'); output.push('\u{0308}'); } // Ä
-        '\u{00C5}' => { output.push('A'); output.push('\u{030A}'); } // Å
-        '\u{00C7}' => { output.push('C'); output.push('\u{0327}'); } // Ç
-        '\u{00C8}' => { output.push('E'); output.push('\u{0300}'); } // È
-        '\u{00C9}' => { output.push('E'); output.push('\u{0301}'); } // É
-        '\u{00CA}' => { output.push('E'); output.push('\u{0302}'); } // Ê
-        '\u{00CB}' => { output.push('E'); output.push('\u{0308}'); } // Ë
-        '\u{00CC}' => { output.push('I'); output.push('\u{0300}'); } // Ì
-        '\u{00CD}' => { output.push('I'); output.push('\u{0301}'); } // Í
-        '\u{00CE}' => { output.push('I'); output.push('\u{0302}'); } // Î
-        '\u{00CF}' => { output.push('I'); output.push('\u{0308}'); } // Ï
-        '\u{00D1}' => { output.push('N'); output.push('\u{0303}'); } // Ñ
-        '\u{00D2}' => { output.push('O'); output.push('\u{0300}'); } // Ò
-        '\u{00D3}' => { output.push('O'); output.push('\u{0301}'); } // Ó
-        '\u{00D4}' => { output.push('O'); output.push('\u{0302}'); } // Ô
-        '\u{00D5}' => { output.push('O'); output.push('\u{0303}'); } // Õ
-        '\u{00D6}' => { output.push('O'); output.push('\u{0308}'); } // Ö
-        '\u{00D9}' => { output.push('U'); output.push('\u{0300}'); } // Ù
-        '\u{00DA}' => { output.push('U'); output.push('\u{0301}'); } // Ú
-        '\u{00DB}' => { output.push('U'); output.push('\u{0302}'); } // Û
-        '\u{00DC}' => { output.push('U'); output.push('\u{0308}'); } // Ü
-        '\u{00DD}' => { output.push('Y'); output.push('\u{0301}'); } // Ý
-        '\u{00E0}' => { output.push('a'); output.push('\u{0300}'); } // à
-        '\u{00E1}' => { output.push('a'); output.push('\u{0301}'); } // á
-        '\u{00E2}' => { output.push('a'); output.push('\u{0302}'); } // â
-        '\u{00E3}' => { output.push('a'); output.push('\u{0303}'); } // ã
-        '\u{00E4}' => { output.push('a'); output.push('\u{0308}'); } // ä
-        '\u{00E5}' => { output.push('a'); output.push('\u{030A}'); } // å
-        '\u{00E7}' => { output.push('c'); output.push('\u{0327}'); } // ç
-        '\u{00E8}' => { output.push('e'); output.push('\u{0300}'); } // è
-        '\u{00E9}' => { output.push('e'); output.push('\u{0301}'); } // é
-        '\u{00EA}' => { output.push('e'); output.push('\u{0302}'); } // ê
-        '\u{00EB}' => { output.push('e'); output.push('\u{0308}'); } // ë
-        '\u{00EC}' => { output.push('i'); output.push('\u{0300}'); } // ì
-        '\u{00ED}' => { output.push('i'); output.push('\u{0301}'); } // í
-        '\u{00EE}' => { output.push('i'); output.push('\u{0302}'); } // î
-        '\u{00EF}' => { output.push('i'); output.push('\u{0308}'); } // ï
-        '\u{00F1}' => { output.push('n'); output.push('\u{0303}'); } // ñ
-        '\u{00F2}' => { output.push('o'); output.push('\u{0300}'); } // ò
-        '\u{00F3}' => { output.push('o'); output.push('\u{0301}'); } // ó
-        '\u{00F4}' => { output.push('o'); output.push('\u{0302}'); } // ô
-        '\u{00F5}' => { output.push('o'); output.push('\u{0303}'); } // õ
-        '\u{00F6}' => { output.push('o'); output.push('\u{0308}'); } // ö
-        '\u{00F9}' => { output.push('u'); output.push('\u{0300}'); } // ù
-        '\u{00FA}' => { output.push('u'); output.push('\u{0301}'); } // ú
-        '\u{00FB}' => { output.push('u'); output.push('\u{0302}'); } // û
-        '\u{00FC}' => { output.push('u'); output.push('\u{0308}'); } // ü
-        '\u{00FD}' => { output.push('y'); output.push('\u{0301}'); } // ý
-        '\u{00FF}' => { output.push('y'); output.push('\u{0308}'); } // ÿ
+        '\u{00C0}' => {
+            output.push('A');
+            output.push('\u{0300}');
+        } // À
+        '\u{00C1}' => {
+            output.push('A');
+            output.push('\u{0301}');
+        } // Á
+        '\u{00C2}' => {
+            output.push('A');
+            output.push('\u{0302}');
+        } // Â
+        '\u{00C3}' => {
+            output.push('A');
+            output.push('\u{0303}');
+        } // Ã
+        '\u{00C4}' => {
+            output.push('A');
+            output.push('\u{0308}');
+        } // Ä
+        '\u{00C5}' => {
+            output.push('A');
+            output.push('\u{030A}');
+        } // Å
+        '\u{00C7}' => {
+            output.push('C');
+            output.push('\u{0327}');
+        } // Ç
+        '\u{00C8}' => {
+            output.push('E');
+            output.push('\u{0300}');
+        } // È
+        '\u{00C9}' => {
+            output.push('E');
+            output.push('\u{0301}');
+        } // É
+        '\u{00CA}' => {
+            output.push('E');
+            output.push('\u{0302}');
+        } // Ê
+        '\u{00CB}' => {
+            output.push('E');
+            output.push('\u{0308}');
+        } // Ë
+        '\u{00CC}' => {
+            output.push('I');
+            output.push('\u{0300}');
+        } // Ì
+        '\u{00CD}' => {
+            output.push('I');
+            output.push('\u{0301}');
+        } // Í
+        '\u{00CE}' => {
+            output.push('I');
+            output.push('\u{0302}');
+        } // Î
+        '\u{00CF}' => {
+            output.push('I');
+            output.push('\u{0308}');
+        } // Ï
+        '\u{00D1}' => {
+            output.push('N');
+            output.push('\u{0303}');
+        } // Ñ
+        '\u{00D2}' => {
+            output.push('O');
+            output.push('\u{0300}');
+        } // Ò
+        '\u{00D3}' => {
+            output.push('O');
+            output.push('\u{0301}');
+        } // Ó
+        '\u{00D4}' => {
+            output.push('O');
+            output.push('\u{0302}');
+        } // Ô
+        '\u{00D5}' => {
+            output.push('O');
+            output.push('\u{0303}');
+        } // Õ
+        '\u{00D6}' => {
+            output.push('O');
+            output.push('\u{0308}');
+        } // Ö
+        '\u{00D9}' => {
+            output.push('U');
+            output.push('\u{0300}');
+        } // Ù
+        '\u{00DA}' => {
+            output.push('U');
+            output.push('\u{0301}');
+        } // Ú
+        '\u{00DB}' => {
+            output.push('U');
+            output.push('\u{0302}');
+        } // Û
+        '\u{00DC}' => {
+            output.push('U');
+            output.push('\u{0308}');
+        } // Ü
+        '\u{00DD}' => {
+            output.push('Y');
+            output.push('\u{0301}');
+        } // Ý
+        '\u{00E0}' => {
+            output.push('a');
+            output.push('\u{0300}');
+        } // à
+        '\u{00E1}' => {
+            output.push('a');
+            output.push('\u{0301}');
+        } // á
+        '\u{00E2}' => {
+            output.push('a');
+            output.push('\u{0302}');
+        } // â
+        '\u{00E3}' => {
+            output.push('a');
+            output.push('\u{0303}');
+        } // ã
+        '\u{00E4}' => {
+            output.push('a');
+            output.push('\u{0308}');
+        } // ä
+        '\u{00E5}' => {
+            output.push('a');
+            output.push('\u{030A}');
+        } // å
+        '\u{00E7}' => {
+            output.push('c');
+            output.push('\u{0327}');
+        } // ç
+        '\u{00E8}' => {
+            output.push('e');
+            output.push('\u{0300}');
+        } // è
+        '\u{00E9}' => {
+            output.push('e');
+            output.push('\u{0301}');
+        } // é
+        '\u{00EA}' => {
+            output.push('e');
+            output.push('\u{0302}');
+        } // ê
+        '\u{00EB}' => {
+            output.push('e');
+            output.push('\u{0308}');
+        } // ë
+        '\u{00EC}' => {
+            output.push('i');
+            output.push('\u{0300}');
+        } // ì
+        '\u{00ED}' => {
+            output.push('i');
+            output.push('\u{0301}');
+        } // í
+        '\u{00EE}' => {
+            output.push('i');
+            output.push('\u{0302}');
+        } // î
+        '\u{00EF}' => {
+            output.push('i');
+            output.push('\u{0308}');
+        } // ï
+        '\u{00F1}' => {
+            output.push('n');
+            output.push('\u{0303}');
+        } // ñ
+        '\u{00F2}' => {
+            output.push('o');
+            output.push('\u{0300}');
+        } // ò
+        '\u{00F3}' => {
+            output.push('o');
+            output.push('\u{0301}');
+        } // ó
+        '\u{00F4}' => {
+            output.push('o');
+            output.push('\u{0302}');
+        } // ô
+        '\u{00F5}' => {
+            output.push('o');
+            output.push('\u{0303}');
+        } // õ
+        '\u{00F6}' => {
+            output.push('o');
+            output.push('\u{0308}');
+        } // ö
+        '\u{00F9}' => {
+            output.push('u');
+            output.push('\u{0300}');
+        } // ù
+        '\u{00FA}' => {
+            output.push('u');
+            output.push('\u{0301}');
+        } // ú
+        '\u{00FB}' => {
+            output.push('u');
+            output.push('\u{0302}');
+        } // û
+        '\u{00FC}' => {
+            output.push('u');
+            output.push('\u{0308}');
+        } // ü
+        '\u{00FD}' => {
+            output.push('y');
+            output.push('\u{0301}');
+        } // ý
+        '\u{00FF}' => {
+            output.push('y');
+            output.push('\u{0308}');
+        } // ÿ
         // Hangul decomposition (LV and LVT syllables)
         ch if ('\u{AC00}'..='\u{D7A3}').contains(&ch) => {
             let s_index = ch as u32 - 0xAC00;
@@ -1800,20 +2124,45 @@ fn decompose_canonical(ch: char, output: &mut Vec<char>) {
 fn decompose_compatible(ch: char, output: &mut Vec<char>) {
     match ch {
         // Compatibility mappings for common characters
-        '\u{FB01}' => { output.push('f'); output.push('i'); }  // ﬁ
-        '\u{FB02}' => { output.push('f'); output.push('l'); }  // ﬂ
-        '\u{00B2}' => output.push('2'),  // ²
-        '\u{00B3}' => output.push('3'),  // ³
-        '\u{00B9}' => output.push('1'),  // ¹
-        '\u{00BC}' => { output.push('1'); output.push('/'); output.push('4'); }
-        '\u{00BD}' => { output.push('1'); output.push('/'); output.push('2'); }
-        '\u{00BE}' => { output.push('3'); output.push('/'); output.push('4'); }
-        '\u{2002}' => output.push(' '),  // En space
-        '\u{2003}' => output.push(' '),  // Em space
-        '\u{2004}'..='\u{200A}' => output.push(' '),  // Various spaces
-        '\u{2024}' => output.push('.'),  // One dot leader
-        '\u{2025}' => { output.push('.'); output.push('.'); }  // Two dot leader
-        '\u{2026}' => { output.push('.'); output.push('.'); output.push('.'); }  // Ellipsis
+        '\u{FB01}' => {
+            output.push('f');
+            output.push('i');
+        } // ﬁ
+        '\u{FB02}' => {
+            output.push('f');
+            output.push('l');
+        } // ﬂ
+        '\u{00B2}' => output.push('2'), // ²
+        '\u{00B3}' => output.push('3'), // ³
+        '\u{00B9}' => output.push('1'), // ¹
+        '\u{00BC}' => {
+            output.push('1');
+            output.push('/');
+            output.push('4');
+        }
+        '\u{00BD}' => {
+            output.push('1');
+            output.push('/');
+            output.push('2');
+        }
+        '\u{00BE}' => {
+            output.push('3');
+            output.push('/');
+            output.push('4');
+        }
+        '\u{2002}' => output.push(' '),              // En space
+        '\u{2003}' => output.push(' '),              // Em space
+        '\u{2004}'..='\u{200A}' => output.push(' '), // Various spaces
+        '\u{2024}' => output.push('.'),              // One dot leader
+        '\u{2025}' => {
+            output.push('.');
+            output.push('.');
+        } // Two dot leader
+        '\u{2026}' => {
+            output.push('.');
+            output.push('.');
+            output.push('.');
+        } // Ellipsis
         // For everything else, fall through to canonical decomposition
         _ => decompose_canonical(ch, output),
     }
@@ -1893,7 +2242,10 @@ fn compose_pair(a: char, b: char) -> Option<char> {
         return char::from_u32(s);
     }
     // LVT composition (LV syllable + trailing jamo)
-    if (0xAC00..=0xD7A3).contains(&l) && (l - 0xAC00).is_multiple_of(28) && (0x11A8..=0x11C2).contains(&v) {
+    if (0xAC00..=0xD7A3).contains(&l)
+        && (l - 0xAC00).is_multiple_of(28)
+        && (0x11A8..=0x11C2).contains(&v)
+    {
         let t_index = v - 0x11A7;
         return char::from_u32(l + t_index);
     }
@@ -2038,6 +2390,8 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CFStringIsEncodingAvailable(_)),
     export_c_func!(CFStringGetSystemEncoding()),
     export_c_func!(CFStringGetFastestEncoding(_)),
+    export_c_func!(CFStringConvertEncodingToIANACharSetName(_)),
+    export_c_func!(CFStringConvertIANACharSetNameToEncoding(_)),
     export_c_func!(CFStringGetSmallestEncoding(_)),
     export_c_func!(CFStringGetMostCompatibleMacStringEncoding(_)),
     // Immutable constructors
@@ -2066,6 +2420,7 @@ pub const FUNCTIONS: FunctionExports = &[
     )),
     // Queries
     export_c_func!(CFStringGetLength(_)),
+    export_c_func!(CFStringGetMaximumSizeForEncoding(_, _)),
     export_c_func!(CFStringGetCharacterAtIndex(_, _)),
     export_c_func!(CFStringGetCharacters(_, _, _)),
     export_c_func!(CFStringGetCharacterFromInlineBuffer(_, _)),

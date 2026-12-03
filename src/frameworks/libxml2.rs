@@ -7,11 +7,11 @@
 //!
 //! Every entry point dispatches to the real, vendored libxml2 (built in
 //! `vendor/libxml2`) via the [`touchHLE_libxml2_wrapper`] crate.  The guest
-//! never sees a host pointer directly: every libxml2 object (`xmlDoc *`,
-//! `xmlNode *`, `xmlAttr *`, `xmlTextReader *`, `xmlXPathObject *`, …) is
-//! recorded in a global handle table and exchanged with the guest as an
-//! opaque 32-bit handle, while every returned `xmlChar *` is copied into
-//! freshly-allocated guest memory.
+//! never sees a host pointer directly: most libxml2 object pointers are
+//! exchanged with the guest as opaque 32-bit handles, while every returned
+//! `xmlChar *` is copied into freshly-allocated guest memory. `xmlNode *` trees
+//! returned by `xmlDocGetRootElement` are mirrored into guest memory so guest
+//! code can read the public `xmlNode` fields just as it can on iOS.
 //!
 //! Coverage spans every major libxml2 sub-module: parser, tree, xmlreader,
 //! xmlwriter, xmlsave, xpath, xinclude, xpointer, DTD/Schemas/RelaxNG/
@@ -53,6 +53,21 @@ struct HandleTable {
     next_id: u32,
     by_id: HashMap<u32, *mut c_void>,
     by_ptr: HashMap<usize, u32>,
+    /// Guest-memory DOM mirror. Guest code can read libxml2's public node
+    /// fields (`node->name`, `node->children`, `node->type`, …) directly, so
+    /// the tree returned by `xmlDocGetRootElement` is materialized as real
+    /// guest-memory structs laid out like 32-bit `xmlNode`, and mapped back
+    /// to host nodes here.
+    mirror_host_to_guest: HashMap<usize, u32>,
+    mirror_guest_to_host: HashMap<u32, usize>,
+    /// Per host-doc list of (guest_struct_addr, owned guest allocations) so a
+    /// freed document's mirror is torn down (and its host pointers un-mapped,
+    /// which matters because libxml2 reuses freed node addresses).
+    mirror_doc_allocs: HashMap<usize, Vec<u32>>,
+    mirror_doc_hosts: HashMap<usize, Vec<usize>>,
+    /// Context/result mirrors own their buffers, but not the document nodes
+    /// referenced by a result's node set.
+    xpath_mirror_allocs: HashMap<usize, Vec<u32>>,
 }
 
 // `*mut c_void` is not Send/Sync by default; we only ever access the table
@@ -76,6 +91,11 @@ where
             next_id: HANDLE_BASE,
             by_id: HashMap::new(),
             by_ptr: HashMap::new(),
+            mirror_host_to_guest: HashMap::new(),
+            mirror_guest_to_host: HashMap::new(),
+            mirror_doc_allocs: HashMap::new(),
+            mirror_doc_hosts: HashMap::new(),
+            xpath_mirror_allocs: HashMap::new(),
         });
     }
     f(g.as_mut().unwrap())
@@ -129,16 +149,16 @@ fn is_handle(id: u32) -> bool {
 
 // Convenience casts.
 fn h2doc(id: u32) -> *mut xml::xmlDoc {
-    ptr_for(id) as *mut xml::xmlDoc
+    mirror_host_ptr(id).unwrap_or_else(|| ptr_for(id)) as *mut xml::xmlDoc
 }
 fn h2node(id: u32) -> *mut xml::xmlNode {
-    ptr_for(id) as *mut xml::xmlNode
+    mirror_host_ptr(id).unwrap_or_else(|| ptr_for(id)) as *mut xml::xmlNode
 }
 fn h2attr(id: u32) -> *mut xml::xmlAttr {
-    ptr_for(id) as *mut xml::xmlAttr
+    mirror_host_ptr(id).unwrap_or_else(|| ptr_for(id)) as *mut xml::xmlAttr
 }
 fn h2ns(id: u32) -> *mut xml::xmlNs {
-    ptr_for(id) as *mut xml::xmlNs
+    mirror_host_ptr(id).unwrap_or_else(|| ptr_for(id)) as *mut xml::xmlNs
 }
 fn h2parser_ctxt(id: u32) -> *mut xml::xmlParserCtxt {
     ptr_for(id) as *mut xml::xmlParserCtxt
@@ -150,10 +170,10 @@ fn h2writer(id: u32) -> *mut xml::xmlTextWriter {
     ptr_for(id) as *mut xml::xmlTextWriter
 }
 fn h2xpath_ctxt(id: u32) -> *mut xml::xmlXPathContext {
-    ptr_for(id) as *mut xml::xmlXPathContext
+    mirror_host_ptr(id).unwrap_or_else(|| ptr_for(id)) as *mut xml::xmlXPathContext
 }
 fn h2xpath_obj(id: u32) -> *mut xml::xmlXPathObject {
-    ptr_for(id) as *mut xml::xmlXPathObject
+    mirror_host_ptr(id).unwrap_or_else(|| ptr_for(id)) as *mut xml::xmlXPathObject
 }
 fn h2xpath_comp(id: u32) -> *mut xml::xmlXPathCompExpr {
     ptr_for(id) as *mut xml::xmlXPathCompExpr
@@ -210,6 +230,205 @@ fn h2error(id: u32) -> *mut xml::xmlError {
 }
 
 // ============================================================================
+// Guest-memory DOM mirror.
+//
+// Some guests read libxml2 node struct fields directly (`node->name`,
+// `node->children`, `node->type`, `node->next`, …) instead of only using API
+// accessors. Opaque handles can't satisfy that, so when a *node* is handed to
+// the guest we materialise a real guest-memory struct laid out like a 32-bit
+// `xmlNode`, populated from the host tree, and map it back to the host node for
+// the API functions.
+// ============================================================================
+
+/// Host (64-bit) libxml2 node/doc/attr common prefix. `_xmlNode`, `_xmlDoc` and
+/// `_xmlAttr` all share this stable public layout up through `properties`. We
+/// only ever read these fields.
+#[repr(C)]
+struct HostXmlNode {
+    _private: *mut c_void,
+    type_: c_int,
+    name: *const u8,
+    children: *mut HostXmlNode,
+    last: *mut HostXmlNode,
+    parent: *mut HostXmlNode,
+    next: *mut HostXmlNode,
+    prev: *mut HostXmlNode,
+    doc: *mut c_void,
+    ns: *mut c_void,
+    content: *const u8,
+    properties: *mut HostXmlNode,
+}
+
+// Guest 32-bit `xmlNode` field offsets (what the guest reads).
+const G_TYPE: u32 = 4;
+const G_NAME: u32 = 8;
+const G_CHILDREN: u32 = 12;
+const G_LAST: u32 = 16;
+const G_PARENT: u32 = 20;
+const G_NEXT: u32 = 24;
+const G_PREV: u32 = 28;
+const G_DOC: u32 = 32;
+const G_CONTENT: u32 = 40;
+const G_PROPERTIES: u32 = 44;
+const GUEST_NODE_SIZE: u32 = 60;
+
+/// Map a guest mirror-struct address back to its host libxml2 node, if any.
+fn mirror_host_ptr(guest_addr: u32) -> Option<*mut c_void> {
+    with_state(|s| {
+        s.mirror_guest_to_host
+            .get(&guest_addr)
+            .map(|&p| p as *mut c_void)
+    })
+}
+
+fn wq(env: &mut Environment, addr: u32, off: u32, val: u32) {
+    env.mem.write(MutPtr::<u32>::from_bits(addr + off), val);
+}
+
+fn track_alloc(doc_key: usize, g: u32) {
+    with_state(|s| s.mirror_doc_allocs.entry(doc_key).or_default().push(g));
+}
+
+/// Mirror one host node (its own fields + recursively its children and
+/// attributes) into a guest struct. Sibling chains are walked iteratively (not
+/// recursively) so wide XML can't overflow the host stack. Returns the guest
+/// address (0 for null).
+fn mirror_one(env: &mut Environment, host: *mut c_void, parent_guest: u32, doc_key: usize) -> u32 {
+    if host.is_null() {
+        return 0;
+    }
+    // Count every call (not just newly-created nodes) toward the cap, so a
+    // cyclic/looping host chain — which would otherwise keep hitting the
+    // "already mirrored" fast path without progress — can't pin the host
+    // thread forever.
+    if MIRROR_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= MIRROR_NODE_CAP {
+        return 0;
+    }
+    let host_key = host as usize;
+    if let Some(addr) = with_state(|s| s.mirror_host_to_guest.get(&host_key).copied()) {
+        return addr;
+    }
+    let g: u32 = env.mem.alloc(GUEST_NODE_SIZE).to_bits();
+    with_state(|s| {
+        s.mirror_host_to_guest.insert(host_key, g);
+        s.mirror_guest_to_host.insert(g, host_key);
+        s.mirror_doc_allocs.entry(doc_key).or_default().push(g);
+        s.mirror_doc_hosts
+            .entry(doc_key)
+            .or_default()
+            .push(host_key);
+    });
+    for off in (0..GUEST_NODE_SIZE).step_by(4) {
+        wq(env, g, off, 0);
+    }
+    let hn = unsafe { &*(host as *const HostXmlNode) };
+    wq(env, g, G_TYPE, hn.type_ as u32);
+    wq(env, g, G_PARENT, parent_guest);
+    wq(env, g, G_DOC, id_for(hn.doc));
+    if !hn.name.is_null() {
+        let bytes = unsafe { xml::read_xml_str(hn.name as *const xml::xmlChar) };
+        let name_g = write_to_guest(env, &bytes);
+        track_alloc(doc_key, name_g);
+        wq(env, g, G_NAME, name_g);
+    }
+    // `content` (offset 80) and `properties` (offset 88) are only valid fields
+    // of `_xmlNode`. An `_xmlAttr` (XML_ATTRIBUTE_NODE = 2) has a different
+    // layout past `ns`, so reading those offsets as pointers would dereference
+    // garbage. An attribute's value is its children (a text node), which we
+    // mirror below, and attributes have no properties.
+    // Documents and DTD/declaration nodes also have a different tail after
+    // the common prefix. In particular, doc->intSubset is not text content.
+    let has_node_tail = matches!(hn.type_, 1 | 3 | 4 | 5 | 7 | 8 | 11 | 19 | 20);
+    if has_node_tail && !hn.content.is_null() {
+        let bytes = unsafe { xml::read_xml_str(hn.content as *const xml::xmlChar) };
+        let content_g = write_to_guest(env, &bytes);
+        track_alloc(doc_key, content_g);
+        wq(env, g, G_CONTENT, content_g);
+    }
+    let (first_child, last_child) = mirror_siblings(env, hn.children as *mut c_void, g, doc_key);
+    wq(env, g, G_CHILDREN, first_child);
+    wq(env, g, G_LAST, last_child);
+    if has_node_tail {
+        let (first_prop, _) = mirror_siblings(env, hn.properties as *mut c_void, g, doc_key);
+        wq(env, g, G_PROPERTIES, first_prop);
+    }
+    g
+}
+
+/// Mirror a `next`-linked sibling chain iteratively, wiring up each struct's
+/// `next`/`prev`. Returns (first, last) guest addresses.
+fn mirror_siblings(
+    env: &mut Environment,
+    first_host: *mut c_void,
+    parent_guest: u32,
+    doc_key: usize,
+) -> (u32, u32) {
+    let mut cur = first_host;
+    let mut first_g = 0u32;
+    let mut prev_g = 0u32;
+    while !cur.is_null() {
+        if MIRROR_COUNT.load(std::sync::atomic::Ordering::Relaxed) >= MIRROR_NODE_CAP {
+            break;
+        }
+        let next_host = unsafe { (*(cur as *const HostXmlNode)).next } as *mut c_void;
+        let g = mirror_one(env, cur, parent_guest, doc_key);
+        if first_g == 0 {
+            first_g = g;
+        }
+        if prev_g != 0 {
+            wq(env, prev_g, G_NEXT, g);
+            wq(env, g, G_PREV, prev_g);
+        }
+        prev_g = g;
+        cur = next_host;
+    }
+    (first_g, prev_g)
+}
+
+/// Entry point: mirror a node (and its subtree) and return the guest handle.
+fn mirror_node(env: &mut Environment, host: *mut c_void, doc_key: usize) -> u32 {
+    MIRROR_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+    let r = mirror_one(env, host, 0, doc_key);
+    let n = MIRROR_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    log_dbg!(
+        "XMLMIRROR built {} nodes for doc {:#x} -> {:#x}",
+        n,
+        doc_key,
+        r
+    );
+    r
+}
+
+static MIRROR_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Safety cap: a well-formed document tree is bounded, but guard against a
+/// pathological/looping input pinning the host thread forever.
+const MIRROR_NODE_CAP: u32 = 2_000_000;
+
+/// Tear down the guest DOM mirror for a freed host document: free the guest
+/// allocations and drop the host↔guest mappings (libxml2 reuses freed node
+/// addresses, so a stale mapping would corrupt the next parse).
+fn free_doc_mirror(env: &mut Environment, host_doc: usize) {
+    let (allocs, hosts) = with_state(|s| {
+        (
+            s.mirror_doc_allocs.remove(&host_doc).unwrap_or_default(),
+            s.mirror_doc_hosts.remove(&host_doc).unwrap_or_default(),
+        )
+    });
+    for g in allocs {
+        if g != 0 {
+            env.mem.free(MutPtr::<u8>::from_bits(g).cast());
+        }
+    }
+    with_state(|s| {
+        for h in hosts {
+            if let Some(g) = s.mirror_host_to_guest.remove(&h) {
+                s.mirror_guest_to_host.remove(&g);
+            }
+        }
+    });
+}
+
+// ============================================================================
 // Guest memory helpers.
 // ============================================================================
 
@@ -244,8 +463,14 @@ fn read_guest_cstr_string(env: &Environment, ptr: u32) -> String {
 }
 
 fn cstring_or_default(bytes: &[u8]) -> CString {
-    CString::new(bytes.iter().copied().filter(|&b| b != 0).collect::<Vec<u8>>())
-        .unwrap_or_else(|_| CString::new("").unwrap())
+    CString::new(
+        bytes
+            .iter()
+            .copied()
+            .filter(|&b| b != 0)
+            .collect::<Vec<u8>>(),
+    )
+    .unwrap_or_else(|_| CString::new("").unwrap())
 }
 
 /// Read a NUL-terminated string from guest memory and wrap it in a CString.
@@ -349,10 +574,30 @@ fn xmlCtxtReset(_env: &mut Environment, ctxt: u32) {
 }
 
 #[allow(non_snake_case)]
+fn xmlInitParser(_env: &mut Environment) {
+    // libxml2 documents this as "sets up the library global state"; the real
+    // library is initialized lazily by every entry point we forward to, so
+    // this only needs to exist as a cheap no-op.
+}
+
+#[allow(non_snake_case)]
 fn xmlCleanupParser(_env: &mut Environment) {
-    // libxml2 documents this as "rarely needed"; we forward it but keep our
-    // handle table intact.
-    unsafe { xml::xmlCleanupParser() };
+    // Host-side no-op: this call must never reach the real library.
+    //
+    // On iOS the guest's libxml2 lives in its own process, so tearing the
+    // library down when an app asks for it is harmless. Ours is linked into
+    // the emulator and shared by every app it launches, and
+    // `xmlCleanupParser()` destroys libxml2's global mutexes (`xmlParserMutex`,
+    // the dict mutex, ...). libxml2's one-time init guard then refuses to
+    // recreate them, so the next parse — the same app's `.fnt` font loads, or
+    // the next app we open — locks a destroyed pthread mutex and bionic aborts
+    // the whole emulator with "FORTIFY: pthread_mutex_lock called on a
+    // destroyed mutex (no fault address)". That is the crash Robbery Bob hits
+    // on Android: it calls xmlCleanupParser() during startup and then loads
+    // fonts through xmlReaderForFile().
+    //
+    // Our handle tables are unaffected: they belong to us, not to libxml2,
+    // and stay valid for the lifetime of the process.
 }
 
 #[allow(non_snake_case)]
@@ -587,17 +832,24 @@ fn xmlNewDoc(env: &mut Environment, version: u32) -> u32 {
 }
 
 #[allow(non_snake_case)]
-fn xmlFreeDoc(_env: &mut Environment, doc: u32) {
+fn xmlFreeDoc(env: &mut Environment, doc: u32) {
     let p = release_handle(doc) as *mut xml::xmlDoc;
     if !p.is_null() {
+        // Tear down the guest DOM mirror for this doc before freeing it, so the
+        // host↔guest node mappings don't dangle onto reused addresses.
+        free_doc_mirror(env, p as usize);
         unsafe { xml::xmlFreeDoc(p) };
     }
 }
 
 #[allow(non_snake_case)]
-fn xmlDocGetRootElement(_env: &mut Environment, doc: u32) -> u32 {
-    let r = unsafe { xml::xmlDocGetRootElement(h2doc(doc)) };
-    id_for(r as *mut c_void)
+fn xmlDocGetRootElement(env: &mut Environment, doc: u32) -> u32 {
+    let p = h2doc(doc);
+    let root = unsafe { xml::xmlDocGetRootElement(p) };
+    // `xmlNode` is a public libxml2 struct, not an opaque handle. Always give
+    // the guest a matching in-guest DOM tree so direct field access works for
+    // every app without a per-game option.
+    mirror_node(env, root as *mut c_void, p as usize)
 }
 
 #[allow(non_snake_case)]
@@ -661,8 +913,7 @@ fn xmlNewChild(env: &mut Environment, parent: u32, ns: u32, name: u32, content: 
 fn xmlNewTextChild(env: &mut Environment, parent: u32, ns: u32, name: u32, content: u32) -> u32 {
     let n = read_guest_cstring(env, name);
     let c = read_guest_cstring(env, content);
-    let r =
-        unsafe { xml::xmlNewTextChild(h2node(parent), h2ns(ns), cstr_xml(&n), cstr_xml(&c)) };
+    let r = unsafe { xml::xmlNewTextChild(h2node(parent), h2ns(ns), cstr_xml(&n), cstr_xml(&c)) };
     id_for(r as *mut c_void)
 }
 
@@ -765,7 +1016,10 @@ fn xmlNodeGetContent(env: &mut Environment, node: u32) -> u32 {
 /// as a real `_xmlNode *`, which fails. This helper serializes that host
 /// libxml node back into XML so the ObjC message hook can build its own small
 /// DOM without exposing host pointers or fake guest libxml structs.
-pub(crate) fn compat_node_handle_to_xml_string(_env: &mut Environment, node: u32) -> Option<String> {
+pub(crate) fn compat_node_handle_to_xml_string(
+    _env: &mut Environment,
+    node: u32,
+) -> Option<String> {
     let n = h2node(node);
     if n.is_null() {
         return None;
@@ -1308,15 +1562,182 @@ fn xmlTextReaderCurrentDoc(_env: &mut Environment, reader: u32) -> u32 {
 // XPath / XPointer / XInclude
 // ============================================================================
 
-#[allow(non_snake_case)]
-fn xmlXPathNewContext(_env: &mut Environment, doc: u32) -> u32 {
-    let p = unsafe { xml::xmlXPathNewContext(h2doc(doc)) };
-    id_for(p as *mut c_void)
+// libxml2's XPath context and result types are public structs. Apple's
+// XMLPerformance sample writes context->node and reads result->nodesetval
+// directly. Use the 32-bit iOS layout, including its 4-byte double alignment:
+// https://developer.apple.com/library/archive/samplecode/XMLPerformance/
+// https://github.com/GNOME/libxml2/blob/v2.9.14/include/libxml/xpath.h
+fn alloc_xpath_buffer(env: &mut Environment, host: *mut c_void, size: u32) -> u32 {
+    let g = env.mem.alloc(size).to_bits();
+    env.mem.bytes_at_mut(MutPtr::from_bits(g), size).fill(0);
+    with_state(|s| {
+        s.xpath_mirror_allocs
+            .entry(host as usize)
+            .or_default()
+            .push(g)
+    });
+    g
+}
+
+fn alloc_xpath_mirror(env: &mut Environment, host: *mut c_void, size: u32) -> u32 {
+    if host.is_null() {
+        return 0;
+    }
+    let g = alloc_xpath_buffer(env, host, size);
+    with_state(|s| {
+        s.mirror_host_to_guest.insert(host as usize, g);
+        s.mirror_guest_to_host.insert(g, host as usize);
+    });
+    g
+}
+
+fn release_xpath_mirror(env: &mut Environment, g: u32) -> *mut c_void {
+    let Some(host) = mirror_host_ptr(g) else {
+        return release_handle(g);
+    };
+    let allocations = with_state(|s| {
+        s.mirror_host_to_guest.remove(&(host as usize));
+        s.mirror_guest_to_host.remove(&g);
+        s.xpath_mirror_allocs
+            .remove(&(host as usize))
+            .unwrap_or_default()
+    });
+    for allocation in allocations {
+        // Namespace nodes are owned by the result, unlike ordinary nodes
+        // owned by the document. Remove their pointer aliases here too.
+        with_state(|s| {
+            if let Some(host) = s.mirror_guest_to_host.remove(&allocation) {
+                s.mirror_host_to_guest.remove(&host);
+            }
+        });
+        env.mem.free(MutPtr::<u8>::from_bits(allocation).cast());
+    }
+    host
+}
+
+fn mirror_xpath_namespace(
+    env: &mut Environment,
+    result: *mut c_void,
+    namespace: *mut xml::xmlNs,
+) -> u32 {
+    // XPath's namespace axis returns xmlNs, not xmlNode. Its 32-bit public
+    // layout is next/type/href/prefix/_private/context (six words).
+    let g = alloc_xpath_buffer(env, result, 24);
+    with_state(|s| {
+        s.mirror_host_to_guest.insert(namespace as usize, g);
+        s.mirror_guest_to_host.insert(g, namespace as usize);
+    });
+    wq(env, g, 4, 18); // XML_NAMESPACE_DECL
+    unsafe {
+        for (offset, string) in [
+            (8, xml::hxml_ns_href(namespace)),
+            (12, xml::hxml_ns_prefix(namespace)),
+        ] {
+            if !string.is_null() {
+                let bytes = xml::read_xml_str(string);
+                let buffer = alloc_xpath_buffer(env, result, bytes.len() as u32 + 1);
+                env.mem
+                    .bytes_at_mut(MutPtr::from_bits(buffer), bytes.len() as u32)
+                    .copy_from_slice(&bytes);
+                wq(env, g, offset, buffer);
+            }
+        }
+        // libxml2 uses next to point at the namespace's owning element in
+        // namespace-axis results, rather than at another namespace.
+        let owner = xml::hxml_ns_next(namespace).cast::<xml::xmlNode>();
+        if !owner.is_null() {
+            let doc = xml::hxml_node_doc(owner);
+            let mirrored = mirror_node(env, owner.cast(), doc as usize);
+            wq(env, g, 0, mirrored);
+        }
+    }
+    g
+}
+
+fn sync_xpath_context(env: &mut Environment, ctx: u32) {
+    if mirror_host_ptr(ctx).is_some() {
+        let doc = env.mem.read(MutPtr::<u32>::from_bits(ctx));
+        let node = env.mem.read(MutPtr::<u32>::from_bits(ctx + 4));
+        unsafe {
+            xml::hxml_xpath_context_set_document_and_node(
+                h2xpath_ctxt(ctx),
+                h2doc(doc),
+                h2node(node),
+            );
+        }
+    }
+}
+
+fn refresh_xpath_context(env: &mut Environment, ctx: u32) {
+    if mirror_host_ptr(ctx).is_some() {
+        let node = unsafe { xml::hxml_xpath_context_node(h2xpath_ctxt(ctx)) };
+        let doc = unsafe { xml::hxml_node_doc(node) };
+        let g = mirror_node(env, node.cast(), doc as usize);
+        wq(env, ctx, 4, g);
+    }
+}
+
+fn mirror_xpath_result(env: &mut Environment, result: *mut xml::xmlXPathObject) -> u32 {
+    let host = result as *mut c_void;
+    let g = alloc_xpath_mirror(env, host, 40);
+    if g == 0 {
+        return 0;
+    }
+    unsafe {
+        wq(env, g, 0, xml::hxml_xpath_object_type(result) as u32);
+        wq(env, g, 8, xml::hxml_xpath_object_boolval(result) as u32);
+        env.mem.write(
+            MutPtr::<f64>::from_bits(g + 12),
+            xml::hxml_xpath_object_floatval(result),
+        );
+        let string = xml::hxml_xpath_object_stringval(result);
+        if !string.is_null() {
+            let bytes = xml::read_xml_str(string);
+            let buffer = alloc_xpath_buffer(env, host, bytes.len() as u32 + 1);
+            env.mem
+                .bytes_at_mut(MutPtr::from_bits(buffer), bytes.len() as u32)
+                .copy_from_slice(&bytes);
+            wq(env, g, 20, buffer);
+        }
+        let nodes = xml::hxml_xpath_object_nodeset(result);
+        if !nodes.is_null() {
+            let count = xml::hxml_nodeset_length(nodes).max(0) as u32;
+            let set = alloc_xpath_buffer(env, host, 12);
+            wq(env, set, 0, count);
+            wq(env, set, 4, count);
+            if count != 0 {
+                let entries = alloc_xpath_buffer(env, host, count.checked_mul(4).unwrap());
+                for i in 0..count {
+                    let node = xml::hxml_nodeset_item(nodes, i as i32);
+                    let mirrored = if xml::hxml_node_type(node) == 18 {
+                        mirror_xpath_namespace(env, host, node.cast())
+                    } else {
+                        let doc = xml::hxml_node_doc(node);
+                        mirror_node(env, node.cast(), doc as usize)
+                    };
+                    wq(env, entries, i * 4, mirrored);
+                }
+                wq(env, set, 8, entries);
+            }
+            wq(env, g, 4, set);
+        }
+    }
+    g
 }
 
 #[allow(non_snake_case)]
-fn xmlXPathFreeContext(_env: &mut Environment, ctx: u32) {
-    let p = release_handle(ctx) as *mut xml::xmlXPathContext;
+fn xmlXPathNewContext(env: &mut Environment, doc: u32) -> u32 {
+    let p = unsafe { xml::xmlXPathNewContext(h2doc(doc)) };
+    let g = alloc_xpath_mirror(env, p.cast(), 8);
+    if g != 0 {
+        wq(env, g, 0, doc);
+    }
+    g
+}
+
+#[allow(non_snake_case)]
+fn xmlXPathFreeContext(env: &mut Environment, ctx: u32) {
+    let p = release_xpath_mirror(env, ctx) as *mut xml::xmlXPathContext;
     if !p.is_null() {
         unsafe { xml::xmlXPathFreeContext(p) };
     }
@@ -1332,15 +1753,19 @@ fn xmlXPathRegisterNs(env: &mut Environment, ctx: u32, prefix: u32, ns_uri: u32)
 #[allow(non_snake_case)]
 fn xmlXPathEval(env: &mut Environment, expr: u32, ctx: u32) -> u32 {
     let e = read_guest_cstring(env, expr);
+    sync_xpath_context(env, ctx);
     let r = unsafe { xml::xmlXPathEval(cstr_xml(&e), h2xpath_ctxt(ctx)) };
-    id_for(r as *mut c_void)
+    refresh_xpath_context(env, ctx);
+    mirror_xpath_result(env, r)
 }
 
 #[allow(non_snake_case)]
 fn xmlXPathEvalExpression(env: &mut Environment, expr: u32, ctx: u32) -> u32 {
     let e = read_guest_cstring(env, expr);
+    sync_xpath_context(env, ctx);
     let r = unsafe { xml::xmlXPathEvalExpression(cstr_xml(&e), h2xpath_ctxt(ctx)) };
-    id_for(r as *mut c_void)
+    refresh_xpath_context(env, ctx);
+    mirror_xpath_result(env, r)
 }
 
 #[allow(non_snake_case)]
@@ -1359,22 +1784,28 @@ fn xmlXPathFreeCompExpr(_env: &mut Environment, expr: u32) {
 }
 
 #[allow(non_snake_case)]
-fn xmlXPathCompiledEval(_env: &mut Environment, expr: u32, ctx: u32) -> u32 {
+fn xmlXPathCompiledEval(env: &mut Environment, expr: u32, ctx: u32) -> u32 {
+    sync_xpath_context(env, ctx);
     let r = unsafe { xml::xmlXPathCompiledEval(h2xpath_comp(expr), h2xpath_ctxt(ctx)) };
-    id_for(r as *mut c_void)
+    refresh_xpath_context(env, ctx);
+    mirror_xpath_result(env, r)
 }
 
 #[allow(non_snake_case)]
-fn xmlXPathFreeObject(_env: &mut Environment, obj: u32) {
-    let p = release_handle(obj) as *mut xml::xmlXPathObject;
+fn xmlXPathFreeObject(env: &mut Environment, obj: u32) {
+    let p = release_xpath_mirror(env, obj) as *mut xml::xmlXPathObject;
     if !p.is_null() {
         unsafe { xml::xmlXPathFreeObject(p) };
     }
 }
 
 #[allow(non_snake_case)]
-fn xmlXPathSetContextNode(_env: &mut Environment, node: u32, ctx: u32) -> i32 {
-    unsafe { xml::xmlXPathSetContextNode(h2node(node), h2xpath_ctxt(ctx)) }
+fn xmlXPathSetContextNode(env: &mut Environment, node: u32, ctx: u32) -> i32 {
+    let result = unsafe { xml::xmlXPathSetContextNode(h2node(node), h2xpath_ctxt(ctx)) };
+    if result == 0 && mirror_host_ptr(ctx).is_some() {
+        wq(env, ctx, 4, node);
+    }
+    result
 }
 
 // Accessors that turn xmlXPathObject into something the guest can inspect:
@@ -1484,13 +1915,7 @@ fn xmlFreeDtd(_env: &mut Environment, dtd: u32) {
 }
 
 #[allow(non_snake_case)]
-fn xmlNewDtd(
-    env: &mut Environment,
-    doc: u32,
-    name: u32,
-    external_id: u32,
-    system_id: u32,
-) -> u32 {
+fn xmlNewDtd(env: &mut Environment, doc: u32, name: u32, external_id: u32, system_id: u32) -> u32 {
     let n = read_guest_cstring(env, name);
     let e = read_guest_cstring(env, external_id);
     let s = read_guest_cstring(env, system_id);
@@ -2055,9 +2480,7 @@ fn xmlBufferAdd(env: &mut Environment, buf: u32, s: u32, len: i32) -> i32 {
 #[allow(non_snake_case)]
 fn xmlBufferCat(env: &mut Environment, buf: u32, s: u32) -> i32 {
     let bytes = read_guest_cstr(env, s);
-    unsafe {
-        xml::xmlBufferCat(h2buffer(buf), bytes.as_ptr() as *const xml::xmlChar)
-    }
+    unsafe { xml::xmlBufferCat(h2buffer(buf), bytes.as_ptr() as *const xml::xmlChar) }
 }
 
 #[allow(non_snake_case)]
@@ -2069,8 +2492,7 @@ fn xmlNewTextWriterMemory(_env: &mut Environment, buf: u32, compression: i32) ->
 #[allow(non_snake_case)]
 fn xmlNewTextWriterDoc(env: &mut Environment, out_doc: u32, compression: i32) -> u32 {
     let mut host_doc: *mut xml::xmlDoc = ptr::null_mut();
-    let p =
-        unsafe { xml::xmlNewTextWriterDoc(&mut host_doc as *mut _, compression) };
+    let p = unsafe { xml::xmlNewTextWriterDoc(&mut host_doc as *mut _, compression) };
     if out_doc != 0 {
         let id = id_for(host_doc as *mut c_void);
         let pp: MutPtr<u32> = MutPtr::from_bits(out_doc);
@@ -2099,12 +2521,7 @@ fn xmlTextWriterStartDocument(
     let e = read_guest_cstring(env, encoding);
     let s = read_guest_cstring(env, standalone);
     unsafe {
-        xml::xmlTextWriterStartDocument(
-            h2writer(writer),
-            cstr_ptr(&v),
-            cstr_ptr(&e),
-            cstr_ptr(&s),
-        )
+        xml::xmlTextWriterStartDocument(h2writer(writer), cstr_ptr(&v), cstr_ptr(&e), cstr_ptr(&s))
     }
 }
 
@@ -2131,12 +2548,7 @@ fn xmlTextWriterStartElementNS(
     let n = read_guest_cstring(env, name);
     let u = read_guest_cstring(env, ns_uri);
     unsafe {
-        xml::xmlTextWriterStartElementNS(
-            h2writer(writer),
-            cstr_xml(&p),
-            cstr_xml(&n),
-            cstr_xml(&u),
-        )
+        xml::xmlTextWriterStartElementNS(h2writer(writer), cstr_xml(&p), cstr_xml(&n), cstr_xml(&u))
     }
 }
 
@@ -2451,16 +2863,8 @@ fn xmlStrncasecmp(env: &mut Environment, a: u32, b: u32, n: i32) -> i32 {
     let av = read_guest_cstr(env, a);
     let bv = read_guest_cstr(env, b);
     let n = n.max(0) as usize;
-    let a_slice: Vec<u8> = av
-        .iter()
-        .take(n)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    let b_slice: Vec<u8> = bv
-        .iter()
-        .take(n)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
+    let a_slice: Vec<u8> = av.iter().take(n).map(|c| c.to_ascii_lowercase()).collect();
+    let b_slice: Vec<u8> = bv.iter().take(n).map(|c| c.to_ascii_lowercase()).collect();
     match a_slice.cmp(&b_slice) {
         std::cmp::Ordering::Less => -1,
         std::cmp::Ordering::Equal => 0,
@@ -2589,10 +2993,12 @@ fn xmlInitMemory(_env: &mut Environment) -> i32 {
 /// state. Mirrors `xmlCleanupParser()` in the lifecycle pairing
 /// (`xmlInitMemory` ↔ `xmlCleanupMemory`). Documented at
 /// <https://gnome.pages.gitlab.gnome.org/libxml2/devhelp/libxml2-xmlmemory.html>.
+///
+/// Host-side no-op, for the same reason as [xmlCleanupParser]: the guest's
+/// cleanup request refers to its own copy of libxml2, while ours is shared by
+/// the whole emulator process and cannot be re-initialised afterwards.
 #[allow(non_snake_case)]
-fn xmlCleanupMemory(_env: &mut Environment) {
-    unsafe { xml::xmlCleanupMemory() };
-}
+fn xmlCleanupMemory(_env: &mut Environment) {}
 
 /// `double xmlXPathCastToNumber(xmlXPathObjectPtr val)` — XPath 1.0
 /// §4.4 number-conversion. Forwarded verbatim to libxml2 so all four
@@ -2632,7 +3038,7 @@ fn xmlXPathCastToString(env: &mut Environment, obj: u32) -> u32 {
 }
 
 #[allow(non_snake_case)]
-fn xmlFree(env: &mut Environment, ptr: u32) {
+fn xmlFreeImpl(env: &mut Environment, ptr: u32) {
     // If the guest is freeing one of our object handles, drop it from the
     // table (libxml2 itself would have called the appropriate xmlFreeFoo).
     if is_handle(ptr) {
@@ -2696,6 +3102,36 @@ pub const CONSTANTS: ConstantExports = &[
             p.cast_const()
         }),
     ),
+    // `xmlGenericErrorFunc xmlGenericError` and `void *xmlGenericErrorContext`
+    // — global error handler slots in libxml2 (libxml/xmlerror.h). Apps like
+    // Chrome read/replace them directly to install their own logging. Our
+    // guest-side storage starts NULL; libxml2 inside the wrapper already
+    // routes its diagnostics through the quiet handler, so an app that
+    // installs its own handler simply sees no generic errors reported.
+    ("_xmlGenericError", HostConstant::NullPtr),
+    ("_xmlGenericErrorContext", HostConstant::NullPtr),
+    // libxml2's `xmlFree` is NOT a function — it is a global function-pointer
+    // VARIABLE (`xmlFreeFunc xmlFree;`, libxml/globals.h). Code frees memory via
+    // `xmlFree(ptr)`, which the compiler emits as `tmp = *xmlFree; tmp(ptr)` —
+    // a load of the pointer VARIABLE followed by an indirect call. If we export
+    // `xmlFree` as a host function, the guest's `*xmlFree` reads the first word
+    // of our call stub as a function pointer and branches into garbage (Where's
+    // My Water hung exactly here: TextureManager::_loadedTextureSettings frees
+    // an xmlGetProp result via `(*xmlFree)(name)`). So expose `xmlFree` as the
+    // variable it really is: a 4-byte guest slot holding the address of our
+    // `_xmlFreeImpl` call stub, so `*xmlFree` is a valid callable pointer.
+    (
+        "_xmlFree",
+        HostConstant::Custom(|env| {
+            let stub = env
+                .dyld
+                .create_proc_address_no_inval(&mut env.mem, "_xmlFreeImpl")
+                .expect("libxml2 _xmlFreeImpl stub");
+            let slot: crate::mem::MutPtr<u32> = env.mem.alloc(4).cast();
+            env.mem.write(slot, stub.addr_with_thumb_bit());
+            slot.cast().cast_const()
+        }),
+    ),
 ];
 
 const FUNCTIONS: FunctionExports = &[
@@ -2705,6 +3141,7 @@ const FUNCTIONS: FunctionExports = &[
     export_c_func!(xmlFreeParserCtxt(_)),
     export_c_func!(xmlCtxtReset(_)),
     export_c_func!(xmlCleanupParser()),
+    export_c_func!(xmlInitParser()),
     export_c_func!(xmlCtxtGetLastError(_)),
     export_c_func!(xmlCtxtResetLastError(_)),
     export_c_func!(xmlReadFile(_, _, _)),
@@ -2979,5 +3416,5 @@ const FUNCTIONS: FunctionExports = &[
     export_c_func!(xmlAttrName(_)),
     export_c_func!(xmlAttrNext(_)),
     // ---- memory ----
-    export_c_func!(xmlFree(_)),
+    export_c_func!(xmlFreeImpl(_)),
 ];

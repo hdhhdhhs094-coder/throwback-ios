@@ -10,7 +10,6 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 REPO=$(CDPATH= cd -- "$ROOT/../.." && pwd)
-SDL_SRC="$REPO/vendor/rust-sdl2/sdl2-sys/SDL"
 SDK=${1:-iphoneos}
 
 case "$SDK" in
@@ -28,6 +27,13 @@ for command in cmake ninja xcrun; do
         exit 1
     fi
 done
+
+# vendor/SDL is the same SDL revision rust-sdl2 uses. The iOS host needs a few
+# changes to SDL's UIKit backend (a UIWindowScene delegate, no built-in launch
+# screen, and so on). They are applied to a copy so that the submodule the
+# other platforms build from stays untouched.
+SDL_SRC=$(sh "$ROOT/scripts/patched-source.sh" \
+    "$REPO/vendor/SDL" "$ROOT/patches/sdl-ios-host.patch" "$REPO/build/sdl-ios-src")
 
 BUILD_DIR="$REPO/build/sdl-shared-$SDK"
 PREFIX="$BUILD_DIR/install"

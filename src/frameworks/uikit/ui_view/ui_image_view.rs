@@ -6,7 +6,7 @@
 //! `UIImageView`.
 
 use crate::frameworks::core_graphics::cg_image::CGImageRef;
-use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
+use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::ns_string::get_static_str;
 use crate::frameworks::foundation::{NSInteger, NSTimeInterval, NSUInteger};
 use crate::objc::{
@@ -59,6 +59,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     // Not sure if UIImageView does this unconditionally, or only for images
     // with alpha channels.
     () = msg![env; this setOpaque:false];
+    // UIImageView disables user interaction by default (unlike plain UIView).
+    // Apps routinely stack a decorative image view on top of the real tappable
+    // control (e.g. Doodle Jump's menu buttons, or an image inside a UIButton):
+    // if the image view swallowed touches, those controls would be dead.
+    () = msg![env; this setUserInteractionEnabled:false];
     this
 }
 
@@ -88,6 +93,14 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     () = msg![env; this setImage:image];
 
+    // UIImageView defaults `userInteractionEnabled` to `NO` when the archive
+    // omits `UIUserInteractionDisabled`, but respects an explicit value when
+    // Interface Builder enabled interaction on a container UIImageView.
+    let key_interaction_disabled = get_static_str(env, "UIUserInteractionDisabled");
+    if !msg![env; coder containsValueForKey:key_interaction_disabled] {
+        () = msg![env; this setUserInteractionEnabled:false];
+    }
+
     this
 }
 
@@ -102,6 +115,8 @@ pub const CLASSES: ClassExports = objc_classes! {
     // Not sure if UIImageView does this unconditionally, or only for images
     // with alpha channels.
     () = msg![env; this setOpaque:false];
+    // UIImageView disables user interaction by default (unlike plain UIView).
+    () = msg![env; this setUserInteractionEnabled:false];
     this
 }
 
@@ -194,6 +209,21 @@ pub const CLASSES: ClassExports = objc_classes! {
     release(env, this);
 }
 
+// Chrome for iOS calls control-style methods on UIImageView instances that
+// come out of its nibs. Tolerate them so the views behave as inert controls.
+
+- (())setImage:(id)new_image forState:(NSUInteger)state {
+    () = msg![env; this setImage:new_image];
+}
+
+- (())setEnabled:(bool)_enabled {
+    // UIImageView is not a control; nothing to enable.
+}
+
+- (NSUInteger)state {
+    0 // UIControlStateNormal
+}
+
 @end
 
 };
@@ -205,6 +235,12 @@ fn set_layer_contents(env: &mut Environment, this: id, image: id) {
     } else {
         msg![env; image CGImage]
     };
+    // As on iOS, the layer takes the image's scale, so an @2x image's
+    // contents are its point size when positioned by contentsGravity.
+    if image != nil {
+        let scale: CGFloat = msg![env; image scale];
+        () = msg![env; layer setContentsScale:scale];
+    }
     () = msg![env; layer setContents:cg_image];
 }
 

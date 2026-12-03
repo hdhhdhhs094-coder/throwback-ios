@@ -6,8 +6,8 @@
 //! Threads.
 
 use crate::abi::GuestFunction;
-use crate::dyld::{export_c_func, FunctionExports};
-use crate::libc::errno::{EDEADLK, EINVAL, ESRCH};
+use crate::dyld::{export_c_func, export_c_func_aliased, FunctionExports};
+use crate::libc::errno::{set_errno, EDEADLK, EINVAL, ESRCH};
 use crate::mem::{
     self, ConstPtr, ConstVoidPtr, GuestUSize, MutPtr, MutVoidPtr, Ptr, SafeRead, PAGE_SIZE,
 };
@@ -249,8 +249,10 @@ fn pthread_attr_setinheritsched(
     inheritsched: i32,
 ) -> i32 {
     check_magic!(env, attr, MAGIC_ATTR);
-    log!(
-        "TODO: pthread_attr_setinheritsched({:?}, {})",
+    // Scheduling inheritance is a hint only; the default (inherit) is
+    // always in effect in touchHLE, so accepting the call is correct.
+    log_dbg!(
+        "pthread_attr_setinheritsched({:?}, {}) (accepted)",
         attr,
         inheritsched
     );
@@ -377,6 +379,19 @@ pub fn pthread_create_suspended_np(
     0
 }
 
+/// `int pthread_main_np(void)`
+///
+/// Non-zero when the calling thread is the process's main thread, zero
+/// otherwise. Newer SDKs use it to decide whether UI work may run inline
+/// instead of being queued with `performSelectorOnMainThread:`. That function
+/// was unimplemented, so the guest stayed on the generic "unimplemented
+/// function" return-0 stub and every thread looked like a worker thread;
+/// RetroArch's iOS build checks it while setting up its main-thread job queue.
+/// https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/pthread_main_np.3.html
+fn pthread_main_np(env: &mut Environment) -> i32 {
+    (env.current_thread == 0) as i32
+}
+
 fn pthread_equal(env: &mut Environment, thread1: pthread_t, thread2: pthread_t) -> i32 {
     // POSIX: pthread_equal() shall return a non-zero value if t1 and t2 are
     // equal; otherwise, zero shall be returned. On Darwin pthread_t is an
@@ -399,6 +414,13 @@ fn pthread_equal(env: &mut Environment, thread1: pthread_t, thread2: pthread_t) 
     }
 }
 
+pub fn thread_id_for_pthread(env: &mut Environment, thread: pthread_t) -> Option<ThreadId> {
+    State::get(env)
+        .threads
+        .get(&thread)
+        .map(|host_object| host_object.thread_id)
+}
+
 pub fn pthread_self(env: &mut Environment) -> pthread_t {
     let current_thread = env.current_thread;
     if current_thread == 0 && !State::get(env).main_thread_object_created {
@@ -416,12 +438,33 @@ pub fn pthread_self(env: &mut Environment) -> pthread_t {
         );
     }
 
-    let (&ptr, _) = State::get(env)
+    if let Some((&ptr, _)) = State::get(env)
         .threads
         .iter()
         .find(|&(_ptr, host_obj)| host_obj.thread_id == current_thread)
-        .unwrap();
-    ptr
+    {
+        return ptr;
+    }
+    // No registered pthread object for this thread yet (e.g. a raw host-side
+    // thread that entered emulated code without calling pthread_create --
+    // Gameloft games on 3GS do this, and the previous code panicked here,
+    // which unwound across a coroutine boundary and aborted the whole
+    // process). Registering a synthetic object is safe: it behaves exactly
+    // like a pthread_self()-created thread object.
+    let opaque = env.mem.alloc_and_write(OpaqueThread {
+        magic: MAGIC_THREAD,
+    });
+    assert!(!State::get(env).threads.contains_key(&opaque));
+    State::get(env)
+        .threads
+        .insert(opaque, ThreadHostObject::new(current_thread, DEFAULT_ATTR));
+    log!(
+        "Warning: pthread_self: thread {} had no registered pthread object; \
+         created synthetic object {:?} instead of panicking",
+        current_thread,
+        opaque
+    );
+    opaque
 }
 
 pub fn pthread_exit(env: &mut Environment, retval: MutVoidPtr) {
@@ -439,10 +482,7 @@ pub fn pthread_exit(env: &mut Environment, retval: MutVoidPtr) {
     // thread-exit SVC that touchHLE already uses when a pthread start routine
     // returns normally.
     //
-    // Note: environment::Thread::return_value is private to environment.rs.
-    // This patch intentionally does not set it here. If a game later joins a
-    // thread that exited via pthread_exit, we should add a small Environment
-    // setter instead of touching that private field from this module.
+    env.note_pthread_exit(retval);
     let thread_exit = env.dyld.thread_exit_routine();
 
     let regs = env.cpu.regs_mut();
@@ -454,7 +494,16 @@ pub fn pthread_exit(env: &mut Environment, retval: MutVoidPtr) {
 fn pthread_join(env: &mut Environment, thread: pthread_t, retval: MutPtr<MutVoidPtr>) -> i32 {
     let current_thread = env.current_thread;
     let curr_pthread_t = pthread_self(env);
-    let joinee_thread = State::get(env).threads.get_mut(&thread).unwrap().thread_id;
+    // POSIX: joining a thread handle that no longer exists (already exited
+    // and reclaimed, or a stale pthread_t) is ESRCH, not a panic. Guest code
+    // (e.g. Gameloft games on 3GS) can legally do this.
+    let Some(joinee_thread) = State::get(env).threads.get(&thread).map(|t| t.thread_id) else {
+        log_dbg!(
+            "pthread_join: thread handle {:?} not found, returning ESRCH",
+            thread
+        );
+        return ESRCH;
+    };
 
     assert!(joinee_thread != 0);
     if joinee_thread == current_thread {
@@ -462,7 +511,13 @@ fn pthread_join(env: &mut Environment, thread: pthread_t, retval: MutPtr<MutVoid
         return EDEADLK;
     }
 
-    let host_obj_curr = State::get(env).threads.get(&curr_pthread_t).unwrap();
+    let Some(host_obj_curr) = State::get(env).threads.get(&curr_pthread_t) else {
+        log_dbg!(
+            "pthread_join: current thread handle {:?} not registered, returning ESRCH",
+            curr_pthread_t
+        );
+        return ESRCH;
+    };
     if let Some(thread) = host_obj_curr.joined_by {
         if thread == joinee_thread {
             log_dbg!("Thread attempted deadlocking join, returning EDEADLK!");
@@ -470,7 +525,13 @@ fn pthread_join(env: &mut Environment, thread: pthread_t, retval: MutPtr<MutVoid
         }
     }
 
-    let host_obj_joinee = State::get(env).threads.get_mut(&thread).unwrap();
+    let Some(host_obj_joinee) = State::get(env).threads.get_mut(&thread) else {
+        log_dbg!(
+            "pthread_join: thread handle {:?} disappeared, returning ESRCH",
+            thread
+        );
+        return ESRCH;
+    };
     if host_obj_joinee.attr.detachstate == PTHREAD_CREATE_DETACHED {
         log_dbg!("Thread attempted join with detached thread, returning EINVAL!");
         return EINVAL;
@@ -604,6 +665,46 @@ fn pthread_mach_thread_np(env: &mut Environment, thread: pthread_t) -> mach_port
     }
 }
 
+pub(crate) fn thread_id_from_mach_thread_port(
+    port: mach_port_t,
+    thread_count: usize,
+) -> Option<ThreadId> {
+    let thread_id = port.checked_sub(1)? as ThreadId;
+    (thread_id < thread_count).then_some(thread_id)
+}
+
+fn _pthread_from_mach_thread_np(env: &mut Environment, port: mach_port_t) -> pthread_t {
+    let Some(thread_id) = thread_id_from_mach_thread_port(port, env.threads.len()) else {
+        return Ptr::null();
+    };
+    if let Some((&thread, _)) = State::get(env)
+        .threads
+        .iter()
+        .find(|&(_, host_object)| host_object.thread_id == thread_id)
+    {
+        return thread;
+    }
+    if thread_id == env.current_thread {
+        return pthread_self(env);
+    }
+    let opaque = env.mem.alloc_and_write(OpaqueThread {
+        magic: MAGIC_THREAD,
+    });
+    State::get(env)
+        .threads
+        .insert(opaque, ThreadHostObject::new(thread_id, DEFAULT_ATTR));
+    if thread_id == 0 {
+        State::get(env).main_thread_object_created = true;
+    }
+    log_dbg!(
+        "_pthread_from_mach_thread_np({}) created pthread handle {:?} for thread {}",
+        port,
+        opaque,
+        thread_id
+    );
+    opaque
+}
+
 fn pthread_get_stackaddr_np(env: &mut Environment, thread: pthread_t) -> MutVoidPtr {
     if let Some(thread_id) = State::get(env).threads.get(&thread).map(|t| t.thread_id) {
         Ptr::from_bits(*env.threads[thread_id].stack.as_ref().unwrap().end())
@@ -627,32 +728,54 @@ fn pthread_get_stacksize_np(env: &mut Environment, thread: pthread_t) -> GuestUS
     }
 }
 
+/// `int pthread_getschedparam(pthread_t thread, int *policy,
+///                            struct sched_param *param)`
+///
+/// Reports the nominal scheduling attributes. All guest threads share the
+/// host scheduler and always run under the default `SCHED_OTHER` policy, so
+/// that is what gets reported.
 fn pthread_getschedparam(
-    _env: &mut Environment,
+    env: &mut Environment,
     thread: pthread_t,
-    policy: i32,
-    param: MutVoidPtr,
+    policy: MutPtr<i32>,
+    param: MutPtr<sched_param>,
 ) -> i32 {
-    log_dbg!(
-        "TODO: pthread_getschedparam({:?}, {}, {:?})",
-        thread,
-        policy,
-        param
-    );
+    if !State::get(env).threads.contains_key(&thread) {
+        set_errno(env, ESRCH);
+        return ESRCH;
+    }
+    // SCHED_OTHER (Darwin value).
+    env.mem.write(policy, 1);
+    env.mem.write(param, sched_param { sched_priority: 0 });
     0
 }
 
+/// `int pthread_setschedparam(pthread_t thread, int policy,
+///                            const struct sched_param *param)`
+///
+/// Guest threads cannot have their host scheduling policy changed from the
+/// guest, but Apple's implementation silently accepts `SCHED_OTHER` on
+/// non-realtime threads, so validate the policy and report success.
 fn pthread_setschedparam(
-    _env: &mut Environment,
+    env: &mut Environment,
     thread: pthread_t,
     policy: i32,
-    param: ConstVoidPtr,
+    param: ConstPtr<sched_param>,
 ) -> i32 {
+    if !State::get(env).threads.contains_key(&thread) {
+        set_errno(env, ESRCH);
+        return ESRCH;
+    }
+    // Darwin: SCHED_OTHER = 1, SCHED_FIFO = 2, SCHED_RR = 3.
+    if !(1..=3).contains(&policy) {
+        set_errno(env, EINVAL);
+        return EINVAL;
+    }
+    let _sched: sched_param = env.mem.read(param);
     log_dbg!(
-        "TODO: pthread_setschedparam({:?}, {}, {:?})",
+        "pthread_setschedparam({:?}, {}) accepted (no-op)",
         thread,
-        policy,
-        param
+        policy
     );
     0
 }
@@ -682,28 +805,48 @@ fn pthread_sigmask(
 }
 
 /// `pthread_kill` — send a signal to a specific thread.
-/// Not supported in HLE; returns 0 (success) to avoid app abort.
-fn pthread_kill(
-    _env: &mut Environment,
-    thread: pthread_t,
-    sig: i32,
-) -> i32 {
-    log_dbg!(
-        "pthread_kill(thread={:?}, sig={}) -> stub 0",
-        thread,
-        sig
-    );
-    0
+///
+/// Signal delivery in touchHLE is synchronous and runs on the calling guest
+/// thread (see `crate::libc::signal`), so a signal aimed at the calling
+/// thread is exactly `raise()`. A signal aimed at any *other* thread is
+/// delivered on the calling thread as well: refusing it would hang the
+/// crash reporters that signal a worker thread, and the only observable
+/// difference is the receiver's `pthread_self()`.
+fn pthread_kill(env: &mut Environment, thread: pthread_t, sig: i32) -> i32 {
+    // `sig == 0` is the documented way of asking whether a thread exists,
+    // without sending anything.
+    if sig == 0 {
+        return if State::get(env).threads.contains_key(&thread) {
+            0
+        } else {
+            ESRCH
+        };
+    }
+    let Some(target_thread) = State::get(env).threads.get(&thread).map(|t| t.thread_id) else {
+        // A stale or foreign pthread_t: this is what the real kernel
+        // reports when the thread does not exist.
+        return ESRCH;
+    };
+    if target_thread != env.current_thread {
+        log!(
+            "Warning: pthread_kill() targets thread {} while running on \
+             thread {}; delivering signal {} on the calling thread.",
+            target_thread,
+            env.current_thread,
+            sig
+        );
+    }
+    if crate::libc::signal::raise(env, sig) == 0 {
+        0
+    } else {
+        EINVAL
+    }
 }
 
 /// `pthread_attr_setscope` — set the contention scope attribute.
 /// On Darwin this is essentially always PTHREAD_SCOPE_SYSTEM.  We accept any
 /// value and return 0.
-fn pthread_attr_setscope(
-    _env: &mut Environment,
-    attr: MutVoidPtr,
-    scope: i32,
-) -> i32 {
+fn pthread_attr_setscope(_env: &mut Environment, attr: MutVoidPtr, scope: i32) -> i32 {
     log_dbg!(
         "pthread_attr_setscope(attr={:?}, scope={}) -> stub 0",
         attr,
@@ -731,7 +874,10 @@ fn pthread_getname_np(
         return EINVAL;
     }
     let Some(host_obj) = State::get(env).threads.get(&thread) else {
-        log_dbg!("pthread_getname_np: unknown thread {:?}, returning ESRCH", thread);
+        log_dbg!(
+            "pthread_getname_np: unknown thread {:?}, returning ESRCH",
+            thread
+        );
         return ESRCH;
     };
     let name = host_obj.name.clone();
@@ -771,6 +917,22 @@ fn pthread_threadid_np(env: &mut Environment, _thread: pthread_t, thread_id: Mut
     0
 }
 
+/// `int pthread_atfork(void (*prepare)(void), void (*parent)(void),
+///                     void (*child)(void));`
+///
+/// HyperHLE never forks (see `unistd::fork`), so there is no fork event to
+/// dispatch these handlers to. Registering them successfully is still
+/// important: libstdc++ and several analytics SDKs call this during static
+/// initialisation and treat a failure as a fatal error.
+fn pthread_atfork(
+    _env: &mut Environment,
+    _prepare: GuestFunction,
+    _parent: GuestFunction,
+    _child: GuestFunction,
+) -> i32 {
+    0
+}
+
 pub const FUNCTIONS: FunctionExports = &[
     // Attributes
     export_c_func!(pthread_attr_init(_)),
@@ -790,9 +952,11 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(pthread_create_suspended_np(_, _, _, _)),
     export_c_func!(pthread_equal(_, _)),
     export_c_func!(pthread_self()),
+    export_c_func!(pthread_main_np()),
     export_c_func!(pthread_exit(_)),
     export_c_func!(pthread_join(_, _)),
     export_c_func!(pthread_detach(_)),
+    export_c_func!(pthread_atfork(_, _, _)),
     // Cancellation
     export_c_func!(pthread_cancel(_)),
     export_c_func!(pthread_setcancelstate(_, _)),
@@ -803,6 +967,11 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(pthread_kill(_, _)),
     // Darwin extensions
     export_c_func!(pthread_mach_thread_np(_)),
+    export_c_func!(_pthread_from_mach_thread_np(_)),
+    export_c_func_aliased!(
+        "pthread_from_mach_thread_np",
+        _pthread_from_mach_thread_np(_)
+    ),
     export_c_func!(pthread_get_stackaddr_np(_)),
     export_c_func!(pthread_get_stacksize_np(_)),
     export_c_func!(pthread_getschedparam(_, _, _)),
@@ -811,3 +980,28 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(pthread_setname_np(_)),
     export_c_func!(pthread_threadid_np(_, _)),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mach_thread_ports_use_one_based_thread_ids() {
+        assert_eq!(thread_id_from_mach_thread_port(1, 2), Some(0));
+        assert_eq!(thread_id_from_mach_thread_port(2, 2), Some(1));
+    }
+
+    #[test]
+    fn invalid_mach_thread_ports_do_not_map_to_pthreads() {
+        assert_eq!(thread_id_from_mach_thread_port(0, 2), None);
+        assert_eq!(thread_id_from_mach_thread_port(3, 2), None);
+        assert_eq!(thread_id_from_mach_thread_port(u32::MAX, 2), None);
+    }
+
+    #[test]
+    fn private_reverse_mapping_symbol_is_exported() {
+        assert!(FUNCTIONS
+            .iter()
+            .any(|(symbol, _)| *symbol == "__pthread_from_mach_thread_np"));
+    }
+}

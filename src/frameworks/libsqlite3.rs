@@ -106,7 +106,7 @@ pub fn sqlite3_open(env: &mut Environment, filename_ptr: u32, pp_db: u32) -> u32
             .replace(':', "_")
             .replace(' ', "_");
 
-        let dir = crate::paths::user_data_base_path().join("touchHLE_sqlite");
+        let dir = crate::paths::user_data_base_path().join(crate::paths::SQLITE_DIR);
         if let Err(e) = std::fs::create_dir_all(&dir) {
             log!("libsqlite3: failed to create sqlite dir {:?}: {}", dir, e);
         }
@@ -116,7 +116,11 @@ pub fn sqlite3_open(env: &mut Environment, filename_ptr: u32, pp_db: u32) -> u32
             .into_owned()
     };
 
-    log!("libsqlite3: sqlite3_open requested {:?} => {:?}", filename, path);
+    log!(
+        "libsqlite3: sqlite3_open requested {:?} => {:?}",
+        filename,
+        path
+    );
 
     match Connection::open(&path) {
         Ok(conn) => {

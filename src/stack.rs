@@ -47,9 +47,15 @@ pub fn prep_stack_for_start(
     let argc: i32 = argv.len().try_into().unwrap();
 
     // We are arbitrarily putting the main thread's stack at the top of the
-    // address space (see also: mem::Mem::MAIN_THREAD_STACK_LOW_END).
-    // Since the stack grows downwards, its first byte would be 0xffffffff.
-    let stack_base: usize = 1 << 32;
+    // address space, but not flush against it: there is a guard region above
+    // it, because a stack object that ends at 0xffffffff runs off the end of
+    // the 32-bit address space and wraps around to zero, which looks exactly
+    // like the guest storing through a NULL pointer (see also:
+    // mem::Mem::MAIN_THREAD_STACK_LOW_END and _GUARD).
+    // Since the stack grows downwards, its first byte would be
+    // Mem::MAIN_THREAD_STACK_HIGH_END.
+    let stack_base: usize =
+        Mem::MAIN_THREAD_STACK_LOW_END as usize + Mem::MAIN_THREAD_STACK_SIZE as usize;
 
     // Rust vectors grow upwards but we need to grow this one downwards, so
     // let's push the strings onto it reversed.
@@ -76,6 +82,8 @@ pub fn prep_stack_for_start(
     for arg in argv {
         push_string(arg, &mut reversed_data, &mut string_ptrs, stack_base);
     }
+
+    string_ptrs.push(0); // argv terminator
 
     for arg in envp {
         push_string(arg, &mut reversed_data, &mut string_ptrs, stack_base);
@@ -144,5 +152,33 @@ pub fn prep_stack_for_start(
         regs[1] = argv_ptr;
         regs[2] = envp_ptr;
         regs[3] = apple_ptr;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_vectors_have_separate_terminators() {
+        let mut mem = Mem::new();
+        let mut cpu = Cpu::new(None);
+        prep_stack_for_start(
+            &mut mem,
+            &mut cpu,
+            &["game", "-test"],
+            &["HOME=/home"],
+            &["executable_path=game"],
+            false,
+        );
+        let sp: MutPtr<u32> = Ptr::from_bits(cpu.regs()[Cpu::SP]);
+        assert_eq!(mem.read(sp), 2);
+        assert_eq!(mem.read(sp + 3), 0);
+        assert_eq!(mem.read(sp + 5), 0);
+        assert_eq!(mem.read(sp + 7), 0);
+        let env: MutPtr<u8> = Ptr::from_bits(mem.read(sp + 4));
+        assert_eq!(mem.cstr_at_utf8(env).unwrap(), "HOME=/home");
+        let apple: MutPtr<u8> = Ptr::from_bits(mem.read(sp + 6));
+        assert_eq!(mem.cstr_at_utf8(apple).unwrap(), "executable_path=game");
     }
 }

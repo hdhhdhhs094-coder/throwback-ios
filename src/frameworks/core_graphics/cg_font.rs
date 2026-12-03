@@ -18,9 +18,7 @@ use crate::frameworks::core_foundation::cf_string::CFStringRef;
 use crate::frameworks::core_foundation::{CFRelease, CFRetain, CFTypeRef};
 use crate::frameworks::foundation::{ns_string, unichar};
 use crate::mem::{ConstPtr, GuestUSize, MutPtr, MutVoidPtr, Ptr};
-use crate::objc::{
-    id, msg, msg_class, nil, objc_classes, retain, ClassExports, HostObject, ObjC,
-};
+use crate::objc::{id, msg, msg_class, nil, objc_classes, retain, ClassExports, HostObject, ObjC};
 use crate::Environment;
 use rusttype::GlyphId;
 
@@ -46,7 +44,6 @@ pub const kCGGlyphMax: CGGlyph = kCGFontIndexMax;
 // Text encoding constants for CGContextSelectFont
 pub const kCGEncodingFontSpecific: i32 = 0;
 pub const kCGEncodingMacRoman: i32 = 1;
-
 
 // =========================================================================
 // MARK: - Host Object
@@ -88,14 +85,9 @@ fn font_from_name(env: &mut Environment, name: CFStringRef) -> id {
     if name == nil {
         return nil;
     }
-    let size: f32 = 12.0;
-    let font: id = msg_class![env; UIFont fontWithName:name size:size];
-    if font != nil {
-        return font;
-    }
-    msg_class![env; UIFont systemFontOfSize:size]
+    let name = ns_string::to_rust_string(env, name).into_owned();
+    crate::frameworks::uikit::ui_font::new_uifont_with_name(env, &name, 12.0)
 }
-
 
 // =========================================================================
 // MARK: - Creation
@@ -103,15 +95,22 @@ fn font_from_name(env: &mut Environment, name: CFStringRef) -> id {
 
 /// `CGFontRef CGFontCreateWithFontName(CFStringRef name)`
 pub fn CGFontCreateWithFontName(env: &mut Environment, name: CFStringRef) -> CGFontRef {
-    let font = font_from_name(env, name);
-    if font == nil {
+    let ui_font = font_from_name(env, name);
+    if ui_font == nil {
         log!(
             "CGFontCreateWithFontName: could not create font for {:?}",
             name
         );
         return Ptr::null();
     }
-    retain(env, font);
+    // CGFont is not toll-free bridged to UIFont in touchHLE. Returning the
+    // UIFont here makes CGFontCopyTableForTag and CGFontGetGlyphsForUnichars
+    // treat a valid font as an unsupported foreign object, so apps that build
+    // their own cmap from the 'cmap' table receive no mapping data. Wrap the
+    // rasterizable font in the same host object used by CGFont data providers.
+    let font = crate::frameworks::uikit::ui_font::font_from_uifont(env, ui_font)
+        .unwrap_or_else(Font::sans_regular);
+    let cg_font = cg_font_with_font(env, font);
     log_dbg!(
         "CGFontCreateWithFontName({}) => {:?}",
         if name != nil {
@@ -119,9 +118,9 @@ pub fn CGFontCreateWithFontName(env: &mut Environment, name: CFStringRef) -> CGF
         } else {
             "(null)".into()
         },
-        font
+        cg_font
     );
-    font
+    cg_font
 }
 
 /// `CGFontRef CGFontCreateCopyWithVariations(CGFontRef font,
@@ -145,33 +144,51 @@ fn CGFontCreateCopyWithVariations(
 ///
 /// Creates a CGFont backed by a real rasterizable [Font] parsed from the
 /// bytes provided by the data provider.
-fn CGFontCreateWithDataProvider(
-    env: &mut Environment,
-    provider: CGDataProviderRef,
-) -> CGFontRef {
+fn CGFontCreateWithDataProvider(env: &mut Environment, provider: CGDataProviderRef) -> CGFontRef {
     if provider.is_null() {
         return Ptr::null();
     }
     let bytes = cg_data_provider::borrow_bytes(env, provider).to_vec();
     // Per Apple's Core Graphics documentation, CGFontCreateWithDataProvider
     // returns NULL if a font can't be created from the provided data, rather
-    // than crashing. Honour that contract instead of panicking on bad data.
+    // than crashing. `--fix-text` honours that contract; the legacy path keeps
+    // the old Liberation Sans fallback so text stays visible.
     let font = match Font::from_vec(bytes) {
         Some(f) => f,
         None => {
-            // The font data could not be parsed — most likely a CFF/OTTO OpenType
-            // font, which rusttype does not support. Fall back to the bundled
-            // sans-serif font so text is at least visible rather than invisible.
-            log!("CGFontCreateWithDataProvider: could not parse font data (possibly CFF/OTTO); \
-                  falling back to Liberation Sans");
+            if env.options.fix_text {
+                log!("CGFontCreateWithDataProvider: invalid font data");
+                return Ptr::null();
+            }
+            // Legacy behavior: many Unity games ship a font this rasterizer
+            // cannot parse (older CFF/OTTO or otherwise unusual tables).
+            // Returning NULL made their text disappear completely, so fall
+            // back to the bundled sans-serif font so it stays visible.
+            log!(
+                "CGFontCreateWithDataProvider: could not parse font data \
+                 (possibly CFF/OTTO); falling back to Liberation Sans"
+            );
             Font::sans_regular()
         }
     };
+    cg_font_with_font(env, font)
+}
+
+/// Create a CGFont (+1) backed by `font`, like [CGFontCreateWithDataProvider].
+pub fn cg_font_with_font(env: &mut Environment, font: Font) -> CGFontRef {
     let host_obj = Box::new(CGFontHostObject { font });
     let class = env.objc.get_known_class("_touchHLE_CGFont", &mut env.mem);
     env.objc.alloc_object(class, host_obj, &mut env.mem)
 }
 
+/// The font backing a CGFont created from font data (see
+/// [is_data_provider_font]), or `None` for other CGFonts.
+pub fn data_provider_font(env: &mut Environment, font: CGFontRef) -> Option<Font> {
+    if !is_data_provider_font(env, font) {
+        return None;
+    }
+    Some(env.objc.borrow::<CGFontHostObject>(font).font.clone())
+}
 
 // =========================================================================
 // MARK: - Retain / Release
@@ -211,8 +228,8 @@ fn CGFontGetGlyphsForUnichars(
         return false;
     }
     if !is_data_provider_font(env, font) {
-        log!(
-            "TODO: CGFontGetGlyphsForUnichars on non-data-provider font {:?}",
+        log_dbg!(
+            "CGFontGetGlyphsForUnichars on non-data-provider font {:?} (hardcoded no-op)",
             font
         );
         return false;
@@ -247,9 +264,7 @@ fn CGFontGetGlyphWithGlyphName(
         return kCGFontIndexInvalid;
     }
     if !is_data_provider_font(env, font) {
-        log_dbg!(
-            "CGFontGetGlyphWithGlyphName: non-data-provider font, returning invalid"
-        );
+        log_dbg!("CGFontGetGlyphWithGlyphName: non-data-provider font, returning invalid");
         return kCGFontIndexInvalid;
     }
 
@@ -293,61 +308,12 @@ fn CGFontCopyGlyphNameForGlyph(
     }
 }
 
-
 // =========================================================================
 // MARK: - Name queries
 // =========================================================================
 
-/// `CFStringRef CGFontCopyPostScriptName(CGFontRef font)`
-fn CGFontCopyPostScriptName(env: &mut Environment, font: CGFontRef) -> CFStringRef {
-    if font.is_null() {
-        return nil;
-    }
-    if is_data_provider_font(env, font) {
-        // Try to extract PostScript name from the 'name' table (nameID=6).
-        let name_data = env
-            .objc
-            .borrow::<CGFontHostObject>(font)
-            .font
-            .table_data(0x6E616D65 /* 'name' */);
-        if let Some(data) = name_data {
-            if let Some(ps_name) = extract_name_from_name_table(&data, 6) {
-                return ns_string::from_rust_string(env, ps_name);
-            }
-        }
-        return nil;
-    }
-    // UIFont-backed path
-    let name: id = msg![env; font fontName];
-    if name == nil {
-        return nil;
-    }
-    msg![env; name copy]
-}
-
-/// `CFStringRef CGFontCopyFullName(CGFontRef font)`
-fn CGFontCopyFullName(env: &mut Environment, font: CGFontRef) -> CFStringRef {
-    if font.is_null() {
-        return nil;
-    }
-    if is_data_provider_font(env, font) {
-        // Full name is nameID=4 in the 'name' table.
-        let name_data = env
-            .objc
-            .borrow::<CGFontHostObject>(font)
-            .font
-            .table_data(0x6E616D65 /* 'name' */);
-        if let Some(data) = name_data {
-            if let Some(full_name) = extract_name_from_name_table(&data, 4) {
-                return ns_string::from_rust_string(env, full_name);
-            }
-        }
-        return nil;
-    }
-    CGFontCopyPostScriptName(env, font)
-}
-
-/// Extract a name record from a TrueType 'name' table.
+/// Extract a name record from a TrueType 'name' table the way the legacy
+/// code did (platform 3/encoding 1, platform 1/encoding 0, or platform 0).
 /// `name_id`: 1=family, 2=subfamily, 4=full name, 6=PostScript name
 fn extract_name_from_name_table(data: &[u8], name_id: u16) -> Option<String> {
     if data.len() < 6 {
@@ -365,8 +331,10 @@ fn extract_name_from_name_table(data: &[u8], name_id: u16) -> Option<String> {
         let encoding_id = u16::from_be_bytes([data[record_offset + 2], data[record_offset + 3]]);
         let _language_id = u16::from_be_bytes([data[record_offset + 4], data[record_offset + 5]]);
         let nid = u16::from_be_bytes([data[record_offset + 6], data[record_offset + 7]]);
-        let length = u16::from_be_bytes([data[record_offset + 8], data[record_offset + 9]]) as usize;
-        let offset = u16::from_be_bytes([data[record_offset + 10], data[record_offset + 11]]) as usize;
+        let length =
+            u16::from_be_bytes([data[record_offset + 8], data[record_offset + 9]]) as usize;
+        let offset =
+            u16::from_be_bytes([data[record_offset + 10], data[record_offset + 11]]) as usize;
 
         if nid != name_id {
             continue;
@@ -403,6 +371,65 @@ fn extract_name_from_name_table(data: &[u8], name_id: u16) -> Option<String> {
     None
 }
 
+/// `CFStringRef CGFontCopyPostScriptName(CGFontRef font)`
+fn CGFontCopyPostScriptName(env: &mut Environment, font: CGFontRef) -> CFStringRef {
+    if font.is_null() {
+        return nil;
+    }
+    if is_data_provider_font(env, font) {
+        if env.options.fix_text {
+            if let Some(name) = env.objc.borrow::<CGFontHostObject>(font).font.name(6) {
+                return ns_string::from_rust_string(env, name);
+            }
+        } else {
+            // Legacy name-table parsing.
+            let name_data = env
+                .objc
+                .borrow::<CGFontHostObject>(font)
+                .font
+                .table_data(0x6E616D65 /* 'name' */);
+            if let Some(data) = name_data {
+                if let Some(ps_name) = extract_name_from_name_table(&data, 6) {
+                    return ns_string::from_rust_string(env, ps_name);
+                }
+            }
+        }
+        return nil;
+    }
+    // UIFont-backed path
+    let name: id = msg![env; font fontName];
+    if name == nil {
+        return nil;
+    }
+    msg![env; name copy]
+}
+
+/// `CFStringRef CGFontCopyFullName(CGFontRef font)`
+fn CGFontCopyFullName(env: &mut Environment, font: CGFontRef) -> CFStringRef {
+    if font.is_null() {
+        return nil;
+    }
+    if is_data_provider_font(env, font) {
+        if env.options.fix_text {
+            if let Some(name) = env.objc.borrow::<CGFontHostObject>(font).font.name(4) {
+                return ns_string::from_rust_string(env, name);
+            }
+        } else {
+            let name_data = env
+                .objc
+                .borrow::<CGFontHostObject>(font)
+                .font
+                .table_data(0x6E616D65 /* 'name' */);
+            if let Some(data) = name_data {
+                if let Some(full_name) = extract_name_from_name_table(&data, 4) {
+                    return ns_string::from_rust_string(env, full_name);
+                }
+            }
+        }
+        return nil;
+    }
+    CGFontCopyPostScriptName(env, font)
+}
 
 // =========================================================================
 // MARK: - Metrics (real implementations using rusttype)
@@ -414,11 +441,7 @@ fn CGFontGetNumberOfGlyphs(env: &mut Environment, font: CGFontRef) -> i32 {
         return 0;
     }
     if is_data_provider_font(env, font) {
-        return env
-            .objc
-            .borrow::<CGFontHostObject>(font)
-            .font
-            .glyph_count() as i32;
+        return env.objc.borrow::<CGFontHostObject>(font).font.glyph_count() as i32;
     }
     // Fallback for UIFont-backed fonts: return a reasonable default
     256
@@ -451,10 +474,11 @@ fn CGFontGetAscent(env: &mut Environment, font: CGFontRef) -> i32 {
         return 0;
     }
     if is_data_provider_font(env, font) {
-        let host = env.objc.borrow::<CGFontHostObject>(font);
-        let upm = host.font.units_per_em() as f32;
-        // rusttype's ascent at scale=upm gives design units directly
-        let ascent = host.font.ascent(upm / 1.125); // undo the iPhone scale
+        let (ascent, _, _) = env
+            .objc
+            .borrow::<CGFontHostObject>(font)
+            .font
+            .design_v_metrics();
         return ascent.round() as i32;
     }
     let ascender: f32 = msg![env; font ascender];
@@ -474,9 +498,11 @@ fn CGFontGetDescent(env: &mut Environment, font: CGFontRef) -> i32 {
         return 0;
     }
     if is_data_provider_font(env, font) {
-        let host = env.objc.borrow::<CGFontHostObject>(font);
-        let upm = host.font.units_per_em() as f32;
-        let descent = host.font.descent(upm / 1.125);
+        let (_, descent, _) = env
+            .objc
+            .borrow::<CGFontHostObject>(font)
+            .font
+            .design_v_metrics();
         return descent.round() as i32;
     }
     let descender: f32 = msg![env; font descender];
@@ -496,9 +522,11 @@ fn CGFontGetLeading(env: &mut Environment, font: CGFontRef) -> i32 {
         return 0;
     }
     if is_data_provider_font(env, font) {
-        let host = env.objc.borrow::<CGFontHostObject>(font);
-        let upm = host.font.units_per_em() as f32;
-        let line_gap = host.font.line_gap(upm / 1.125);
+        let (_, _, line_gap) = env
+            .objc
+            .borrow::<CGFontHostObject>(font)
+            .font
+            .design_v_metrics();
         return line_gap.round() as i32;
     }
     let leading: f32 = msg![env; font leading];
@@ -614,11 +642,7 @@ fn CGFontGetStemV(env: &mut Environment, font: CGFontRef) -> f32 {
 ///
 /// Returns the bounding box of the font in design units. Read from the
 /// 'head' table (xMin, yMin, xMax, yMax at offsets 36-43).
-fn CGFontGetFontBBox(
-    env: &mut Environment,
-    font: CGFontRef,
-    out: MutVoidPtr,
-) {
+fn CGFontGetFontBBox(env: &mut Environment, font: CGFontRef, out: MutVoidPtr) {
     use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect, CGSize};
     if font.is_null() || out.is_null() {
         return;
@@ -662,7 +686,6 @@ fn CGFontGetFontBBox(
     let p: crate::mem::MutPtr<CGRect> = out.cast();
     env.mem.write(p, rect);
 }
-
 
 // =========================================================================
 // MARK: - Per-glyph metrics (real implementations)
@@ -760,7 +783,6 @@ fn CGFontGetGlyphBBoxes(
     true
 }
 
-
 // =========================================================================
 // MARK: - Table access (real implementation)
 // =========================================================================
@@ -777,11 +799,7 @@ fn CGFontCopyTableTags(env: &mut Environment, font: CGFontRef) -> CFTypeRef {
         return nil;
     }
 
-    let tags = env
-        .objc
-        .borrow::<CGFontHostObject>(font)
-        .font
-        .table_tags();
+    let tags = env.objc.borrow::<CGFontHostObject>(font).font.table_tags();
 
     if tags.is_empty() {
         return nil;
@@ -823,13 +841,19 @@ fn CGFontCopyTableForTag(env: &mut Environment, font: CGFontRef, tag: u32) -> CF
 
             let len: u32 = bytes.len() as u32;
             let buf = env.mem.alloc(len);
-            env.mem.bytes_at_mut(buf.cast(), len).copy_from_slice(&bytes);
-            CFDataCreate(env, kCFAllocatorDefault, buf.cast_const().cast(), len as i32)
+            env.mem
+                .bytes_at_mut(buf.cast(), len)
+                .copy_from_slice(&bytes);
+            CFDataCreate(
+                env,
+                kCFAllocatorDefault,
+                buf.cast_const().cast(),
+                len as i32,
+            )
         }
         None => nil,
     }
 }
-
 
 // =========================================================================
 // MARK: - PostScript subset / encoding
@@ -859,8 +883,8 @@ fn CGFontCreatePostScriptSubset(
     _count: u32,
     _encoding: ConstPtr<CGGlyph>,
 ) -> CFTypeRef {
-    log!(
-        "TODO: CGFontCreatePostScriptSubset({:?}) — not yet implemented",
+    log_dbg!(
+        "CGFontCreatePostScriptSubset({:?}) — hardcoded to NULL",
         font
     );
     nil
@@ -871,8 +895,8 @@ fn CGFontCreatePostScriptEncoding(
     font: CGFontRef,
     _encoding: ConstPtr<CGGlyph>,
 ) -> CFTypeRef {
-    log!(
-        "TODO: CGFontCreatePostScriptEncoding({:?}) — not yet implemented",
+    log_dbg!(
+        "CGFontCreatePostScriptEncoding({:?}) — hardcoded to NULL",
         font
     );
     nil
@@ -934,7 +958,6 @@ fn CGFontGetTypeID(env: &mut Environment) -> u32 {
     let class = env.objc.get_known_class("_touchHLE_CGFont", &mut env.mem);
     class.to_bits()
 }
-
 
 // =========================================================================
 // MARK: - Function exports

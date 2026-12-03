@@ -18,9 +18,9 @@ use crate::Environment;
 /// Apple GameKit `GKError.h`:
 /// `GKErrorNotAuthenticated = 6`. Returned by GameKit APIs when the
 /// local player is not signed in to Game Center. We use this code in
-/// the NSError we hand back to authentication completion handlers,
-/// because touchHLE has no Game Center connectivity and so the local
-/// player can never be authenticated.
+/// the NSError we hand back to authentication completion handlers when
+/// local authentication emulation is disabled. Online Game Center
+/// connectivity is unavailable either way.
 const GK_ERROR_NOT_AUTHENTICATED: i32 = 6;
 
 /// Apple Block ABI: word offset 3 (== byte offset 12) of a block
@@ -32,7 +32,7 @@ const BLOCK_INVOKE_WORD_OFFSET: u32 = 3;
 /// Game Center" condition. Domain = `GKErrorDomain`,
 /// code = `GKErrorNotAuthenticated`, with a localized description so
 /// games that surface the error to the user get a sensible message.
-fn make_not_authenticated_error(env: &mut Environment) -> id {
+pub fn make_not_authenticated_error(env: &mut Environment) -> id {
     use crate::frameworks::foundation::ns_string::{from_rust_string, get_static_str};
     let domain = from_rust_string(env, "GKErrorDomain".to_string());
     autorelease(env, domain);
@@ -79,6 +79,16 @@ fn block_invoke(env: &mut Environment, block: id) -> Option<GuestFunction> {
         return None;
     }
     Some(GuestFunction::from_addr_with_thumb_bit(invoke_addr))
+}
+
+/// `Block_copy`/`Block_release` for the stored handlers. Blocks don't respond
+/// to `copy`/`release` messages in touchHLE.
+fn copy_block(env: &mut Environment, block: id) -> id {
+    let copy = crate::libc::blocks::_Block_copy(env, Ptr::from_bits(block.to_bits()));
+    Ptr::from_bits(copy.to_bits())
+}
+fn release_block(env: &mut Environment, block: id) {
+    crate::libc::blocks::_Block_release(env, Ptr::from_bits(block.to_bits()));
 }
 
 /// Invoke an ObjC block whose underlying C function has the signature
@@ -134,7 +144,6 @@ struct GKLocalPlayerHostObject {
     alias: id,
     /// `NSString*`
     display_name: id,
-    authenticated: bool,
     underage: bool,
     /// `NSArray*` of `NSString*` friend player IDs
     friends: id,
@@ -251,8 +260,8 @@ pub const CLASSES: ClassExports = objc_classes! {
     release(env, alias);
     release(env, display_name);
     release(env, friends);
-    release(env, authenticate_handler);
-    release(env, pending);
+    release_block(env, authenticate_handler);
+    release_block(env, pending);
     env.objc.dealloc_object(this, &mut env.mem)
 }
 
@@ -273,7 +282,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 // MARK: - Authentication state
 
 - (bool)isAuthenticated {
-    env.objc.borrow::<GKLocalPlayerHostObject>(this).authenticated
+    env.options.game_center_authenticated
 }
 
 - (bool)isUnderage {
@@ -285,9 +294,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 // "If the local player can't be authenticated, GameKit calls your
 //  completion handler with an error."
 //
-// touchHLE has no Game Center connectivity, so we follow the documented
-// "not authenticated" branch: leave `isAuthenticated == NO` and invoke the
-// completion handler with a `GKErrorNotAuthenticated` NSError.
+// By default, we follow the documented "not authenticated" branch. With
+// local authentication emulation enabled, the completion handler gets no
+// error. Neither path connects to online Game Center services.
 //
 // CRITICAL: real GameKit *never* calls this handler synchronously from
 // inside the method — authentication is asynchronous and the handler is
@@ -309,7 +318,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     // Block_copy the handler so it survives the caller's stack frame, and
     // park it on the host object until the deferred selector fires.
-    let retained: id = msg![env; completion_handler copy];
+    let retained: id = copy_block(env, completion_handler);
     {
         let host = env.objc.borrow_mut::<GKLocalPlayerHostObject>(this);
         // If a previous authentication is still pending, drop it; GameKit
@@ -317,7 +326,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         let old = host.pending_completion_handler;
         host.pending_completion_handler = retained;
         if old != nil {
-            release(env, old);
+            release_block(env, old);
         }
     }
 
@@ -344,9 +353,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     post_auth_change_notification(env);
 
-    let error = make_not_authenticated_error(env);
+    let error = if env.options.game_center_authenticated {
+        nil
+    } else {
+        make_not_authenticated_error(env)
+    };
     invoke_error_block(env, handler, error);
-    release(env, handler);
+    release_block(env, handler);
 }
 
 // Apple reference (iOS 6+):
@@ -356,10 +369,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 //  controller. If the player cannot sign in, the handler is called with a
 //  non-nil error."
 //
-// We have no UI to present, so we always take the "cannot sign in" branch
-// and invoke the handler with a nil view controller and the
-// `GKErrorNotAuthenticated` NSError. As with
-// authenticateWithCompletionHandler:, the handler must NOT run inline —
+// We have no UI to present, so the handler gets a nil view controller and
+// either success or `GKErrorNotAuthenticated` according to the local
+// authentication setting. As with authenticateWithCompletionHandler:,
+// the handler must NOT run inline —
 // GameKit invokes it asynchronously on the main thread. We Block_copy and
 // retain it for the lifetime of the singleton (GameKit keeps the handler
 // and may call it again on auth-state changes) and schedule the first
@@ -367,7 +380,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())setAuthenticateHandler:(id)handler {
     // Replace any previously stored handler (GameKit keeps exactly one).
     let retained: id = if handler != nil {
-        msg![env; handler copy]
+        copy_block(env, handler)
     } else {
         nil
     };
@@ -376,7 +389,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         let old = host.authenticate_handler;
         host.authenticate_handler = retained;
         if old != nil {
-            release(env, old);
+            release_block(env, old);
         }
     }
     if retained == nil {
@@ -394,17 +407,25 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 // Internal: deliver the stored authenticate handler on the next run-loop
-// iteration (main thread) with a nil view controller and a not-authenticated
-// error. We keep the handler retained on the host object (do not release it
-// here) because GameKit may invoke it more than once.
+// iteration (main thread) with a nil view controller and an error matching
+// the local authentication state. We keep the handler retained because
+// GameKit may invoke it more than once.
 - (())_touchHLE_deliverAuthHandler {
     let handler = env.objc.borrow::<GKLocalPlayerHostObject>(this).authenticate_handler;
     if handler == nil {
         return;
     }
+    // Hold our own reference: the notification observers and the handler
+    // itself may replace the stored handler, which releases it.
+    let handler = copy_block(env, handler);
     post_auth_change_notification(env);
-    let error = make_not_authenticated_error(env);
+    let error = if env.options.game_center_authenticated {
+        nil
+    } else {
+        make_not_authenticated_error(env)
+    };
     invoke_vc_error_block(env, handler, nil, error);
+    release_block(env, handler);
 }
 
 // MARK: - Friends
@@ -455,7 +476,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 };
 
 /// Post `GKPlayerAuthenticationDidChangeNotificationName` so registered
-/// observers see the (unchanged, not-authenticated) state, matching the
+/// observers see the local authentication state, matching the
 /// ordering GameKit uses before invoking authentication callbacks.
 fn post_auth_change_notification(env: &mut Environment) {
     let notif_center: id = msg_class![env; NSNotificationCenter defaultCenter];

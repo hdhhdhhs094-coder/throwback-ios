@@ -9,12 +9,14 @@
 //!
 //! iPhone OS apps used either ARMv6 or ARMv7-A, which are both 32-bit ISAs.
 //! For the moment, only ARMv6 has been tested.
-
+// KlugKlugTG was here!
 use crate::abi::GuestFunction;
 use crate::mem::{ConstPtr, GuestUSize, Mem, MutPtr, Ptr, SafeRead, SafeWrite};
 
 // Import functions from C++
 use touchHLE_dynarmic_wrapper::*;
+
+pub mod asimd_fallback;
 
 type VAddr = u32;
 pub type CpuContext = touchHLE_DynarmicContext;
@@ -50,12 +52,21 @@ fn touchHLE_cpu_read_impl<T: SafeRead + Default>(
 
 fn touchHLE_cpu_write_impl<T: SafeWrite>(mem: *mut touchHLE_Mem, addr: VAddr, value: T) -> bool {
     // See comments above about catch_unwind
+    let mut null_segment_size = 0;
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mem = unsafe { &mut *mem.cast::<Mem>() };
         let ptr: MutPtr<T> = Ptr::from_bits(addr);
+        null_segment_size = mem.null_segment_size();
         mem.write(ptr, value)
     }));
-    res.is_err()
+    if res.is_err() {
+        return true;
+    }
+    // Diagnostic: report a `true` (memory abort) for the first guest store
+    // into the null segment, so the emulator can print the exact faulting PC
+    // and stack. Returning false for it, as before, lets the guest write
+    // through NULL and carry on with no clue where it happened.
+    addr < null_segment_size && crate::mem::null_write_probe_claim()
 }
 
 // Export functions for use by C++
@@ -147,7 +158,7 @@ impl Cpu {
     /// is provided, direct memory access is enabled, and the CPU instance
     /// becomes bound to that [Mem] instance (subsequent calls must use the same
     /// one).
-    pub fn new(direct_memory_access: Option<&mut Mem>) -> Cpu {
+    pub fn new(mut direct_memory_access: Option<&mut Mem>) -> Cpu {
         // Null page count is in pages rather than bytes. Mem ensures it is
         // page aligned.
         let null_page_count: usize = direct_memory_access
@@ -155,6 +166,9 @@ impl Cpu {
             .map_or(0, |mem| mem.null_segment_size() / 0x1000)
             .try_into()
             .unwrap();
+        let fastmem_enabled = direct_memory_access
+            .as_deref_mut()
+            .map_or(false, Mem::enable_fastmem);
         // Safety: the direct memory access pointer will be retained directly by
         // the dynarmic wrapper and indirectly by cached JIT code, so we must
         // ensure we only execute the CPU while holding a &mut on the Mem object
@@ -163,8 +177,9 @@ impl Cpu {
             .map_or(std::ptr::null_mut(), |mem| unsafe {
                 mem.direct_memory_access_ptr()
             });
-        let dynarmic_wrapper =
-            unsafe { touchHLE_DynarmicWrapper_new(direct_memory_access_ptr, null_page_count) };
+        let dynarmic_wrapper = unsafe {
+            touchHLE_DynarmicWrapper_new(direct_memory_access_ptr, null_page_count, fastmem_enabled)
+        };
         Cpu {
             dynarmic_wrapper,
             direct_memory_access_ptr,
@@ -181,6 +196,21 @@ impl Cpu {
         unsafe {
             let ptr = touchHLE_DynarmicWrapper_regs_mut(self.dynarmic_wrapper);
             &mut *(ptr as *mut [u32; 16])
+        }
+    }
+
+    /// The VFP/Advanced SIMD register file, as 32 64-bit D registers (each
+    /// stored as its low word followed by its high word).
+    pub fn extregs(&self) -> &[u32; 64] {
+        unsafe {
+            let ptr = touchHLE_DynarmicWrapper_extregs_const(self.dynarmic_wrapper);
+            &*(ptr as *const [u32; 64])
+        }
+    }
+    pub fn extregs_mut(&mut self) -> &mut [u32; 64] {
+        unsafe {
+            let ptr = touchHLE_DynarmicWrapper_extregs_mut(self.dynarmic_wrapper);
+            &mut *(ptr as *mut [u32; 64])
         }
     }
 
@@ -220,6 +250,33 @@ impl Cpu {
     }
     pub fn set_cpsr(&mut self, cpsr: u32) {
         unsafe { touchHLE_DynarmicWrapper_set_cpsr(self.dynarmic_wrapper, cpsr) }
+    }
+    pub fn fpscr(&self) -> u32 {
+        unsafe { touchHLE_DynarmicWrapper_fpscr(self.dynarmic_wrapper) }
+    }
+    pub fn set_fpscr(&mut self, fpscr: u32) {
+        unsafe { touchHLE_DynarmicWrapper_set_fpscr(self.dynarmic_wrapper, fpscr) }
+    }
+    /// Set the value guest code reads from the CP15 TPIDRURO register
+    /// (`mrc p15, 0, rX, c13, c0, 3`). This is per-thread state that is not
+    /// part of [CpuContext], so it must be set again on every thread switch.
+    pub fn set_tpidruro(&mut self, value: u32) {
+        unsafe { touchHLE_DynarmicWrapper_set_tpidruro(self.dynarmic_wrapper, value) }
+    }
+
+    /// Start address of the instruction that raised the most recent
+    /// [CpuError::UndefinedInstruction] or [CpuError::Breakpoint].
+    ///
+    /// When dynarmic raises one of these exceptions it leaves the PC register
+    /// pointing at the *next* instruction, and because Thumb instructions can
+    /// be either 2 or 4 bytes long, the faulting address can't be recovered
+    /// from the register file alone. Dynarmic does pass the exact address to
+    /// the exception callback though, so the wrapper records it.
+    ///
+    /// Only meaningful immediately after [Self::run_or_step] returned one of
+    /// the errors above; the value is stale at any other time.
+    pub fn last_exception_pc(&self) -> VAddr {
+        unsafe { touchHLE_DynarmicWrapper_last_exception_pc(self.dynarmic_wrapper) }
     }
 
     /// Swap the current state of the CPU (registers etc) with the state stored
@@ -298,5 +355,178 @@ impl Cpu {
             _ if res < -4 => panic!("Unexpected CPU execution result"),
             svc => CpuState::Svc(svc as u32),
         }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod fastmem_tests {
+    use super::{Cpu, CpuState};
+    use crate::mem::{Mem, MutPtr, Ptr, PAGE_SIZE};
+    use super::CpuContext;
+
+    #[test]
+    fn exclusive_ops_take_the_direct_memory_fast_path() {
+        // Same LDREXD/STREXD sequence as the callback-path test above, but
+        // with the DMA CPU so the C++ fast paths in lib.cpp are exercised:
+        // the reservation logic lives in dynarmic's ExclusiveMonitor either
+        // way, so results must be identical.
+        let mut mem = Mem::new();
+        mem.set_null_segment_size(0x1000);
+        let code = mem.alloc(8).cast::<u16>();
+        for (i, halfword) in [0xe8d0, 0x237f, 0xe8c0, 0x4571].into_iter().enumerate() {
+            mem.write(code + i as u32, halfword);
+        }
+        let initial = 0x1234_5678_0123_4567u64;
+        let word = mem.alloc_and_write(initial);
+        let mut cpu = Cpu::new(Some(&mut mem));
+        let start = crate::abi::GuestFunction::from_addr_with_thumb_bit(code.to_bits() | 1);
+        let step = |cpu: &mut Cpu, mem: &mut Mem| {
+            assert!(matches!(cpu.run_or_step(mem, None), CpuState::Normal));
+        };
+
+        cpu.branch(start);
+        cpu.regs_mut()[0] = word.to_bits();
+        cpu.regs_mut()[4] = 42;
+        cpu.regs_mut()[5] = 24;
+        step(&mut cpu, &mut mem);
+        assert_eq!(cpu.regs()[2], initial as u32);
+        assert_eq!(cpu.regs()[3], (initial >> 32) as u32);
+        step(&mut cpu, &mut mem);
+        assert_eq!(cpu.regs()[1], 0);
+        assert_eq!(mem.read(word), (24u64 << 32) | 42);
+
+        // A reservation does not survive a context switch: swap_context
+        // clears the exclusive state, so the other thread's store fails and
+        // the original thread's retry fails too, even though both run through
+        // the C++ direct-memory-access paths.
+        mem.write(word, initial);
+        cpu.branch(start);
+        step(&mut cpu, &mut mem);
+        let mut other = CpuContext::new();
+        other.cpsr = cpu.cpsr();
+        other.regs[Cpu::PC] = (code + 2).to_bits();
+        other.regs[0] = word.to_bits();
+        cpu.swap_context(&mut other);
+        step(&mut cpu, &mut mem);
+        assert_ne!(cpu.regs()[1], 0);
+        cpu.swap_context(&mut other);
+        step(&mut cpu, &mut mem);
+        assert_ne!(cpu.regs()[1], 0);
+        assert_eq!(mem.read(word), initial);
+    }
+
+    #[test]
+    fn guarded_null_reads_and_direct_guest_memory_access_work() {
+        let mut mem = Mem::new();
+        mem.set_null_segment_size(PAGE_SIZE);
+
+        let code: MutPtr<u32> = Ptr::from_bits(PAGE_SIZE);
+        mem.write(code, 0xE591_0000);
+        mem.write(code + 1, 0xE581_2000);
+        mem.write(code + 2, 0xE591_0000);
+        mem.write(Ptr::<u32, true>::from_bits(PAGE_SIZE * 2), 0xCAFE_BABE);
+
+        let mut cpu = Cpu::new(Some(&mut mem));
+        cpu.set_cpsr(Cpu::CPSR_USER_MODE);
+        cpu.regs_mut()[1] = 0;
+        cpu.regs_mut()[2] = 0x1234_5678;
+        cpu.regs_mut()[Cpu::PC] = PAGE_SIZE;
+        assert!(matches!(cpu.run_or_step(&mut mem, None), CpuState::Normal));
+        assert_eq!(cpu.regs()[0], 0);
+
+        cpu.regs_mut()[1] = PAGE_SIZE * 2;
+        cpu.regs_mut()[Cpu::PC] = PAGE_SIZE + 4;
+        assert!(matches!(cpu.run_or_step(&mut mem, None), CpuState::Normal));
+        assert_eq!(
+            mem.read(Ptr::<u32, true>::from_bits(PAGE_SIZE * 2).cast_const()),
+            0x1234_5678
+        );
+
+        cpu.regs_mut()[Cpu::PC] = PAGE_SIZE + 8;
+        assert!(matches!(cpu.run_or_step(&mut mem, None), CpuState::Normal));
+        assert_eq!(cpu.regs()[0], 0x1234_5678);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_straight_line_blocks_yield_and_resume_at_the_next_instruction() {
+        for thumb in [false, true] {
+            let mut mem = Mem::new();
+            mem.set_null_segment_size(0x1000);
+            let code = mem.alloc(0x2000);
+            let size = if thumb { 2 } else { 4 };
+            for i in 0..1024 {
+                if thumb {
+                    mem.write(code.cast::<u16>() + i, 0x3001); // adds r0, #1
+                } else {
+                    mem.write(code.cast::<u32>() + i, 0xe2800001); // add r0, r0, #1
+                }
+            }
+            let stop = code.to_bits() + size * 1024;
+            if thumb {
+                mem.write(Ptr::<u16, true>::from_bits(stop), 0xdf01);
+            } else {
+                mem.write(Ptr::<u32, true>::from_bits(stop), 0xef000001);
+            }
+            let mut cpu = Cpu::new(None);
+            cpu.branch(GuestFunction::from_addr_with_thumb_bit(code.to_bits() | u32::from(thumb)));
+            cpu.regs_mut()[0] = 0;
+            assert!(matches!(cpu.run_or_step(&mut mem, Some(&mut 1)), CpuState::Normal));
+            let count = cpu.regs()[0];
+            assert!(count > 0 && count < 1024);
+            assert_eq!(cpu.regs()[Cpu::PC], code.to_bits() + count * size);
+            assert!(matches!(cpu.run_or_step(&mut mem, Some(&mut 2048)), CpuState::Svc(1)));
+            assert_eq!(cpu.regs()[0], 1024);
+        }
+    }
+
+    #[test]
+    fn exclusive_store_requires_a_reservation_from_the_current_guest_thread() {
+        // Thumb-2 LDREXD r2, r3, [r0] followed by STREXD r1, r4, r5, [r0].
+        // XNU's context-switch path issues CLREX before resuming the thread.
+        // https://github.com/darwin-on-arm/xnu/blob/master/osfmk/arm/cswitch.s
+        let mut mem = Mem::new();
+        mem.set_null_segment_size(0x1000);
+        let code = mem.alloc(8).cast::<u16>();
+        for (i, halfword) in [0xe8d0, 0x237f, 0xe8c0, 0x4571].into_iter().enumerate() {
+            mem.write(code + i as u32, halfword);
+        }
+        let initial = 0x1234_5678_0123_4567u64;
+        let word = mem.alloc_and_write(initial);
+        let mut cpu = Cpu::new(None);
+        let start = crate::abi::GuestFunction::from_addr_with_thumb_bit(code.to_bits() | 1);
+        let step = |cpu: &mut Cpu, mem: &mut Mem| {
+            assert!(matches!(cpu.run_or_step(mem, None), CpuState::Normal));
+        };
+
+        cpu.branch(start);
+        cpu.regs_mut()[0] = word.to_bits();
+        cpu.regs_mut()[4] = 42;
+        cpu.regs_mut()[5] = 24;
+        step(&mut cpu, &mut mem);
+        assert_eq!(cpu.regs()[2], initial as u32);
+        assert_eq!(cpu.regs()[3], (initial >> 32) as u32);
+        step(&mut cpu, &mut mem);
+        assert_eq!(cpu.regs()[1], 0);
+        assert_eq!(mem.read(word), (24u64 << 32) | 42);
+
+        mem.write(word, initial);
+        cpu.branch(start);
+        step(&mut cpu, &mut mem);
+        let mut other = CpuContext::new();
+        other.cpsr = cpu.cpsr();
+        other.regs[Cpu::PC] = (code + 2).to_bits();
+        other.regs[0] = word.to_bits();
+        cpu.swap_context(&mut other);
+        step(&mut cpu, &mut mem);
+        assert_ne!(cpu.regs()[1], 0);
+        cpu.swap_context(&mut other);
+        step(&mut cpu, &mut mem);
+        assert_ne!(cpu.regs()[1], 0);
+        assert_eq!(mem.read(word), initial);
     }
 }

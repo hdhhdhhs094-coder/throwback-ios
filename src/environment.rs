@@ -11,15 +11,15 @@
 pub mod app_picker;
 mod mutex;
 mod nullable_box;
+mod undecodable;
 
 use crate::abi::{CallFromHost, GuestFunction};
 use crate::audio::openal::OpenALManager;
 use crate::cpu::Cpu;
 use crate::libc::semaphore::sem_t;
-use crate::mem::{GuestUSize, MutPtr, MutVoidPtr};
+use crate::mem::{self, GuestUSize, MutPtr, MutVoidPtr, Ptr};
 use crate::{
-    abi, bundle, cpu, dyld, frameworks, fs, gdb, image, libc, mach_o, mem, objc, options, stack,
-    window,
+    abi, bundle, cpu, dyld, frameworks, fs, gdb, image, libc, mach_o, objc, options, stack, window,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -29,6 +29,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::libc::pthread::cond::pthread_cond_t;
 use crate::window::DeviceFamily;
+use corosensei::stack::DefaultStack;
 use corosensei::{Coroutine, Yielder};
 pub use mutex::{MutexId, MutexType, PTHREAD_MUTEX_DEFAULT};
 use nullable_box::NullableBox;
@@ -38,6 +39,30 @@ pub type ThreadId = usize;
 
 pub type HostContext = Coroutine<Environment, Environment, Environment>;
 
+/// Keep panic ownership on a Rust ABI frame. With Windows release LTO,
+/// inlining this cleanup into corosensei's SysV entry breaks forced unwinding.
+/// A separate frame also preserves propagation of ordinary guest failures.
+/// https://docs.rs/corosensei/0.3.3/corosensei/struct.Coroutine.html#method.force_unwind
+#[inline(never)]
+fn run_guest_coroutine<F>(
+    yielder: &Yielder<Environment, Environment>,
+    mut env: Environment,
+    body: F,
+) -> Environment
+where
+    F: FnOnce(&mut Environment) + 'static,
+{
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_yielder(yielder, body);
+    }));
+    if let Err(payload) = result {
+        let panic_cell = env.panic_cell.clone();
+        panic_cell.set(Some(env));
+        std::panic::resume_unwind(payload);
+    }
+    env
+}
+
 /// Bookkeeping for a thread.
 pub struct Thread {
     /// Once a thread finishes, this is set to false.
@@ -45,9 +70,15 @@ pub struct Thread {
     /// If this is not [ThreadBlock::NotBlocked], the thread is not executing
     /// until a certain condition is fufilled.
     pub blocked_by: ThreadBlock,
+    /// Result of the current timed mutex wait, set by the scheduler.
+    pub(crate) timed_mutex_acquired: bool,
     /// Container for thread local state of various child modules
     pub thread_local_framework_state: frameworks::ThreadLocalState,
-    /// After a secondary thread finishes, this is set to the returned value.
+    /// Whether the current API dispatch came directly from a guest SVC.
+    /// Host-initiated API calls must wait for a result; guest message sends
+    /// can tail-call their implementation and allow exceptions to unwind it.
+    direct_guest_call: bool,
+    /// The thread's return value, including an explicit main-thread pthread_exit.
     return_value: Option<MutVoidPtr>,
     /// Context object containing the CPU state for this thread.
     ///
@@ -86,11 +117,75 @@ impl std::fmt::Debug for Thread {
     }
 }
 
+/// Last guest PC seen by the CPU loop, for crash diagnostics.
+pub static LAST_GUEST_PC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Last guest LR seen by the CPU loop, for crash diagnostics.
+pub static LAST_GUEST_LR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Ring buffer of the last N guest PCs, for crash diagnostics.
+pub static GUEST_PC_RING: [std::sync::atomic::AtomicU32; 32] = {
+    #[allow(clippy::declare_interior_mutable_const)]
+    const ZERO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    [ZERO; 32]
+};
+pub static GUEST_PC_RING_IDX: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Guest r0-r7 as of the most recent host-function dispatch, for crash
+/// diagnostics. r0-r3 are the AAPCS argument registers; r4-r7 are included
+/// because a guest loop that repeatedly calls one host function usually keeps
+/// the (nil) destination base in a callee-saved register rather than
+/// reloading it into r0-r3 every iteration.
+pub static LAST_HOST_CALL_REGS: [std::sync::atomic::AtomicU32; 8] = {
+    #[allow(clippy::declare_interior_mutable_const)]
+    const ZERO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    [ZERO; 8]
+};
+
+/// Thread id as of the most recent host-function dispatch, for crash
+/// diagnostics (the guest PC alone does not say which thread hit it).
+pub static LAST_HOST_CALL_THREAD: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Symbol name of the most recent host-function dispatch, stored as the
+/// (pointer, length) of a `&'static str`, for crash diagnostics. Diagnostics
+/// only: both halves always come from dyld's static symbol table (or a name
+/// that dyld deliberately leaks), so the bytes stay mapped for the whole
+/// process lifetime. Readers must still clamp the length and validate UTF-8,
+/// since the two halves are not stored atomically together.
+pub static LAST_HOST_CALL_SYMBOL_PTR: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+pub static LAST_HOST_CALL_SYMBOL_LEN: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// How a guest process ended, independently of the host process.
+#[derive(Clone, Copy, Debug)]
+pub enum GuestTermination {
+    Exit(i32),
+    Signal(i32),
+    /// The desktop game window was closed; reopen the app picker.
+    ReturnToPicker,
+}
+
+impl GuestTermination {
+    /// Map the guest result to a CLI or SDL process status.
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Self::Exit(code) => code & 0xff,
+            // Shell convention; do not send a host signal to the emulator.
+            Self::Signal(signal) => 128 + signal,
+            Self::ReturnToPicker => 0,
+        }
+    }
+}
+
 /// The struct containing the entire emulator state. Methods are provided for
 /// execution and management of threads.
 pub struct Environment {
     /// Reference point for various timing functions.
     pub startup_time: Instant,
+    pub(crate) guest_clock: crate::guest_clock::GuestClock,
     pub bundle: NullableBox<bundle::Bundle>,
     pub fs: NullableBox<fs::Fs>,
     /// The window is only absent when running in headless mode.
@@ -119,9 +214,51 @@ pub struct Environment {
     // Sadly, setting ticks to 1 does not step properly, so Option is required.
     remaining_ticks: Option<u64>,
     panic_cell: Rc<Cell<Option<Environment>>>,
-    /// Tracks repeated UndefinedInstruction bypasses. See `debug_cpu_error`.
-    udf_bypass_last: Option<(u32, u32)>,
-    udf_bypass_count: u32,
+    /// Tracks repeated guest CPU-trap bypasses. See `debug_cpu_error`.
+    cpu_error_bypass_last: Option<(u32, u32)>,
+    cpu_error_bypass_count: u32,
+    /// Total guest CPU-trap bypasses, independent of the call site. Logging is
+    /// keyed on this so cycling through many `(pc, lr)` pairs cannot flood
+    /// the log with one "occurrence 1" line per pair. See `debug_cpu_error`.
+    cpu_error_bypass_total: u32,
+    /// Tracks consecutive guest CPU-trap bypasses that fake-return to the same
+    /// LR, regardless of the faulting PC. This catches runaway loops where the
+    /// faulting PC alternates between bogus addresses but the guest keeps
+    /// bouncing back to one return site, e.g. through a nil/garbage function
+    /// pointer. See `debug_cpu_error`.
+    cpu_error_bypass_last_lr: Option<u32>,
+    cpu_error_bypass_lr_count: u32,
+    /// Tracks consecutive guest CPU-trap bypasses at the same faulting PC,
+    /// regardless of the return address. The `(pc, lr)` pair and the
+    /// "same LR" counters above both miss the case where one bogus PC is
+    /// reached from many different callers, which is what a wild jump into the
+    /// image header or a data blob looks like. See `debug_cpu_error`.
+    cpu_error_bypass_last_pc: Option<u32>,
+    cpu_error_bypass_pc_count: u32,
+    /// Thread and stack pointer of the most recent deliberate guest trap
+    /// (`udf`/`trap`/`bkpt`) that was bypassed.
+    last_deliberate_trap_bypass: Option<(ThreadId, u32)>,
+    /// Per-site counters for instructions dynarmic could not decode inside a
+    /// code section and that were skipped as no-ops (keyed on the fault PC).
+    /// Only used to rate-limit logging. See `debug_cpu_error`.
+    cpu_skipped_instruction_sites: HashMap<u32, u32>,
+    /// Guest process result, consumed at the return-to-host boundary without
+    /// terminating the host process inside a linked libc function.
+    guest_termination_requested: Option<GuestTermination>,
+    /// The interrupted main-thread coroutine while UIKit delivers the
+    /// user-requested shutdown callbacks. Kept for safe unwinding on drop.
+    interrupted_main_context: Option<HostContext>,
+    /// A required Unity player archive could not be resolved or read from the
+    /// mounted bundle. Retained to report the first missing archive once.
+    missing_unity_player_archive: Option<String>,
+    /// A linked host function deliberately redirected the guest PC. This skips
+    /// the normal post-SVC return, which would overwrite the new continuation
+    /// for compact four-byte stubs.
+    guest_control_flow_redirected: bool,
+    /// Synthetic guest frames installed by `GuestFunction::call_from_host`.
+    /// They are host-call boundaries, not safe recovery targets.
+    host_to_guest_stack_frames: Vec<(usize, u32)>,
+    trainer: crate::trainer::Trainer,
 }
 
 /// What to do next when executing this thread.
@@ -134,6 +271,81 @@ enum ThreadNextAction {
     DebugCpuError(cpu::CpuError),
 }
 
+/// What kind of instruction raised a guest UndefinedInstruction/Breakpoint.
+/// See [Environment::classify_guest_trap].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuestTrapKind {
+    /// `udf`/`trap`/`bkpt`: the compiler or the app placed this on purpose
+    /// (`__builtin_trap()`, assertion failure, unreachable `switch` arm, …).
+    DeliberateTrap { encoding: u32 },
+    /// Some other encoding inside a code section that dynarmic refused to
+    /// decode (unsupported or unimplemented instruction). Executing the
+    /// surrounding code is still meaningful, so the right thing to do is to
+    /// step over it, not to abandon the function.
+    UndecodableInstruction { encoding: u32 },
+    /// The PC is inside a code section, but the bytes there are not an
+    /// instruction stream: a literal pool, switch table or other data blob
+    /// inside `__text`, reached through a bad function pointer or a computed
+    /// branch that went wrong. Nothing sensible can be executed from here, and
+    /// stepping over the bytes would only walk the guest deeper into the blob,
+    /// so this is recovered like [GuestTrapKind::OutsideCode]. See
+    /// `undecodable::undecodable_site_is_likely_code`.
+    ExecutionInData { encoding: u32 },
+    /// The PC is in a code section but points at the *second* halfword of a
+    /// 32-bit `bl`/`blx <label>` (the halfword before it is a valid first
+    /// half and the "instruction" at PC is a valid second half). Execution
+    /// is misaligned with the real instruction stream, e.g. after a jump
+    /// table was indexed with a value the game never expected. Nothing
+    /// sensible can be executed from here, so this is treated like a trap.
+    MisalignedInstruction { encoding: u32 },
+    /// The PC is not inside any code section (wild jump through a bad
+    /// function pointer, execution ran off the end of a function into data,
+    /// …) or the instruction bytes could not be read.
+    OutsideCode,
+}
+
+/// A validated ARM frame record. See
+/// [Environment::validated_guest_frame_record].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GuestFrameRecord {
+    /// Address of the record (the frame pointer, r7).
+    fp: u32,
+    /// `[fp]`: the caller's frame pointer.
+    saved_fp: u32,
+    /// `[fp + 4]`: the return address (with Thumb bit) into the caller.
+    saved_lr: u32,
+    /// `fp + 8`: the caller's stack pointer after the return.
+    caller_sp: u32,
+}
+
+/// How to get the guest past a trap instruction. See
+/// [Environment::plan_guest_trap_recovery].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuestTrapRecovery {
+    /// Branch to LR, leaving SP and the frame pointer alone. This is the
+    /// historical behaviour; it is only right when the trapping function has
+    /// not pushed a frame of its own.
+    ReturnToLr,
+    /// Pop the frame record at r7: restore r7 and SP, and return to the saved
+    /// LR. Equivalent to the trapping function (or, if LR is stale, the
+    /// function that owns the record) returning 0.
+    UnwindFrame {
+        frame: GuestFrameRecord,
+        reason: &'static str,
+    },
+    /// Pop the return address of the frame that trapped off the guest stack
+    /// (the word at SP after a normal `push {..., lr}` prologue) and continue
+    /// in its caller. Used when the frame-pointer chain is unusable but the
+    /// stack still holds a plausible call return address.
+    UnwindStack {
+        return_addr: u32,
+        caller_sp: u32,
+        reason: &'static str,
+    },
+    /// Step over the faulting instruction and continue in the same function.
+    SkipInstruction { reason: &'static str },
+}
+
 /// If/what a thread is blocked by.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ThreadBlock {
@@ -141,10 +353,14 @@ pub enum ThreadBlock {
     NotBlocked,
     // Thread is sleeping. (until Instant)
     Sleeping(Instant),
+    // Guest deadline, rescaled dynamically by the game clock.
+    GuestSleeping(Instant),
     // Thread is waiting for a mutex to unlock.
     Mutex(MutexId),
+    // Mutex acquisition with a deadline in guest time.
+    TimedMutex(MutexId, Instant),
     // Thread is waiting on a semaphore.
-    Semaphore(MutPtr<sem_t>),
+    Semaphore(Rc<libc::semaphore::SemaphoreWaiter>),
     // Thread is waiting on a condition variable
     Condition(MutPtr<pthread_cond_t>, Option<Duration>),
     // Thread is waiting for another thread to finish (joining).
@@ -156,11 +372,47 @@ pub enum ThreadBlock {
     // resuming.
     #[allow(dead_code)]
     Suspended(usize, Box<ThreadBlock>),
+    // Thread is waiting for a KeyMgr process-wide pointer lock.
+    KeymgrLock(i32),
 }
 
 struct BinaryDependencyNode {
     name: String,
     dependencies: Vec<String>,
+}
+
+fn canonicalize_dylib_path(path: &str) -> String {
+    let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let canonical_name = match name {
+        "libstdc++.6.dylib" => "libstdc++.6.0.9.dylib",
+        "libz.1.dylib" | "libz.dylib" | "libz.1.1.3.dylib" => "libz.1.2.3.dylib",
+        "libsqlite3.0.dylib" => "libsqlite3.dylib",
+        _ => name,
+    };
+    if directory.is_empty() {
+        canonical_name.to_owned()
+    } else {
+        format!("{directory}/{canonical_name}")
+    }
+}
+
+fn load_transitive_dependencies<T>(
+    roots: &[String],
+    mut load: impl FnMut(&str) -> Result<Option<(T, Vec<String>)>, String>,
+) -> Result<Vec<T>, String> {
+    let mut pending: VecDeque<String> = roots.iter().cloned().collect();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut loaded = Vec::new();
+    while let Some(path) = pending.pop_front() {
+        if !visited.insert(canonicalize_dylib_path(&path)) {
+            continue;
+        }
+        if let Some((binary, dependencies)) = load(&path)? {
+            pending.extend(dependencies);
+            loaded.push(binary);
+        }
+    }
+    Ok(loaded)
 }
 
 /// Topologically sorts the binary dylibs using Kahn's algorithm
@@ -169,24 +421,24 @@ fn generate_binary_load_order(graph: &[BinaryDependencyNode]) -> Result<Vec<usiz
     let node_to_index: HashMap<_, _> = graph
         .iter()
         .enumerate()
-        .map(|(idx, node)| (node.name.as_str(), idx))
+        .map(|(idx, node)| (canonicalize_dylib_path(&node.name), idx))
         .collect();
     let mut node_dependents = HashMap::new();
     let mut node_in_degrees: HashMap<_, _> = node_to_index.values().map(|&idx| (idx, 0)).collect();
 
     for node in graph {
         let &bin_index = node_to_index
-            .get(node.name.as_str())
+            .get(&canonicalize_dylib_path(&node.name))
             .ok_or_else(|| format!("Failed to find {:?} name mapping", &node.name))?;
 
-        // Bin names dont include prefix while dynamic lib paths do
-        for dependency in node
-            .dependencies
-            .iter()
-            .map(|path| path.strip_prefix("/usr/lib/").unwrap_or(path.as_str()))
-        {
+        for dependency in &node.dependencies {
+            let dependency = canonicalize_dylib_path(dependency);
             // Ignore dependencies that are not included in packaged dylibs
-            let Some(&dylib_index) = node_to_index.get(dependency) else {
+            let Some(&dylib_index) = node_to_index.get(&dependency).or_else(|| {
+                dependency
+                    .strip_prefix("/usr/lib/")
+                    .and_then(|name| node_to_index.get(name))
+            }) else {
                 continue;
             };
 
@@ -251,6 +503,32 @@ fn generate_binary_load_order(graph: &[BinaryDependencyNode]) -> Result<Vec<usiz
 static ENVIRONMENT_INSTANCE_EXISTS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Tests creating a real environment must respect its process-wide singleton.
+#[cfg(test)]
+pub(crate) static ENVIRONMENT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Ceiling for the app's heap when the RAM limiter is left on "Default".
+///
+/// iOS does not let an app have the whole device: jetsam kills a foreground
+/// app somewhere around half of physical memory, which is why a game that
+/// grows its heap without collecting never gets past a few hundred megabytes
+/// on a real phone. Without a ceiling the same game takes all 4 GiB of the
+/// guest address space and, on an Android host, takes the phone down with it
+/// (a crowd of apps and the GPU share the same RAM, and the kernel kills the
+/// biggest process last).
+///
+/// So "Default" means half of the Device model's RAM, which makes the Device
+/// choice matter for real, with two practical clamps: at least 256 MiB, since
+/// half the RAM of the earliest profiles is only 64-128 MiB and can be too
+/// restrictive for some apps, and at most 2 GiB, because the app's segments,
+/// thread stacks and the null segment share the same 4 GiB address space.
+fn default_guest_heap_cap(device_family: DeviceFamily) -> GuestUSize {
+    const FLOOR: u64 = 256 * 1024 * 1024;
+    const CEILING: u64 = 2 * 1024 * 1024 * 1024;
+    let half = device_family.physical_memory() / 2;
+    half.clamp(FLOOR, CEILING) as GuestUSize
+}
+
 impl Environment {
     /// Loads the binary and sets up the emulator.
     pub fn new(
@@ -280,6 +558,10 @@ impl Environment {
                 // if sound is silent.
             }
         }
+        // A compatibility profile above may have changed the environment after
+        // the caches were last refreshed (the app picker also runs the same
+        // code), so make the cached `TOUCHHLE_*` flags re-read it.
+        crate::env_flags::invalidate_caches();
         // Enforces the one (real) Environment limit. See `with_yielder` for
         // why this is needed.
         if ENVIRONMENT_INSTANCE_EXISTS.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -424,6 +706,14 @@ impl Environment {
         log!("{:?} device family is chosen.", device_family);
         options.device_family = Some(device_family);
 
+        // Read the executable before constructing the Mach-O image below;
+        // this lets us reuse the bytes instead of reading the file twice.
+        let executable_path = bundle.executable_path();
+        let executable_name = executable_path.file_name().unwrap().to_string();
+        let executable_bytes = fs
+            .read_shared(&executable_path)
+            .map_err(|_| "Could not load executable: Could not read executable file".to_string())?;
+
         let window = if options.headless {
             None
         } else {
@@ -432,26 +722,35 @@ impl Environment {
                 log!("Warning: {}", e);
             }
 
-            let launch_image_path = bundle.launch_image_path(&fs, device_family);
-            let launch_image = if fs.is_file(&launch_image_path) {
-                let res = fs
-                    .read(launch_image_path)
-                    .map_err(|_| "Could not read launch image file".to_string())
-                    .and_then(|bytes| {
-                        image::Image::from_bytes(&bytes)
-                            .map_err(|e| format!("Could not parse launch image: {e}"))
-                    });
-                if let Err(ref e) = res {
-                    log!("Warning: {}", e);
-                };
-                res.ok()
-            } else {
+            // `launch_image_path` already resolved the spelling of the file
+            // that exists in the bundle, so no extra is_file() check here:
+            // doing an exact-match check on the plist's spelling instead was
+            // what made the picker log "Using launch image" for a file that
+            // then silently wasn't shown.
+            let launch_image = if options.skip_launch_image {
                 None
+            } else {
+                bundle
+                    .launch_image_path(&fs, device_family)
+                    .and_then(|path| {
+                        let res = fs
+                            .read(path)
+                            .map_err(|_| "Could not read launch image file".to_string())
+                            .and_then(|bytes| {
+                                crate::image::load_image_cached(&bytes)
+                                    .map_err(|e| format!("Could not parse launch image: {e}"))
+                            });
+                        if let Err(ref e) = res {
+                            log!("Warning: {}", e);
+                        };
+                        res.ok()
+                    })
             };
             Some(Box::new(window::Window::new(
                 &format!(
-                    "{} (touchHLE {}{}{})",
+                    "{} ({} {}{}{})",
                     bundle.display_name(),
+                    super::DISPLAY_NAME,
                     super::branding(),
                     if super::branding().is_empty() {
                         ""
@@ -463,10 +762,31 @@ impl Environment {
                 icon.ok(),
                 launch_image.map(|image| (image, false)),
                 &options,
-            )))
+                /* is_app_picker: */ false,
+            )?))
         };
 
         let mut mem = mem::Mem::new();
+        // The RAM limiter caps the app's heap (see `--memory-limit=` and the
+        // "RAM Limiter" row of the graphical settings screen). With no choice
+        // made, the ceiling still comes from the Device model, standing in for
+        // iOS's jetsam limit: see `default_guest_heap_cap`.
+        let heap_cap = match options.memory_limit_mb {
+            Some(mb) => mb.saturating_mul(1024 * 1024),
+            None => default_guest_heap_cap(device_family),
+        };
+        mem.set_memory_limit(Some(heap_cap));
+        match options.memory_limit_mb {
+            Some(mb) => log!(
+                "RAM limiter: the app's heap is capped at {} MiB; the overlay shows it as VMEM used/limit.",
+                mb
+            ),
+            None => log!(
+                "Guest heap: capped at {} MiB, half of the {:?} model's RAM (iOS would kill the app around there); the overlay shows it as VMEM used/limit. Set RAM Limiter to change it.",
+                heap_cap / (1024 * 1024),
+                device_family
+            ),
+        }
 
         let is_spore = bundle.bundle_identifier().starts_with("com.ea.spore");
         let is_critter_crunch = bundle
@@ -475,8 +795,21 @@ impl Environment {
             || bundle
                 .bundle_identifier()
                 .starts_with("com.go.starwave.CritterCrunch");
+        let is_geometry_dash = bundle
+            .bundle_identifier()
+            .starts_with("com.robtop.geometryjump");
+        let is_wheres_my_water = bundle.bundle_identifier() == "com.disney.SwampyGame";
+        let is_gravity_guy = bundle.bundle_identifier() == "com.miniclip.gravityguy";
         // We always reset this flag depending on which game is launched.
-        mem.zero_memory_on_free = !is_spore && !is_critter_crunch;
+        mem.zero_memory_on_free = !is_spore
+            && !is_critter_crunch
+            && !is_geometry_dash
+            && !is_wheres_my_water
+            && !is_gravity_guy
+            && !options.zero_memory_on_alloc;
+        if options.zero_memory_on_alloc {
+            log!("Heap compatibility: preserving freed bytes until reuse; zeroing memory on allocation.");
+        }
         if is_spore {
             log!("Applying game-specific hack for Spore Origins: zeroing memory on alloc instead of free.");
         }
@@ -485,77 +818,142 @@ impl Environment {
             // the game crashes with a null page access error.
             log!("Applying game-specific hack for Critter Crunch: zeroing memory on alloc instead of free.");
         }
-        let executable = mach_o::MachO::load_from_file(
-            bundle.executable_path(),
-            &fs,
+        if is_geometry_dash {
+            // Geometry Dash plays its music as FMOD streams fed from a memory
+            // buffer that the game frees as soon as createStream() has
+            // returned. Scrubbing freed memory (the default) therefore wipes
+            // the song out from under FMOD's streamer, which then decodes
+            // silence and the game retries loading the track, while one-shot
+            // samples — decoded before the buffer is freed — keep working.
+            // That is exactly the reported symptom: sound effects are audible,
+            // music never is. Real malloc leaves freed bytes in place until the
+            // chunk is reused, so zero on alloc instead, as for Spore Origins
+            // and Critter Crunch above.
+            log!("Applying game-specific hack for Geometry Dash: zeroing memory on alloc instead of free.");
+        }
+        if is_wheres_my_water {
+            // When a finger is lifted, Where's My Water's
+            // Widget_FingerCatcher::lostFingerHandled() walks a std::list
+            // through a node that has already been freed. With freed memory
+            // scrubbed, the node's `next` pointer reads as NULL and the walk
+            // loops forever on the null page, freezing the game on the first
+            // dig. Real malloc leaves the stale link in place.
+            log!("Applying game-specific hack for Where's My Water: zeroing memory on alloc instead of free.");
+        }
+        if is_gravity_guy {
+            // Gravity Guy reads memory it has already freed while the first
+            // level starts. With freed memory scrubbed, the camera usually
+            // races tens of thousands of points ahead within a few frames, so
+            // the player is never on screen and the tutorial never appears.
+            // Real malloc leaves the freed bytes in place. (This makes a good
+            // start much more likely but not certain yet.)
+            log!("Applying game-specific hack for Gravity Guy: zeroing memory on alloc instead of free.");
+        }
+        let mut executable = mach_o::MachO::load_from_bytes(
+            &executable_bytes,
             &mut mem,
+            executable_name,
             /* slide: */ 0,
         )
         .map_err(|e| format!("Could not load executable: {e}"))?;
+        executable.loaded_path = executable_path.as_str().to_owned();
+        drop(executable_bytes);
 
-        let mut dylibs = Vec::new();
-        for dylib in &executable.dynamic_libraries {
-            // There are some Free Software libraries bundled with touchHLE and
-            // exposed via the guest file system (see Fs::new()).
+        use crate::dyld::dylib_paths::{expand_run_paths, resolve_install_name};
+        let main_run_paths = expand_run_paths(
+            &executable.run_paths,
+            &executable_path,
+            &executable_path,
+            &[],
+        );
+        let find_guest_file = |path: &fs::GuestPath| {
+            let path = fs.resolve_case_insensitive_path(path)?;
+            fs.is_file(&path).then_some(path)
+        };
+        let mut inherited_run_paths = HashMap::new();
+        let roots: Vec<String> = executable
+            .dynamic_libraries
+            .iter()
+            .map(|install_name| {
+                let path = resolve_install_name(
+                    install_name,
+                    &executable_path,
+                    &executable_path,
+                    &main_run_paths,
+                    find_guest_file,
+                );
+                inherited_run_paths
+                    .entry(canonicalize_dylib_path(&path))
+                    .or_insert_with(|| main_run_paths.clone());
+                path
+            })
+            .collect();
+        executable.dynamic_libraries = roots.clone();
+        let dylibs = load_transitive_dependencies(&roots, |dylib| {
             let dylib_path = fs::GuestPath::new(dylib);
             if fs.is_file(dylib_path) {
-                // We use hardcoded slide values for libgcc and libstdc++
-                // based on base addresses of those dylibs prior to iOS 3.1
-                // TODO: implement some kind of ASLR instead of hardcoding
-                assert!(dylib_path.as_str().starts_with("/usr/lib/"));
-
                 let name = dylib_path.file_name().unwrap();
-                let dylib_slide = match name {
-                    "libstdc++.6.dylib" | "libstdc++.6.0.9.dylib" => 0x3748a000,
-
-                    // ДОБАВИТЬ ЭТО: Честный базовый адрес для libc++ (iOS 5.0+)
-                    "libc++.1.dylib" => 0x38000000,
-                    // На случай, если игра также потянет за собой libc++abi
-                    "libc++abi.dylib" => 0x38100000,
-                    "libiconv.2.dylib" => 0x32000000,
-
-                    "libgcc_s.1.dylib" => 0x30000000,
-                    "libz.1.dylib" | "libz.1.2.3.dylib" | "libz.dylib" | "libz.1.1.3.dylib" => {
-                        // We build `libz` from sources with our OSS toolchain,
-                        // the base address is already set and sliding is not
-                        // needed.
-                        0
+                let resource_slide = if dylib.starts_with("/usr/lib/") {
+                    match name {
+                        "libstdc++.6.dylib" | "libstdc++.6.0.9.dylib" => Some(0x3748a000),
+                        "libc++.1.dylib" => Some(0x38000000),
+                        "libc++abi.dylib" => Some(0x38100000),
+                        "libiconv.2.dylib" => Some(0x32000000),
+                        "libgcc_s.1.dylib" => Some(0x30000000),
+                        "libz.1.dylib" | "libz.1.2.3.dylib" | "libz.dylib" | "libz.1.1.3.dylib" => {
+                            Some(0)
+                        }
+                        "libsqlite3.dylib" | "libsqlite3.0.dylib" => Some(0),
+                        _ => None,
                     }
-                    "libsqlite3.dylib" | "libsqlite3.0.dylib" => {
-                        // We build `libsqlite3` from sources with our OSS
-                        // toolchain, the base address is already set and
-                        // sliding is not needed.
-                        0
-                    }
-                    _ => {
-                        log!(
-                            "Warning: unknown binary slide for {:?}; loading at slide 0. App may fail to bind some symbols.",
-                            name
-                        );
-                        0
-                    }
+                } else {
+                    None
                 };
-
-                let dylib = mach_o::MachO::load_from_file(
-                    fs::GuestPath::new(dylib),
-                    &fs,
-                    &mut mem,
-                    dylib_slide,
-                )
+                let mut binary = match resource_slide {
+                    Some(slide) => mach_o::MachO::load_from_file(dylib_path, &fs, &mut mem, slide),
+                    None => {
+                        mach_o::MachO::load_from_file_automatically_slid(dylib_path, &fs, &mut mem)
+                    }
+                }
                 .map_err(|e| format!("Could not load bundled dylib: {e}"))?;
-
-                dylibs.push(dylib);
-            // Otherwise, look for it in our host implementations.
-            } else if !crate::dyld::DYLIB_LIST
-                .iter()
-                .any(|d| d.path == dylib || d.aliases.contains(&dylib.as_str()))
-            {
-                log!(
-                    "Warning: app binary depends on unimplemented or missing dylib \"{}\"",
-                    dylib
-                );
+                let inherited = inherited_run_paths
+                    .remove(&canonicalize_dylib_path(dylib))
+                    .unwrap_or_default();
+                let run_paths =
+                    expand_run_paths(&binary.run_paths, dylib_path, &executable_path, &inherited);
+                let dependencies: Vec<String> = binary
+                    .dynamic_libraries
+                    .iter()
+                    .map(|install_name| {
+                        let path = resolve_install_name(
+                            install_name,
+                            dylib_path,
+                            &executable_path,
+                            &run_paths,
+                            find_guest_file,
+                        );
+                        inherited_run_paths
+                            .entry(canonicalize_dylib_path(&path))
+                            .or_insert_with(|| run_paths.clone());
+                        path
+                    })
+                    .collect();
+                binary.dynamic_libraries = dependencies.clone();
+                Ok(Some((binary, dependencies)))
+            } else {
+                let implemented_in_host = crate::dyld::DYLIB_LIST
+                    .iter()
+                    .any(|d| d.path == dylib || d.aliases.contains(&dylib));
+                let is_swift = dylib.rsplit('/').next().unwrap_or(dylib).starts_with("libswift");
+                if !implemented_in_host && !is_swift {
+                    log!(
+                        "Warning: app binary depends on unimplemented or missing dylib \"{}\"",
+                        dylib
+                    );
+                }
+                Ok(None)
             }
-        }
+        })?;
 
         let entry_point_addr = executable
             .entry_point_pc
@@ -577,16 +975,28 @@ impl Environment {
         let mut objc = objc::ObjC::new();
 
         let mut dyld = dyld::Dyld::new();
-        dyld.do_initial_linking(&bundle, &bins, &mut mem, &mut objc);
+        dyld.do_initial_linking(
+            &bundle,
+            &bins,
+            &mut mem,
+            &mut objc,
+            options.preserve_dyld_stubs,
+        );
 
         let cpu = cpu::Cpu::new(match options.direct_memory_access {
             true => Some(&mut mem),
             false => None,
         });
 
-        let main_thread_init_routine = Coroutine::new(move |yielder, mut env: Environment| {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                env.with_yielder(yielder, move |env| {
+        // XaView BypassStackOverflow: guest code runs on this coroutine stack.
+        // The 1MB corosensei default is too small for deeply-nested guest -> host
+        // -> JNI calls on Android (ART's CheckJNI aborts with a pending
+        // StackOverflowError -> SIGABRT). Give it the same 16MB as SDLThread.
+        let main_thread_init_stack = DefaultStack::new(16 * 1024 * 1024)
+            .expect("failed to allocate main guest coroutine stack");
+        let main_thread_init_routine =
+            Coroutine::with_stack(main_thread_init_stack, move |yielder, env: Environment| {
+                run_guest_coroutine(yielder, env, move |env| {
                     echo!("CPU emulation begins now.");
                     // Some apps use the stack inside the static initializer.
                     // While properly behaving apps should be fine, some app
@@ -720,30 +1130,43 @@ impl Environment {
 
                     env.run_call();
 
-                    panic!("Main function exited unexpectedly!");
-                })
-            }));
+                    let exited_via_pthread = env.threads[0].return_value.is_some();
+                    if exited_via_pthread {
+                        if !env.is_guest_termination_requested() {
+                            libc::pthread::key::cleanup_thread_tsd(env);
+                        }
+                        env.exit_if_last_thread();
+                    } else if entry_point_is_lc_main && !env.is_guest_termination_requested() {
+                        // LC_MAIN enters main directly: dyld normally
+                        // passes its return value to exit(), including
+                        // the registered atexit handlers.
+                        let code = env.cpu.regs()[0] as i32;
+                        crate::libc::stdlib::exit_session(env, code);
+                    }
 
-            if let Err(e) = res {
-                let panic_cell = env.panic_cell.clone();
-                panic_cell.set(Some(env));
-                std::panic::resume_unwind(e);
-            }
-            env
-        });
+                    if env.guest_termination_requested.is_some() {
+                        echo!("Guest requested controlled termination; returning to the host.");
+                    } else if !exited_via_pthread {
+                        panic!("Main function exited unexpectedly!");
+                    }
+                })
+            });
 
         let main_thread = Thread {
             active: true,
             blocked_by: ThreadBlock::NotBlocked,
+            timed_mutex_acquired: false,
             return_value: None,
             guest_context: None,
             host_context: Some(main_thread_init_routine),
-            stack: Some(mem::Mem::MAIN_THREAD_STACK_LOW_END..=0u32.wrapping_sub(1)),
+            stack: Some(mem::Mem::MAIN_THREAD_STACK_LOW_END..=mem::Mem::MAIN_THREAD_STACK_HIGH_END),
             thread_local_framework_state: Default::default(),
+            direct_guest_call: false,
         };
 
         let mut env = Environment {
             startup_time,
+            guest_clock: crate::guest_clock::GuestClock::new(),
             bundle: NullableBox::new(bundle),
             fs: NullableBox::new(fs),
             window,
@@ -766,9 +1189,39 @@ impl Environment {
             yielder: std::ptr::null(),
             remaining_ticks: None,
             panic_cell: Rc::new(Cell::new(None)),
-            udf_bypass_last: None,
-            udf_bypass_count: 0,
+            cpu_error_bypass_last: None,
+            cpu_error_bypass_count: 0,
+            cpu_error_bypass_total: 0,
+            cpu_error_bypass_last_lr: None,
+            cpu_error_bypass_lr_count: 0,
+            cpu_error_bypass_last_pc: None,
+            cpu_error_bypass_pc_count: 0,
+            last_deliberate_trap_bypass: None,
+            cpu_skipped_instruction_sites: HashMap::new(),
+            guest_termination_requested: None,
+            interrupted_main_context: None,
+            missing_unity_player_archive: None,
+            guest_control_flow_redirected: false,
+            host_to_guest_stack_frames: Vec::new(),
+            trainer: crate::trainer::Trainer::new(false),
         };
+
+        env.trainer = crate::trainer::Trainer::new(!env.options.trainer_disabled);
+        env.set_tpidruro_for_current_thread();
+        // Seed the in-game quick menu with what the app was actually launched
+        // with, so its panel starts from the real state rather than defaults.
+        crate::quick_menu::init(
+            env.options.quick_menu,
+            env.options.performance_overlay_enabled,
+            env.options.fps_limit,
+            env.options.memory_limit_mb,
+            !env.options.trainer_disabled,
+        );
+        // The "Bind buttons" overlay loads this app's saved gamepad bindings.
+        crate::button_bind::init(
+            env.options.bind_buttons,
+            Some(launched_bundle_id.as_str()),
+        );
 
         if env.options.dumping_options.any() {
             env.dump_file =
@@ -777,6 +1230,27 @@ impl Environment {
 
         env.set_up_initial_env_vars();
         dyld::Dyld::do_late_linking(&mut env);
+
+        if env.bundle.bundle_identifier() == "com.coffeestainstudios.goatsimulator" {
+            const REPLAYKIT_SINGLETON: &str =
+                "__ZN22UPlatformInterfaceBase32GetReplayKitIntegrationSingletonEv";
+            if let Some(address) = env
+                .bins
+                .iter()
+                .find(|bin| bin.name == "GoatGame")
+                .and_then(|bin| bin.exported_symbols.get(REPLAYKIT_SINGLETON))
+                .copied()
+            {
+                let address = address & !1;
+                env.mem
+                    .bytes_at_mut(mem::MutPtr::<u8>::from_bits(address), 4)
+                    .copy_from_slice(&[0x00, 0x20, 0x70, 0x47]);
+                env.cpu.invalidate_cache_range(address, 4);
+                log!("Goat Simulator: disabled unavailable ReplayKit integration.");
+            } else {
+                log!("Goat Simulator: ReplayKit singleton symbol was not found.");
+            }
+        }
 
         env.cpu.set_cpsr(cpu::Cpu::CPSR_USER_MODE);
 
@@ -820,6 +1294,7 @@ impl Environment {
     }
 
     /// Set up the emulator environment without loading an app binary.
+    /// Headless mode also supports framework and lifecycle regression tests.
     ///
     /// This is a special mode that only exists to support the app picker, which
     /// uses the emulated environment to draw its UI and process input. Filling
@@ -843,24 +1318,47 @@ impl Environment {
 
         let launch_image = None;
 
-        assert!(!options.headless);
-        let window = Some(Box::new(window::Window::new(
-            &format!(
-                "touchHLE {}{}{}",
-                super::branding(),
-                if super::branding().is_empty() {
-                    ""
-                } else {
-                    " "
-                },
-                super::VERSION
-            ),
-            Some(icon),
-            launch_image,
-            &options,
-        )));
+        // On macOS, passing no icon restores the bundle's Dock icon after a
+        // game has replaced it through SDL_SetWindowIcon.
+        #[cfg(target_os = "macos")]
+        let window_icon = {
+            let _ = icon;
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let window_icon = Some(icon);
+        let window = if options.headless {
+            None
+        } else {
+            Some(Box::new(window::Window::new(
+                &format!(
+                    "{} {}{}{}",
+                    super::DISPLAY_NAME,
+                    super::branding(),
+                    if super::branding().is_empty() {
+                        ""
+                    } else {
+                        " "
+                    },
+                    super::VERSION
+                ),
+                window_icon,
+                launch_image,
+                &options,
+                /* is_app_picker: */ true,
+            )?))
+        };
 
         let mut mem = mem::Mem::new();
+        let heap_cap = match options.memory_limit_mb {
+            Some(mb) => mb.saturating_mul(1024 * 1024),
+            None => default_guest_heap_cap(
+                window
+                    .as_ref()
+                    .map_or(DeviceFamily::iPhone3GS, |window| window.device_family()),
+            ),
+        };
+        mem.set_memory_limit(Some(heap_cap));
 
         let bins = Vec::new();
 
@@ -878,15 +1376,18 @@ impl Environment {
         let main_thread = Thread {
             active: true,
             blocked_by: ThreadBlock::NotBlocked,
+            timed_mutex_acquired: false,
             return_value: None,
             guest_context: None,
             host_context: None,
-            stack: Some(mem::Mem::MAIN_THREAD_STACK_LOW_END..=0u32.wrapping_sub(1)),
+            stack: Some(mem::Mem::MAIN_THREAD_STACK_LOW_END..=mem::Mem::MAIN_THREAD_STACK_HIGH_END),
             thread_local_framework_state: Default::default(),
+            direct_guest_call: false,
         };
 
         let mut env = Environment {
             startup_time,
+            guest_clock: crate::guest_clock::GuestClock::new(),
             bundle: NullableBox::new(bundle),
             fs: NullableBox::new(fs),
             window,
@@ -909,8 +1410,21 @@ impl Environment {
             yielder: std::ptr::null(),
             remaining_ticks: None,
             panic_cell: Rc::new(Cell::new(None)),
-            udf_bypass_last: None,
-            udf_bypass_count: 0,
+            cpu_error_bypass_last: None,
+            cpu_error_bypass_count: 0,
+            cpu_error_bypass_total: 0,
+            cpu_error_bypass_last_lr: None,
+            cpu_error_bypass_lr_count: 0,
+            cpu_error_bypass_last_pc: None,
+            cpu_error_bypass_pc_count: 0,
+            last_deliberate_trap_bypass: None,
+            cpu_skipped_instruction_sites: HashMap::new(),
+            guest_termination_requested: None,
+            interrupted_main_context: None,
+            missing_unity_player_archive: None,
+            guest_control_flow_redirected: false,
+            host_to_guest_stack_frames: Vec::new(),
+            trainer: crate::trainer::Trainer::new(false),
         };
 
         env.set_up_initial_env_vars();
@@ -926,6 +1440,13 @@ impl Environment {
         }
 
         env.cpu.set_cpsr(cpu::Cpu::CPSR_USER_MODE);
+
+        // The quick menu and the "Bind buttons" overlay belong to games, not
+        // to the picker's own screen.
+        if !env.options.headless {
+            crate::quick_menu::disable();
+            crate::button_bind::disable();
+        }
 
         // GDB server setup would be done here, but there's no need for it.
 
@@ -948,6 +1469,7 @@ impl Environment {
     unsafe fn new_fake() -> Self {
         Self {
             startup_time: Instant::now(),
+            guest_clock: crate::guest_clock::GuestClock::new(),
             bundle: NullableBox::null(),
             fs: NullableBox::null(),
             window: None,
@@ -970,8 +1492,21 @@ impl Environment {
             yielder: std::ptr::null(),
             remaining_ticks: None,
             panic_cell: Rc::new(Cell::new(None)),
-            udf_bypass_last: None,
-            udf_bypass_count: 0,
+            cpu_error_bypass_last: None,
+            cpu_error_bypass_count: 0,
+            cpu_error_bypass_total: 0,
+            cpu_error_bypass_last_lr: None,
+            cpu_error_bypass_lr_count: 0,
+            cpu_error_bypass_last_pc: None,
+            cpu_error_bypass_pc_count: 0,
+            last_deliberate_trap_bypass: None,
+            cpu_skipped_instruction_sites: HashMap::new(),
+            guest_termination_requested: None,
+            interrupted_main_context: None,
+            missing_unity_player_archive: None,
+            guest_control_flow_redirected: false,
+            host_to_guest_stack_frames: Vec::new(),
+            trainer: crate::trainer::Trainer::new(false),
         }
     }
 
@@ -1023,7 +1558,7 @@ impl Environment {
     /// headless mode.
     pub fn window(&self) -> &window::Window {
         self.window.as_ref().expect(
-            "Tried to do something that needs a window, but touchHLE is running in headless mode!",
+            "Tried to do something that needs a window, but HyperHLE is running in headless mode!",
         )
     }
 
@@ -1031,7 +1566,7 @@ impl Environment {
     /// in headless mode.
     pub fn window_mut(&mut self) -> &mut window::Window {
         self.window.as_mut().expect(
-            "Tried to do something that needs a window, but touchHLE is running in headless mode!",
+            "Tried to do something that needs a window, but HyperHLE is running in headless mode!",
         )
     }
 
@@ -1049,6 +1584,67 @@ impl Environment {
             fp = self.mem.read(fp.cast());
         }
         frames
+    }
+
+    /// DIAG (TOUCHHLE_STALL_DIAG): detect a guest hang — frames stopped being
+    /// presented while the guest keeps executing — and periodically dump every
+    /// active thread's stack so the spinning function can be located.
+    fn stall_diag(&self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_DUMP_MS: AtomicU64 = AtomicU64::new(0);
+        static FIRST_SEEN_MS: AtomicU64 = AtomicU64::new(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        // Record when the run loop first started polling us (proxy for guest
+        // start), so we can also catch a guest that hangs BEFORE presenting its
+        // very first frame.
+        let _ = FIRST_SEEN_MS.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+        let since_present = match crate::gles::present::ms_since_last_present() {
+            // A compositor can repeatedly swap an unchanged splash or gray
+            // layer while the game's startup callback is stuck. Capture all
+            // thread states independently of swaps when explicitly requested.
+            _ if crate::env_flag_cached!("TOUCHHLE_TRACE_GUEST_THREADS") => {
+                now.saturating_sub(FIRST_SEEN_MS.load(Ordering::Relaxed))
+            }
+            // A frame has been presented: stall = >3s since the last one.
+            Some(ms) if ms >= 3000 => ms,
+            Some(_) => return,
+            // No frame ever presented: stall = >6s since guest start.
+            None => {
+                let since_start = now.saturating_sub(FIRST_SEEN_MS.load(Ordering::Relaxed));
+                if since_start < 6000 {
+                    return;
+                }
+                since_start
+            }
+        };
+        // Throttle dumps to once every ~2s.
+        if now.saturating_sub(LAST_DUMP_MS.load(Ordering::Relaxed)) < 2000 {
+            return;
+        }
+        LAST_DUMP_MS.store(now, Ordering::Relaxed);
+        let regs = *self.cpu.regs();
+        echo_no_panic!(
+            "STALL-DIAG no frame presented for {} ms; current thread #{} PC={:#x} LR={:#x} FP={:#x} SP={:#x}",
+            since_present,
+            self.current_thread,
+            regs[cpu::Cpu::PC],
+            regs[cpu::Cpu::LR],
+            regs[abi::FRAME_POINTER],
+            regs[cpu::Cpu::SP],
+        );
+        for (tid, thread) in self.threads.iter().enumerate() {
+            if thread.active {
+                echo_no_panic!(
+                    "STALL-DIAG thread #{} blocked_by={:?}",
+                    tid,
+                    thread.blocked_by
+                );
+            }
+        }
+        self.stack_trace_all();
     }
 
     fn dump_all_regs(&self) {
@@ -1139,15 +1735,30 @@ impl Environment {
         } else {
             echo_no_panic!(" 1. {:#x} (LR)", lr);
         }
+        // A corrupted guest frame chain used to make diagnostics loop forever
+        // before a recovery path could reject it. Keep stack traces
+        // best-effort: only read complete, aligned records inside the current
+        // thread's stack; require older frames to be higher on ARM's
+        // descending stack; and bound the walk even if guest memory cycles.
+        const MAX_STACK_TRACE_FRAMES: usize = 64;
         let mut i = 2;
-        let mut fp: mem::ConstPtr<u8> = mem::Ptr::from_bits(regs[abi::FRAME_POINTER]);
-        loop {
-            if !stack_range.contains(&fp.to_bits()) {
-                echo_no_panic!("Next FP ({:?}) is outside the stack.", fp);
+        let mut fp = regs[abi::FRAME_POINTER];
+        for _ in 0..MAX_STACK_TRACE_FRAMES {
+            if fp == 0 || !fp.is_multiple_of(4) {
+                echo_no_panic!("Next FP ({:#x}) is null or unaligned.", fp);
                 break;
             }
-            lr = self.mem.read((fp + 4).cast());
-            fp = self.mem.read(fp.cast());
+            let Some(saved_lr_addr) = fp.checked_add(4) else {
+                echo_no_panic!("Next FP ({:#x}) overflows its frame record.", fp);
+                break;
+            };
+            if !stack_range.contains(&fp) || !stack_range.contains(&saved_lr_addr) {
+                echo_no_panic!("Next FP ({:#x}) is outside the stack.", fp);
+                break;
+            }
+
+            lr = self.mem.read(mem::ConstPtr::<u32>::from_bits(saved_lr_addr));
+            let previous_fp: u32 = self.mem.read(mem::ConstPtr::<u32>::from_bits(fp));
             if lr == return_to_host_routine_addr {
                 echo_no_panic!("{:2}. [host function]", i);
             } else if lr == thread_exit_routine_addr {
@@ -1156,6 +1767,19 @@ impl Environment {
             } else {
                 echo_no_panic!("{:2}. {:#x}", i, lr);
             }
+
+            if previous_fp == 0 {
+                echo_no_panic!("Next FP is null.");
+                break;
+            }
+            if previous_fp <= fp || !previous_fp.is_multiple_of(4) {
+                echo_no_panic!(
+                    "Next FP ({:#x}) does not advance toward an older frame.",
+                    previous_fp
+                );
+                break;
+            }
+            fp = previous_fp;
             i += 1;
         }
     }
@@ -1173,9 +1797,15 @@ impl Environment {
         let stack_high_addr = stack_alloc.to_bits() + stack_size;
         assert!(stack_high_addr.is_multiple_of(4));
 
-        let thread_routine = Coroutine::new(move |yielder, mut env: Environment| {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                env.with_yielder(yielder, move |env| {
+        let thread_stack =
+            DefaultStack::new(16 * 1024 * 1024).expect("failed to allocate guest coroutine stack");
+        let thread_routine =
+            Coroutine::with_stack(thread_stack, move |yielder, env: Environment| {
+                log_dbg!(
+                    "HyperHLE: guest worker thread now running (start_routine={:#x})",
+                    start_routine.addr_with_thumb_bit()
+                );
+                run_guest_coroutine(yielder, env, move |env| {
                     let regs = env.cpu.regs_mut();
                     regs[cpu::Cpu::LR] = env.dyld.thread_exit_routine().addr_with_thumb_bit();
                     regs[cpu::Cpu::SP] = stack_high_addr;
@@ -1187,27 +1817,26 @@ impl Environment {
                     );
                     let return_value: mem::MutVoidPtr =
                         start_routine.call_from_host(env, (user_data,));
+                    if !env.is_guest_termination_requested() {
+                        libc::pthread::key::cleanup_thread_tsd(env);
+                    }
                     let curr_thread = &mut env.threads[env.current_thread];
                     curr_thread.return_value = Some(return_value);
-                    curr_thread.active = false;
-                });
-            }));
-            if let Err(e) = res {
-                let panic_cell = env.panic_cell.clone();
-                panic_cell.set(Some(env));
-                std::panic::resume_unwind(e);
-            }
-            env
-        });
+                    env.exit_if_last_thread();
+                    env.threads[env.current_thread].active = false;
+                })
+            });
 
         self.threads.push(Thread {
             active: true,
             blocked_by: ThreadBlock::NotBlocked,
+            timed_mutex_acquired: false,
             return_value: None,
             guest_context: Some(Box::new(cpu::CpuContext::new())),
             host_context: Some(thread_routine),
             stack: Some(stack_alloc.to_bits()..=(stack_high_addr - 1)),
             thread_local_framework_state: Default::default(),
+            direct_guest_call: false,
         });
 
         let new_thread_id = self.threads.len() - 1;
@@ -1227,6 +1856,7 @@ impl Environment {
     /// they return back to the main run loop ([Environment::run]) should set
     /// `tail_call`.
     pub fn sleep(&mut self, duration: Duration) {
+        let _profile = crate::runtime_profile::scope(self.current_thread, "host.sleep");
         log_dbg!(
             "Thread {} is going to sleep for {:?}.",
             self.current_thread,
@@ -1234,6 +1864,13 @@ impl Environment {
         );
         let until = Instant::now().checked_add(duration).unwrap();
         self.yield_thread(ThreadBlock::Sleeping(until));
+    }
+
+    /// Guest-requested sleep. Keep its deadline in game time so changing
+    /// speed also affects waits already in progress. Host pacing uses sleep().
+    pub fn sleep_guest(&mut self, duration: Duration) {
+        let until = self.guest_clock.now().checked_add(duration).unwrap();
+        self.yield_thread(ThreadBlock::GuestSleeping(until));
     }
 
     #[allow(dead_code)]
@@ -1311,59 +1948,42 @@ impl Environment {
     /// execution of the current host thread (if the semaphore is
     /// currently at 0).
     pub fn sem_decrement(&mut self, sem: MutPtr<sem_t>, wait_on_lock: bool) -> bool {
-        let host_sem_rc: &mut _ = self
-            .libc_state
-            .semaphore
-            .open_semaphores
-            .get_mut(&sem)
-            .unwrap();
-        let mut host_sem = (*host_sem_rc).borrow_mut();
-
-        if host_sem.value > 0 {
-            log_dbg!(
-                "sem_decrement: semaphore {:?} is now {}",
-                sem,
-                host_sem.value
-            );
-            host_sem.value -= 1;
-            return true;
+        if wait_on_lock {
+            return self.wait_semaphore(sem, None, None) == libc::semaphore::WaitResult::Acquired;
         }
-
-        if !wait_on_lock {
-            log_dbg!(
-                "sem_decrement: semaphore {:?} attempted decrement without waiting, failed",
-                sem,
-            );
+        let Some(host_sem) = self.libc_state.semaphore.open_semaphores.get(&sem) else {
+            return false;
+        };
+        let mut host_sem = host_sem.borrow_mut();
+        if host_sem.value <= 0 {
             return false;
         }
-        log_dbg!(
-            "Thread {} is blocking on semaphore {:?}",
-            self.current_thread,
-            sem
-        );
-        host_sem.waiting.insert(self.current_thread);
-        std::mem::drop(host_sem);
-        // The scheduler will decrement the semaphore value when it unblocks.
-        self.yield_thread(ThreadBlock::Semaphore(sem));
+        host_sem.value -= 1;
         true
     }
 
     /// Unlock a semaphore (increments value of a semaphore).
-    pub fn sem_increment(&mut self, sem: MutPtr<sem_t>) {
-        let host_sem_rc: &mut _ = self
-            .libc_state
-            .semaphore
-            .open_semaphores
-            .get_mut(&sem)
-            .unwrap();
-        let mut host_sem = (*host_sem_rc).borrow_mut();
-
-        host_sem.value += 1;
-        log_dbg!(
-            "sem_increment: semaphore {:?} is now {}",
-            sem,
-            host_sem.value
-        );
+    ///
+    /// Returns `true` if the semaphore was known and incremented, `false` if
+    /// the pointer does not refer to a semaphore this environment is tracking.
+    /// A guest may legitimately hit the latter case by calling `sem_post` on an
+    /// uninitialised or already-destroyed semaphore; POSIX/Apple document this
+    /// as an `EINVAL` failure of `sem_post`, not a reason to abort the whole
+    /// process, so callers translate the `false` return into that errno instead
+    /// of panicking.
+    pub fn sem_increment(&mut self, sem: MutPtr<sem_t>) -> bool {
+        let Some(host_sem_rc) = self.libc_state.semaphore.open_semaphores.get_mut(&sem) else {
+            log!(
+                "Warning: sem_increment called on unknown semaphore {:?}; \
+                 ignoring (guest likely posted an uninitialised or destroyed semaphore).",
+                sem
+            );
+            return false;
+        };
+        host_sem_rc
+            .borrow_mut()
+            .signal(&self.guest_clock, libc::semaphore::Signal::One);
+        true
     }
 
     /// Blocks the current thread until the thread given finishes, writing its
@@ -1425,16 +2045,25 @@ impl Environment {
                     std::panic::resume_unwind(e);
                 }
             };
-            self.window
-                .as_mut()
-                .unwrap()
-                .poll_for_events(self.options.as_ref());
+            // As with the main app run loop, poll for events with SDL treating
+            // the current stack as the main stack; without this, event polling
+            // would be skipped for the rest of the picker session as soon as
+            // anything calls on_parent_stack_in_coroutine().
+            {
+                let window = self.window.as_mut().unwrap();
+                window.on_main_stack = true;
+                window.poll_for_events(self.options.as_ref());
+            }
             assert!(self.threads.len() == 1);
             match self.threads[0].blocked_by {
                 ThreadBlock::NotBlocked => {}
                 ThreadBlock::Sleeping(until) => {
                     let duration = until.duration_since(Instant::now());
                     std::thread::sleep(duration);
+                }
+                ThreadBlock::GuestSleeping(until) => {
+                    let due = self.guest_clock.host_deadline(until);
+                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
                 }
                 ref other => {
                     log!(
@@ -1449,7 +2078,68 @@ impl Environment {
 
     /// Run the emulator. This is the main loop and won't return until app exit.
     /// Only `main.rs` should call this.
-    pub fn run(mut self) {
+    /// Applies the batch of changes the quick menu collected while its panel
+    /// was open.
+    ///
+    /// Everything lands here at once, on purpose: FPS and RAM limits,
+    /// performance display and trainer should not change while the panel is
+    /// still being edited.
+    fn apply_quick_menu(&mut self, applied: &crate::quick_menu::Applied) {
+        self.options.performance_overlay_enabled = applied.perf_display;
+        self.options.fps_limit = applied.fps_limit;
+        self.options.memory_limit_mb = applied.memory_limit_mb;
+        if let Some(window) = self.window.as_mut() {
+            window.set_show_fps_counter(applied.perf_display);
+        }
+        let cap = match applied.memory_limit_mb {
+            Some(mb) => mb.saturating_mul(1024 * 1024),
+            None => default_guest_heap_cap(
+                self.window
+                    .as_ref()
+                    .map_or(DeviceFamily::iPhone3GS, |window| window.device_family()),
+            ),
+        };
+        self.mem.set_memory_limit(Some(cap));
+        self.trainer.set_enabled(applied.trainer);
+        log!(
+            "Quick menu applied: performance display {}, FPS limit {}, RAM limit {} MiB, trainer {}.",
+            if applied.perf_display { "on" } else { "off" },
+            applied
+                .fps_limit
+                .map_or_else(|| "off".to_string(), |fps| format!("{fps:.0}")),
+            cap / (1024 * 1024),
+            if applied.trainer { "on" } else { "off" }
+        );
+    }
+
+    /// Deliver a user-requested shutdown on the guest main thread. Its
+    /// interrupted call stays parked while callbacks can wait for worker
+    /// threads (for example, to finish saving a world).
+    fn begin_return_to_picker(&mut self, current_context: &mut HostContext) -> bool {
+        if self.interrupted_main_context.is_some() {
+            return true;
+        }
+        if !self.threads[0].active {
+            return false;
+        }
+        let stack = DefaultStack::new(16 * 1024 * 1024)
+            .expect("failed to allocate UIKit shutdown coroutine stack");
+        let shutdown = Coroutine::with_stack(stack, |yielder, env: Environment| {
+            run_guest_coroutine(yielder, env, |env| {
+                crate::frameworks::uikit::ui_application::prepare_for_termination(env);
+                env.request_guest_termination(GuestTermination::ReturnToPicker);
+            })
+        });
+        let mut interrupted = Some(std::mem::replace(current_context, shutdown));
+        if self.current_thread != 0 {
+            self.switch_thread(&mut interrupted, 0);
+        }
+        self.interrupted_main_context = interrupted;
+        self.threads[0].blocked_by = ThreadBlock::NotBlocked;
+        true
+    }
+
+    pub(crate) fn run(mut self) -> Option<GuestTermination> {
         let mut curr_host_context = self.threads[0].host_context.take().unwrap();
         let panic_cell = self.panic_cell.clone();
         let mut stepping = false;
@@ -1460,17 +2150,96 @@ impl Environment {
                 let thread = &mut self.threads[self.current_thread];
                 assert!(thread.host_context.is_none());
                 thread.host_context = Some(curr_host_context);
-                return;
+                return None;
+            }
+
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if !self.is_app_picker
+                && self.interrupted_main_context.is_none()
+                && self
+                    .window
+                    .as_ref()
+                    .is_some_and(|window| window.close_requested())
+            {
+                echo!("Game window closed; saving app state before returning to the app picker.");
+                if !self.begin_return_to_picker(&mut curr_host_context) {
+                    self.threads[self.current_thread].host_context = Some(curr_host_context);
+                    return Some(GuestTermination::ReturnToPicker);
+                }
             }
 
             if stepping {
                 self.remaining_ticks = None;
             } else {
-                // 100,000 ticks is an arbitrary number. It needs to be
+                // 1,000,000 ticks is an arbitrary number. It needs to be
                 // reasonably large so we aren't jumping in and out of dynarmic
                 // or trying to poll for events too often. At the same time,
                 // very large values are bad for responsiveness.
-                self.remaining_ticks = Some(100_000);
+                //
+                // PERF: raised from 100,000 to 1,000,000: the per-batch costs
+                // (leaving/re-entering the JIT, coroutine switch, scheduler
+                // pass and one event-poll attempt) are amortised 10x better.
+                // This is responsiveness-safe because:
+                // - OS event polling has its own throttle in
+                //   Window::poll_for_events (roughly 120 Hz), independent of
+                //   batch size;
+                // - sleeping guest threads use absolute host deadlines, so the
+                //   scheduler still wakes them on time between batches;
+                // - in practice most batches end early anyway, when the guest
+                //   calls a host framework function (which happens many times
+                //   per frame: present, timers, audio, input, etc.), so the
+                //   larger cap mostly helps busy guest spin-loops, which is
+                //   exactly where the per-batch overhead used to matter.
+                //
+                // FRAME PACING: a thread still has to finish its current batch
+                // before the scheduler gets to wake any *sleeping* thread
+                // whose deadline arrived in the meantime, so with the large
+                // batch a pacing/timer/audio wake-up could land up to one
+                // batch (~a few ms at ~1M ticks) late. To keep
+                // millisecond-accurate deadlines (frame pacing, run-loop
+                // timers, audio callbacks) precise while retaining the
+                // overhead win in long busy stretches, fall back to the
+                // smaller batch whenever any thread has an imminent wake-up.
+                let scan_now = Instant::now();
+                let scan_deadline = scan_now + Duration::from_millis(10);
+                let imminent_wakeup = self.threads.iter().any(|thread| {
+                    let deadline = match thread.blocked_by {
+                        ThreadBlock::Sleeping(due) => Some(due),
+                        ThreadBlock::GuestSleeping(due) | ThreadBlock::TimedMutex(_, due) => Some(self.guest_clock.host_deadline_at(due, scan_now)),
+                        ThreadBlock::Semaphore(ref waiter) => waiter.deadline.map(|due| self.guest_clock.host_deadline_at(due, scan_now)),
+                        _ => None,
+                    };
+                    deadline.is_some_and(|due| due < scan_deadline)
+                });
+                self.remaining_ticks = Some(if imminent_wakeup {
+                    100_000
+                } else {
+                    1_000_000
+                });
+            }
+            // Game trainer (Cheat Engine-style memory search/patch + on-screen
+            // UI). Disabled by default; skip it unless `--trainer` is enabled.
+            if self.trainer.enabled {
+                self.trainer.tick(
+                    &mut self.mem,
+                    Some(self.bundle.bundle_identifier()),
+                    &self.objc,
+                );
+            }
+            // Edits the quick menu collected while its panel was open, applied
+            // as one batch now that it has closed.
+            if let Some(applied) = crate::quick_menu::take_applied() {
+                self.apply_quick_menu(&applied);
+            }
+            if crate::quick_menu::take_exit_request() {
+                if !self.begin_return_to_picker(&mut curr_host_context) {
+                    self.threads[self.current_thread].host_context = Some(curr_host_context);
+                    return Some(GuestTermination::ReturnToPicker);
+                }
+            }
+            if let Some(speed) = crate::trainer_ui::take_speed_request() {
+                self.guest_clock.set_speed(speed);
+                crate::trainer_ui::publish_status(format!("GAME SPEED {}", speed.label()));
             }
             let mut kill_current_thread = false;
             if let Some(w) = self.window.as_mut() {
@@ -1529,16 +2298,44 @@ impl Environment {
                     std::process::exit(-1)
                 };
                 self = env;
+                self.threads[self.current_thread].active = false;
+                let finished_thread = self.current_thread;
+                libc::pthread::key::release_thread_tsd(&mut self, finished_thread);
                 let stack = self.threads[self.current_thread].stack.take().unwrap();
                 let stack: mem::MutVoidPtr = mem::Ptr::from_bits(*stack.start());
                 log_dbg!("Freeing thread {} stack {:?}", self.current_thread, stack);
-                self.mem.free(stack);
+                // The main stack is a fixed mapping, not a heap allocation.
+                if self.current_thread != 0 {
+                    self.mem.free(stack);
+                }
                 None
             } else {
                 Some(curr_host_context)
             };
             if let Some(w) = self.window.as_mut() {
                 w.on_main_stack = true;
+            }
+
+            // DIAG (TOUCHHLE_STALL_DIAG=1): if the guest keeps running but stops
+            // presenting frames, it is hung/spinning. Periodically dump the
+            // stack of every active thread so the spinning function can be
+            // identified. Env-gated so it costs nothing in normal runs.
+            if crate::env_flag_cached!("TOUCHHLE_STALL_DIAG") {
+                self.stall_diag();
+            }
+
+            if kill_current_thread && self.guest_termination_requested.is_some() {
+                echo!("Guest session ended through the controlled return-to-host path.");
+                return self.guest_termination_requested;
+            }
+            if self.guest_termination_requested.is_some() {
+                // A host callback may have yielded before its linked-function
+                // dispatch reached the return-to-host check. Put this live
+                // context back so `Environment::drop` can unwind it safely,
+                // then stop before the scheduler resumes another guest thread.
+                self.threads[self.current_thread].host_context = old_context.take();
+                echo!("Guest session ended while returning from a host callback.");
+                return self.guest_termination_requested;
             }
 
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1650,6 +2447,160 @@ impl Environment {
         }
     }
 
+    /// Record explicit thread exit separately from returning from main.
+    pub(crate) fn note_pthread_exit(&mut self, retval: mem::MutVoidPtr) {
+        self.threads[self.current_thread].return_value = Some(retval);
+    }
+
+    /// The last thread ends the process as exit(0), while its coroutine can
+    /// still execute guest atexit handlers. Other threads must remain alive
+    /// when only the main thread calls pthread_exit.
+    fn exit_if_last_thread(&mut self) {
+        if !self.is_guest_termination_requested()
+            && !self
+                .threads
+                .iter()
+                .enumerate()
+                .any(|(id, thread)| id != self.current_thread && thread.active)
+        {
+            crate::libc::stdlib::exit_session(self, 0);
+        }
+    }
+
+    /// Request that active guest execution returns through its host boundary.
+    ///
+    /// Linked libc functions use this for process termination. The request is
+    /// observed by the CPU loop after the host function
+    /// returns, so no guest instruction after a `noreturn` call is executed.
+    pub(crate) fn request_guest_termination(&mut self, termination: GuestTermination) {
+        self.guest_termination_requested = Some(termination);
+    }
+
+    /// Whether a linked guest termination function has requested session end.
+    pub(crate) fn is_guest_termination_requested(&self) -> bool {
+        self.guest_termination_requested.is_some()
+    }
+
+    /// Whether the current thread is still inside the call chain in which a
+    /// deliberate guest trap (`udf`/`trap`/`bkpt`) was bypassed.
+    pub(crate) fn guest_trap_bypass_still_on_stack(&mut self) -> bool {
+        let Some((thread, trap_sp)) = self.last_deliberate_trap_bypass else {
+            return false;
+        };
+        if thread != self.current_thread {
+            return false;
+        }
+        if self.cpu.regs()[cpu::Cpu::SP] > trap_sp {
+            self.last_deliberate_trap_bypass = None;
+            return false;
+        }
+        true
+    }
+
+    /// Remember that Unity's mandatory serialized player archive is unavailable.
+    ///
+    /// This records both a missing VFS node and an unreadable/empty archive
+    /// entry. When the build has no other player data, the archive is not
+    /// optional: once Unity has reported this failure it calls `exit(1)` after
+    /// partially initializing global state. Treating that exit as a
+    /// recoverable DRM-style exit leads to use-after-null and bogus
+    /// multi-gigabyte allocations, as the engine's cleanup path was not
+    /// designed to return to the app.
+    ///
+    /// Builds that ship their player data as loose files (`globalgamemanagers`
+    /// or, before Unity 5.4, `mainData`) have no archive at all; Unity logs
+    /// that it is "using local filesystem" and carries on, so nothing is
+    /// recorded for those.
+    pub(crate) fn note_missing_unity_player_archive(&mut self, path: &str) {
+        let Some((data_dir, file)) = path.rsplit_once('/') else {
+            return;
+        };
+        let is_player_archive = file.eq_ignore_ascii_case("data.unity3d")
+            && data_dir
+                .rsplit('/')
+                .next()
+                .is_some_and(|component| component.eq_ignore_ascii_case("Data"));
+        if !is_player_archive || self.missing_unity_player_archive.is_some() {
+            return;
+        }
+        let has_loose_player_data = ["globalgamemanagers", "mainData"].iter().any(|name| {
+            crate::libc::posix_io::resolve_existing_guest_path(self, &format!("{data_dir}/{name}"))
+                .is_some()
+        });
+        if has_loose_player_data {
+            return;
+        }
+
+        self.missing_unity_player_archive = Some(path.to_owned());
+        log!(
+            "Required Unity player archive {:?} is unavailable from the mounted \
+             bundle.",
+            path
+        );
+    }
+
+    /// The unavailable Unity player archive, if a resource probe found one.
+    pub(crate) fn missing_unity_player_archive(&self) -> Option<&str> {
+        self.missing_unity_player_archive.as_deref()
+    }
+
+    /// Preserve a deliberate guest-PC redirect across linked-stub dispatch.
+    pub(crate) fn note_guest_control_flow_redirect(&mut self) {
+        self.guest_control_flow_redirected = true;
+    }
+
+    /// Whether the active linked host function redirected guest control flow.
+    pub(crate) fn is_guest_control_flow_redirected(&self) -> bool {
+        self.guest_control_flow_redirected
+    }
+
+    pub(crate) fn is_direct_guest_call(&self) -> bool {
+        self.threads
+            .get(self.current_thread)
+            .is_some_and(|thread| thread.direct_guest_call)
+    }
+
+    pub(crate) fn replace_direct_guest_call(&mut self, direct: bool) -> bool {
+        self.threads
+            .get_mut(self.current_thread)
+            .map_or(false, |thread| {
+                std::mem::replace(&mut thread.direct_guest_call, direct)
+            })
+    }
+
+    /// Mark a synthetic frame installed for a host-to-guest call.
+    pub(crate) fn push_host_to_guest_stack_frame(
+        &mut self,
+        frame_pointer: u32,
+    ) -> (ThreadId, u32) {
+        let frame = (self.current_thread, frame_pointer);
+        self.host_to_guest_stack_frames.push(frame);
+        frame
+    }
+
+    /// Remove a synthetic frame after its host-to-guest call has returned.
+    pub(crate) fn pop_host_to_guest_stack_frame(&mut self, frame: (ThreadId, u32)) {
+        if let Some(index) = self
+            .host_to_guest_stack_frames
+            .iter()
+            .rposition(|&candidate| candidate == frame)
+        {
+            self.host_to_guest_stack_frames.remove(index);
+        } else {
+            log_no_panic!(
+                "Warning: synthetic host-to-guest frame {:?} was not tracked.",
+                frame
+            );
+        }
+    }
+
+    /// Whether the current frame is a synthetic host-to-guest call boundary.
+    pub(crate) fn is_host_to_guest_stack_frame(&self, frame_pointer: u32) -> bool {
+        self.host_to_guest_stack_frames
+            .iter()
+            .any(|&(thread, fp)| thread == self.current_thread && fp == frame_pointer)
+    }
+
     /// Run the emulator until the app returns control to the host. This is for
     /// host-to-guest function calls (see [abi::CallFromHost::call_from_host]).
     ///
@@ -1683,50 +2634,584 @@ impl Environment {
         self.threads[self.current_thread].host_context = old_context.take();
         *old_context = Some(new_host_ctx);
         self.current_thread = new_thread;
+        crate::runtime_profile::switch_thread(new_thread);
+        self.set_tpidruro_for_current_thread();
+    }
+
+    /// Point the CPU's TPIDRURO register at the current thread's guest
+    /// thread-specific data array. See [libc::pthread::key].
+    fn set_tpidruro_for_current_thread(&mut self) {
+        let array = libc::pthread::key::tsd_array_for_thread(self, self.current_thread);
+        self.cpu.set_tpidruro(array.to_bits());
+    }
+
+    fn is_recoverable_guest_cpu_error(error: &cpu::CpuError) -> bool {
+        matches!(
+            error,
+            cpu::CpuError::UndefinedInstruction | cpu::CpuError::Breakpoint
+        )
+    }
+
+    /// Dump 8 words of guest code at `addr` as little-endian hex, for crash
+    /// diagnostics. Unmapped words read as `????????`.
+    fn guest_code_words(&self, addr: u32) -> String {
+        let mut out = String::new();
+        for word in 0..8u32 {
+            let at = addr.wrapping_add(word * 4);
+            match self.read_guest_u16_fallible(at) {
+                Some(lo) => match self.read_guest_u16_fallible(at.wrapping_add(2)) {
+                    Some(hi) => out.push_str(&format!("{:04x}{:04x} ", lo, hi)),
+                    None => out.push_str("???????? "),
+                },
+                None => out.push_str("???????? "),
+            }
+        }
+        out
+    }
+
+    /// Read a guest halfword without panicking if the address is unmapped.
+    fn read_guest_u16_fallible(&self, addr: u32) -> Option<u16> {
+        let bytes = self
+            .mem
+            .get_bytes_fallible(mem::ConstVoidPtr::from_bits(addr), 2)?;
+        Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+    }
+
+    /// Read a guest word without panicking if the address is unmapped.
+    fn read_guest_u32_fallible(&self, addr: u32) -> Option<u32> {
+        let bytes = self
+            .mem
+            .get_bytes_fallible(mem::ConstVoidPtr::from_bits(addr), 4)?;
+        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    /// Whether `addr` (without Thumb bit) lies inside a machine-code section
+    /// of one of the loaded Mach-O images, or is one of dyld's synthetic
+    /// guest routines. This is used to tell "the app deliberately executed a
+    /// trap" apart from "the PC wandered off into data".
+    fn is_guest_code_address(&self, addr: u32) -> bool {
+        let addr = addr & !1;
+        if addr == 0 {
+            return false;
+        }
+        if addr == self.dyld.return_to_host_routine().addr_without_thumb_bit()
+            || addr == self.dyld.thread_exit_routine().addr_without_thumb_bit()
+        {
+            return true;
+        }
+        self.bins.iter().any(|bin| {
+            bin.sections.iter().any(|section| {
+                let is_code_section = section.type_ == mach_o::SectionType::SymbolStubs
+                    || matches!(
+                        &*section.name,
+                        "__text" | "__textcoal_nt" | "__stub_helper" | "__StaticInit"
+                    );
+                is_code_section
+                    && addr >= section.addr
+                    && addr.wrapping_sub(section.addr) < section.size
+            })
+        })
+    }
+
+    /// Best-effort recovery for a guest that jumped into garbage: scan the
+    /// words at and above SP for one that looks like a return address (it
+    /// points into a code section and is preceded by a direct `bl`/`blx`).
+    /// Returns `(return_addr, caller_sp)` where `caller_sp` is the SP the
+    /// caller will have after the abandoned function's frame is gone.
+    ///
+    /// This is deliberately conservative and only used when branching to LR
+    /// has already been shown not to make progress, because a bogus unwind
+    /// skips whatever the abandoned call was supposed to do.
+    fn validated_stack_return_address(&self, sp: u32) -> Option<(u32, u32)> {
+        const MAX_SCAN_WORDS: u32 = 64;
+        let mut addr = sp;
+        for _ in 0..MAX_SCAN_WORDS {
+            let word = self.read_guest_u32_fallible(addr)?;
+            let candidate = word & !1;
+            if self.is_guest_code_address(candidate)
+                && decode_direct_call_before(
+                    word,
+                    |a| self.read_guest_u16_fallible(a),
+                    |a| self.read_guest_u32_fallible(a),
+                )
+                .is_some()
+            {
+                return Some((word, addr.wrapping_add(4)));
+            }
+            addr = addr.checked_add(4)?;
+        }
+        None
+    }
+
+    /// Decode what kind of instruction raised an UndefinedInstruction or
+    /// Breakpoint at `pc`.
+    fn classify_guest_trap(&self, pc: u32, thumb: bool, instruction_len: u32) -> GuestTrapKind {
+        if !self.is_guest_code_address(pc) {
+            return GuestTrapKind::OutsideCode;
+        }
+
+        if thumb {
+            let Some(hw1) = self.read_guest_u16_fallible(pc) else {
+                return GuestTrapKind::OutsideCode;
+            };
+            if instruction_len == 2 {
+                // UDF #imm8 (clang's `trap`/`__builtin_trap()` is `udf #0xfe`,
+                // GDB's software breakpoint is `udf #1`) and BKPT #imm8.
+                if (hw1 & 0xff00) == 0xde00 || (hw1 & 0xff00) == 0xbe00 {
+                    return GuestTrapKind::DeliberateTrap {
+                        encoding: hw1 as u32,
+                    };
+                }
+                return GuestTrapKind::UndecodableInstruction {
+                    encoding: hw1 as u32,
+                };
+            }
+            let Some(hw2) = self.read_guest_u16_fallible(pc.wrapping_add(2)) else {
+                return GuestTrapKind::OutsideCode;
+            };
+            let encoding = ((hw1 as u32) << 16) | (hw2 as u32);
+            // UDF.W #imm16: 1111 0111 1111 iiii 1010 iiii iiii iiii
+            if (hw1 & 0xfff0) == 0xf7f0 && (hw2 & 0xf000) == 0xa000 {
+                return GuestTrapKind::DeliberateTrap { encoding };
+            }
+            // Is `pc` actually the second halfword of a `bl`/`blx <label>`
+            // starting at `pc - 2`? (Seen in Asphalt 8: 0xfbea at 0x196cc,
+            // which is not a valid long-multiply encoding but is a perfectly
+            // good BL suffix.)
+            if let Some(previous_hw) = self.read_guest_u16_fallible(pc.wrapping_sub(2)) {
+                let is_bl_prefix = (previous_hw & 0xf800) == 0xf000;
+                let is_bl_suffix = (hw1 & 0xd000) == 0xd000;
+                let is_blx_suffix = (hw1 & 0xd001) == 0xc000;
+                if is_bl_prefix && (is_bl_suffix || is_blx_suffix) {
+                    return GuestTrapKind::MisalignedInstruction { encoding };
+                }
+            }
+            // Dynarmic implements essentially all of ARMv7-A (including VFP
+            // and NEON), so an undecodable encoding inside a code section is
+            // much more likely to be data the PC has wandered into than an
+            // instruction it genuinely lacks. Only the latter should be
+            // stepped over; the former has to be escaped from instead.
+            if undecodable::undecodable_site_is_likely_code(pc, true, instruction_len, |addr| {
+                self.read_guest_u16_fallible(addr)
+            }) {
+                GuestTrapKind::UndecodableInstruction { encoding }
+            } else {
+                GuestTrapKind::ExecutionInData { encoding }
+            }
+        } else {
+            let Some(encoding) = self.read_guest_u32_fallible(pc) else {
+                return GuestTrapKind::OutsideCode;
+            };
+            // UDF (any condition): cccc 0111 1111 iiii iiii iiii 1111 iiii.
+            // Clang's ARM `trap` is 0xe7ffdefe, GDB uses 0xe7f001f0.
+            // BKPT: cccc 0001 0010 iiii iiii iiii 0111 iiii.
+            if (encoding & 0x0ff000f0) == 0x07f000f0 || (encoding & 0x0ff000f0) == 0x01200070 {
+                return GuestTrapKind::DeliberateTrap { encoding };
+            }
+            GuestTrapKind::UndecodableInstruction { encoding }
+        }
+    }
+
+    /// Validate the ARM frame record the frame pointer (r7) currently points
+    /// at, without touching CPU state.
+    ///
+    /// Returns `(fp, saved_fp, saved_lr, caller_sp)` if the record is inside
+    /// the current thread's stack, the chain moves toward older frames, and
+    /// the saved return address is plausible guest code (or one of dyld's
+    /// return-to-host/thread-exit sentinels).
+    fn validated_guest_frame_record(&self) -> Option<GuestFrameRecord> {
+        let stack_range = self.threads.get(self.current_thread)?.stack.clone()?;
+        let fp = self.cpu.regs()[abi::FRAME_POINTER];
+        let sp = self.cpu.regs()[cpu::Cpu::SP];
+
+        // The record must be at or above SP: a frame pointer below the stack
+        // pointer is not the live frame (e.g. a stale r7 left behind after a
+        // function that doesn't maintain frame pointers reused the register).
+        if fp < sp {
+            return None;
+        }
+        // The diagnostic frame `call_from_host` builds must not be popped by
+        // us: its saved LR is the interrupted guest LR, not a return address
+        // through the host boundary.
+        if self.is_host_to_guest_stack_frame(fp) {
+            return None;
+        }
+        let caller_sp = libc::cxxabi::frame_record_caller_sp(&stack_range, fp)?;
+        let saved_fp = self.read_guest_u32_fallible(fp)?;
+        let saved_lr = self.read_guest_u32_fallible(fp.wrapping_add(4))?;
+
+        let saved_fp_is_valid = saved_fp == 0
+            || (saved_fp > fp
+                && libc::cxxabi::frame_record_caller_sp(&stack_range, saved_fp).is_some());
+        if !saved_fp_is_valid {
+            return None;
+        }
+        if !self.is_guest_code_address(saved_lr) {
+            return None;
+        }
+        Some(GuestFrameRecord {
+            fp,
+            saved_fp,
+            saved_lr,
+            caller_sp,
+        })
+    }
+
+    /// Decode the call instruction that produced the return address `lr`
+    /// and report whether its branch target is consistent with `lr` being
+    /// the return address *of the function that contains `fault_pc`*.
+    ///
+    /// Returns `Some(false)` when the call site definitely went somewhere
+    /// else — i.e. LR is a stale value left behind by an earlier call that
+    /// already returned, and "returning" to it would land in the middle of
+    /// the function that trapped. Returns `None` when the call was indirect
+    /// (`blx Rm`) or no call instruction precedes `lr`.
+    fn lr_is_consistent_with_fault(&self, lr: u32, fault_pc: u32) -> Option<bool> {
+        let (call_site, target) = decode_direct_call_before(
+            lr,
+            |addr| self.read_guest_u16_fallible(addr),
+            |addr| self.read_guest_u32_fallible(addr),
+        )?;
+        Some(direct_call_is_consistent_with_fault(
+            call_site, target, fault_pc,
+        ))
+    }
+
+    /// If `addr` is inside a symbol stub section, the name of the symbol the
+    /// stub jumps to (i.e. the dynamically linked function being called).
+    fn symbol_stub_name_at(&self, addr: u32) -> Option<&str> {
+        let addr = addr & !1;
+        self.bins.iter().find_map(|bin| {
+            bin.sections.iter().find_map(|section| {
+                if section.type_ != mach_o::SectionType::SymbolStubs
+                    || addr < section.addr
+                    || addr.wrapping_sub(section.addr) >= section.size
+                {
+                    return None;
+                }
+                let info = section.dyld_indirect_symbol_info.as_ref()?;
+                let index = (addr - section.addr) / info.entry_size;
+                info.indirect_undef_symbols
+                    .get(index as usize)?
+                    .as_deref()
+            })
+        })
+    }
+
+    /// Human-readable description of the call that produced the return
+    /// address `lr`, for trap diagnostics: where the call is, where it went,
+    /// and (if the target is a symbol stub) which linked function that is.
+    fn describe_call_site_before(&self, lr: u32) -> String {
+        match decode_direct_call_before(
+            lr,
+            |addr| self.read_guest_u16_fallible(addr),
+            |addr| self.read_guest_u32_fallible(addr),
+        ) {
+            Some((call_site, target)) => match self.symbol_stub_name_at(target) {
+                Some(name) => format!(
+                    "LR comes from a call at {call_site:#x} to {target:#x}, \
+                     which is the symbol stub for {name}"
+                ),
+                None => format!("LR comes from a call at {call_site:#x} to {target:#x}"),
+            },
+            None => "LR does not follow a direct bl/blx <label> (indirect call or not a \
+                     return address)"
+                .to_string(),
+        }
+    }
+
+    /// Hex dump of the guest halfwords around `pc` (Thumb) or words (ARM),
+    /// for trap diagnostics. The faulting location is marked with brackets.
+    fn dump_guest_code_around(&self, pc: u32, thumb: bool) -> String {
+        let mut out = String::new();
+        let start = if thumb {
+            pc.wrapping_sub(16) & !1
+        } else {
+            pc.wrapping_sub(16) & !3
+        };
+        if thumb {
+            for i in 0..16u32 {
+                let addr = start.wrapping_add(i * 2);
+                let text = match self.read_guest_u16_fallible(addr) {
+                    Some(hw) => format!("{hw:04x}"),
+                    None => "????".to_string(),
+                };
+                if addr == pc {
+                    out.push_str(&format!("[{text}] "));
+                } else {
+                    out.push_str(&text);
+                    out.push(' ');
+                }
+            }
+        } else {
+            for i in 0..8u32 {
+                let addr = start.wrapping_add(i * 4);
+                let text = match self.read_guest_u32_fallible(addr) {
+                    Some(word) => format!("{word:08x}"),
+                    None => "????????".to_string(),
+                };
+                if addr == pc {
+                    out.push_str(&format!("[{text}] "));
+                } else {
+                    out.push_str(&text);
+                    out.push(' ');
+                }
+            }
+        }
+        format!("bytes from {start:#x}: {}", out.trim_end())
+    }
+
+    /// Choose how to get the guest past a deliberate trap at `pc` (an
+    /// instruction inside a code section). `lr_bypass_is_not_progressing`
+    /// is set once branching to LR has already been tried several times for
+    /// this exact (PC, LR) pair without getting anywhere. This only inspects
+    /// state; [Self::apply_guest_trap_recovery] performs the change.
+    fn plan_guest_trap_recovery(
+        &self,
+        pc: u32,
+        lr: u32,
+        lr_bypass_is_not_progressing: bool,
+    ) -> GuestTrapRecovery {
+        let frame = self.validated_guest_frame_record();
+
+        // If the trapping function pushed its own `{r7, lr}` record and has
+        // not called anything since, the saved LR equals the live LR. Popping
+        // the record is then exactly a return from the trapping function —
+        // including restoring SP and r7, which a bare branch to LR does not.
+        let current_function_owns_frame = frame.is_some_and(|f| f.saved_lr == lr);
+
+        // LR is stale if it isn't a return address at all, or if the call that
+        // produced it targeted some other function (which has since returned).
+        // Branching to a stale LR re-executes the trapping function from the
+        // middle, which typically leads straight back to the same trap.
+        let lr_is_stale = !self.is_guest_code_address(lr)
+            || self.lr_is_consistent_with_fault(lr, pc) == Some(false);
+
+        if let Some(frame) = frame {
+            if current_function_owns_frame {
+                return GuestTrapRecovery::UnwindFrame {
+                    frame,
+                    reason: "the trapping function owns the frame record",
+                };
+            }
+            if lr_is_stale {
+                return GuestTrapRecovery::UnwindFrame {
+                    frame,
+                    reason: "LR is stale (not this function's return address)",
+                };
+            }
+            if lr_bypass_is_not_progressing {
+                return GuestTrapRecovery::UnwindFrame {
+                    frame,
+                    reason: "branching to LR keeps re-trapping at the same site",
+                };
+            }
+        }
+
+        if (lr & !1) == pc {
+            // Pathological self-loop: LR points right back at the trap we
+            // just hit (e.g. `bl noreturn_function` whose host stub returned,
+            // followed by a trap). Branching to LR would re-enter it.
+            return GuestTrapRecovery::SkipInstruction {
+                reason: "LR re-enters the same instruction",
+            };
+        }
+
+        GuestTrapRecovery::ReturnToLr
+    }
+
+    /// Perform the CPU-state change chosen by [Self::plan_guest_trap_recovery]
+    /// for a trap at `pc` of length `instruction_len`.
+    fn apply_guest_trap_recovery(
+        &mut self,
+        recovery: GuestTrapRecovery,
+        pc: u32,
+        instruction_len: u32,
+    ) {
+        match recovery {
+            GuestTrapRecovery::ReturnToLr => {
+                // Instead of skipping forward through garbage data, pretend
+                // the faulting function returned to its caller.
+                let lr = self.cpu.regs()[cpu::Cpu::LR];
+                self.cpu.branch(GuestFunction::from_addr_with_thumb_bit(lr));
+            }
+            GuestTrapRecovery::UnwindFrame { frame, .. } => {
+                // The resumed function's own return address is in the next
+                // record up the chain. Restore it into LR too (like
+                // `unwind_to_app_frame` does) so a `bx lr`-style epilogue
+                // can't jump back into the frame we just abandoned; if it
+                // can't be validated, thread exit is the safe terminal
+                // continuation.
+                let return_to_host = self.dyld.return_to_host_routine().addr_with_thumb_bit();
+                let thread_exit = self.dyld.thread_exit_routine().addr_with_thumb_bit();
+                let caller_lr = if frame.saved_fp == 0 {
+                    thread_exit
+                } else {
+                    match self.read_guest_u32_fallible(frame.saved_fp.wrapping_add(4)) {
+                        Some(candidate)
+                            if candidate == return_to_host
+                                || candidate == thread_exit
+                                || self.is_guest_code_address(candidate) =>
+                        {
+                            candidate
+                        }
+                        _ => thread_exit,
+                    }
+                };
+                let regs = self.cpu.regs_mut();
+                regs[abi::FRAME_POINTER] = frame.saved_fp;
+                regs[cpu::Cpu::SP] = frame.caller_sp;
+                regs[cpu::Cpu::LR] = caller_lr;
+                regs[0] = 0;
+                self.cpu
+                    .branch(GuestFunction::from_addr_with_thumb_bit(frame.saved_lr));
+            }
+            GuestTrapRecovery::UnwindStack {
+                return_addr,
+                caller_sp,
+                ..
+            } => {
+                // LR and the frame record are both unusable (the jump came
+                // from garbage), so take the return address that the call
+                // left on the stack and resume the caller after its call.
+                // LR is pointed at the thread-exit routine so a `bx lr`
+                // epilogue in that caller cannot jump back into the mess.
+                let thread_exit = self.dyld.thread_exit_routine().addr_with_thumb_bit();
+                let regs = self.cpu.regs_mut();
+                regs[cpu::Cpu::SP] = caller_sp;
+                regs[cpu::Cpu::LR] = thread_exit;
+                regs[abi::FRAME_POINTER] = 0;
+                regs[0] = 0;
+                self.cpu
+                    .branch(GuestFunction::from_addr_with_thumb_bit(return_addr));
+            }
+            GuestTrapRecovery::SkipInstruction { .. } => {
+                // Advance past the faulting instruction so the guest makes
+                // forward progress, and clear the bypass counters since we're
+                // no longer bypassing the same site.
+                self.cpu.regs_mut()[cpu::Cpu::PC] = pc.wrapping_add(instruction_len);
+                self.cpu_error_bypass_last = None;
+                self.cpu_error_bypass_count = 0;
+                self.cpu_error_bypass_last_lr = None;
+                self.cpu_error_bypass_lr_count = 0;
+                self.cpu_error_bypass_last_pc = None;
+                self.cpu_error_bypass_pc_count = 0;
+            }
+        }
     }
 
     #[cold]
-    /// Let the debugger handle a CPU error, or panic if there's no debugger
-    /// connected. Returns [true] if the CPU should step and then resume
-    /// debugging, or [false] if it should resume normal execution.
+    /// Let the debugger handle a CPU error. GUI sessions can recover guest
+    /// traps without one; headless sessions panic after instruction emulation.
     fn debug_cpu_error(&mut self, error: cpu::CpuError) {
-        let instruction_len = if (self.cpu.cpsr() & cpu::Cpu::CPSR_THUMB) != 0 {
-            2
+        let is_thumb = (self.cpu.cpsr() & cpu::Cpu::CPSR_THUMB) != 0;
+        // The instruction length this code historically *assumed*: 2 bytes in
+        // Thumb state, 4 in ARM state. Thumb-2 instructions can be 4 bytes
+        // long though, so this is only a fallback (see below).
+        let assumed_instruction_len: u32 = if is_thumb { 2 } else { 4 };
+
+        let is_undefined_instruction = matches!(error, cpu::CpuError::UndefinedInstruction);
+        let is_recoverable = Self::is_recoverable_guest_cpu_error(&error);
+
+        // After an UndefinedInstruction/Breakpoint, dynarmic leaves PC on the
+        // *next* instruction. The legacy rewind (`next_pc - 2` in Thumb state)
+        // lands in the middle of a 32-bit Thumb-2 encoding; the Android
+        // workarounds below were tuned against that value, so keep it for
+        // them, but use dynarmic's exact fault address for everything else.
+        let next_pc = self.cpu.regs()[cpu::Cpu::PC];
+        let legacy_pc = next_pc.wrapping_sub(assumed_instruction_len);
+        let (fault_pc, instruction_len) = if is_recoverable {
+            let exact_pc = self.cpu.last_exception_pc();
+            match next_pc.wrapping_sub(exact_pc) {
+                len @ (2 | 4) if is_thumb || len == 4 => (exact_pc, len),
+                _ => (legacy_pc, assumed_instruction_len),
+            }
         } else {
-            4
+            (next_pc, assumed_instruction_len)
         };
 
-        if matches!(error, cpu::CpuError::UndefinedInstruction)
-            || matches!(error, cpu::CpuError::Breakpoint)
-        {
+        if is_recoverable {
             // Rewind the PC so that it's at the instruction where the error
             // occurred, rather than the next instruction. This is necessary for
             // GDB to detect its software breakpoints. For some reason this
             // isn't correct for memory errors however.
-            self.cpu.regs_mut()[cpu::Cpu::PC] -= instruction_len;
+            self.cpu.regs_mut()[cpu::Cpu::PC] = fault_pc;
+        }
+
+        // Some NEON instructions are missing from dynarmic and raise an
+        // UndefinedInstruction. Perform them in software and carry on.
+        if is_undefined_instruction && self.is_guest_code_address(fault_pc) {
+            let guest_mem = &self.mem;
+            let read_u16 = |addr: u32| Some(guest_mem.read(mem::ConstPtr::<u16>::from_bits(addr)));
+            if let Some(len) =
+                cpu::asimd_fallback::emulate(fault_pc, is_thumb, read_u16, self.cpu.extregs_mut())
+            {
+                self.cpu.regs_mut()[cpu::Cpu::PC] = fault_pc.wrapping_add(len);
+                return;
+            }
         }
 
         if self.gdb_server.is_none() {
-            // Bypass crashes without implementing stubs for every framework.
-            // Games often trigger UndefinedInstruction (abort/__builtin_trap)
-            // when an API returns nil or an otherwise unexpected value.
-            // Fake a function return to LR to keep execution going.
+            // Bypass guest traps without framework stubs. Games can hit an
+            // UndefinedInstruction (abort/__builtin_trap) or a Breakpoint
+            // (`bkpt`) when an API returns nil or unexpected data. Fake a
+            // function return to LR to keep execution going.
             //
             // However: if we hit the SAME (PC,LR) pair too many times in a row
             // this indicates we are looping forever (LR itself points back
-            // through an infinite chain of UDF instructions). In that case
-            // panic with a clear message instead of wedging the emulator.
-            if matches!(error, cpu::CpuError::UndefinedInstruction) {
-                let pc = self.cpu.regs()[cpu::Cpu::PC];
+            // through an infinite chain of guest traps). In that case, the
+            // recovery logic below skips the faulting instruction.
+            if is_recoverable {
+                // NOTE: `pc` here is the legacy rewind value the Android
+                // workarounds below expect (`next_pc - 2` in Thumb state,
+                // which may be the *second* halfword of a 32-bit Thumb-2
+                // instruction). The generic recovery further down uses the
+                // exact `fault_pc` instead.
+                let pc = legacy_pc;
                 let lr = self.cpu.regs()[cpu::Cpu::LR];
-
-                // Potato Story Android hard fallback:
+                if is_undefined_instruction
+                    && crate::env_flag_cached!("TOUCHHLE_TRACE_UDF_REGS")
+                {
+                    static TRACE_COUNT: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    if pc >= 0x700000
+                        && TRACE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3
+                    {
+                        let regs = self.cpu.regs();
+                        log_no_panic!(
+                            "UDF-REGS pc={:#x} lr={:#x} cpsr={:#x} r0={:#x} r1={:#x} r2={:#x} r3={:#x} r4={:#x} r5={:#x} r6={:#x} r7={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} sp={:#x}",
+                            pc,
+                            lr,
+                            self.cpu.cpsr(),
+                            regs[0],
+                            regs[1],
+                            regs[2],
+                            regs[3],
+                            regs[4],
+                            regs[5],
+                            regs[6],
+                            regs[7],
+                            regs[8],
+                            regs[9],
+                            regs[10],
+                            regs[11],
+                            regs[12],
+                            regs[cpu::Cpu::SP],
+                        );
+                        self.stack_trace_current();
+                    }
+                }
+                // Potato Story Android hard fallback applies only to UDFs:
                 //
                 // The generic decoder did not match on-device, but Android
                 // repeatedly reports UDF at these exact Thumb-2 sites while
-                // desktop runs through them. Force the known constant-load
-                // results and advance PC like the desktop path effectively does.
-                if cfg!(target_os = "android") && (self.cpu.cpsr() & cpu::Cpu::CPSR_THUMB) != 0 {
+                // desktop runs through them. Force the constant-load results
+                // and advance PC like the desktop path effectively does.
+                if is_undefined_instruction
+                    && cfg!(target_os = "android")
+                    && !self.options.headless
+                    && (self.cpu.cpsr() & cpu::Cpu::CPSR_THUMB) != 0
+                {
                     match pc {
                         // 0x9ec2: MOVW r0, #0xa136
                         // 0x9ec6: MOVT r0, #0x0030
@@ -1740,8 +3225,8 @@ impl Environment {
                             );
                             self.cpu.regs_mut()[0] = new_value;
                             self.cpu.regs_mut()[cpu::Cpu::PC] = 0x9eca;
-                            self.udf_bypass_last = None;
-                            self.udf_bypass_count = 0;
+                            self.cpu_error_bypass_last = None;
+                            self.cpu_error_bypass_count = 0;
                             return;
                         }
 
@@ -1752,8 +3237,8 @@ impl Environment {
                             );
                             self.cpu.regs_mut()[1] = 0x0000_a0ea;
                             self.cpu.regs_mut()[cpu::Cpu::PC] = 0xabd2;
-                            self.udf_bypass_last = None;
-                            self.udf_bypass_count = 0;
+                            self.cpu_error_bypass_last = None;
+                            self.cpu_error_bypass_count = 0;
                             return;
                         }
 
@@ -1769,8 +3254,8 @@ impl Environment {
                             );
                             self.cpu.regs_mut()[12] = new_value;
                             self.cpu.regs_mut()[cpu::Cpu::PC] = 0xacd8;
-                            self.udf_bypass_last = None;
-                            self.udf_bypass_count = 0;
+                            self.cpu_error_bypass_last = None;
+                            self.cpu_error_bypass_count = 0;
                             return;
                         }
 
@@ -1782,8 +3267,8 @@ impl Environment {
                                 "Potato Story Android hard fallback: skipping trapped Thumb-2 instruction at 0xadae; PC=0xadb2"
                             );
                             self.cpu.regs_mut()[cpu::Cpu::PC] = 0xadb2;
-                            self.udf_bypass_last = None;
-                            self.udf_bypass_count = 0;
+                            self.cpu_error_bypass_last = None;
+                            self.cpu_error_bypass_count = 0;
                             return;
                         }
 
@@ -1803,7 +3288,10 @@ impl Environment {
                 // The PC we log here has already been rewound by the generic
                 // Thumb path above, which assumes 2-byte Thumb instructions.
                 // Thumb-2 instructions are 4 bytes, so try both PC and PC-2.
-                if cfg!(target_os = "android") && (self.cpu.cpsr() & cpu::Cpu::CPSR_THUMB) != 0 {
+                if is_undefined_instruction
+                    && cfg!(target_os = "android")
+                    && (self.cpu.cpsr() & cpu::Cpu::CPSR_THUMB) != 0
+                {
                     // Android/Dynarmic sometimes reports the fault PC a few
                     // bytes before/after the real 32-bit Thumb-2 instruction.
                     // Scan nearby even halfword starts instead of only pc/pc-2.
@@ -1817,6 +3305,9 @@ impl Environment {
                         if start & 1 != 0 {
                             continue;
                         }
+                        if self.options.headless && start != fault_pc {
+                            continue;
+                        }
 
                         let hw1: u16 = self.mem.read(mem::ConstPtr::<u16>::from_bits(start));
                         let hw2: u16 = self
@@ -1828,7 +3319,8 @@ impl Environment {
                         // after the constant-load clusters. Do not fake-return
                         // from the whole function; advance past the trapped
                         // 32-bit instruction and let scene setup continue.
-                        if std::env::var_os("TOUCHHLE_POTATO_ANDROID_THUMB2_COMPAT").is_some()
+                        if !self.options.headless
+                            && std::env::var_os("TOUCHHLE_POTATO_ANDROID_THUMB2_COMPAT").is_some()
                             && matches!(hw1 & 0xfe00, 0xec00 | 0xee00)
                         {
                             log_no_panic!(
@@ -1841,8 +3333,8 @@ impl Environment {
                             );
 
                             self.cpu.regs_mut()[cpu::Cpu::PC] = start.wrapping_add(4);
-                            self.udf_bypass_last = None;
-                            self.udf_bypass_count = 0;
+                            self.cpu_error_bypass_last = None;
+                            self.cpu_error_bypass_count = 0;
                             return;
                         }
 
@@ -1889,10 +3381,110 @@ impl Environment {
 
                             self.cpu.regs_mut()[rd] = new_value;
                             self.cpu.regs_mut()[cpu::Cpu::PC] = start.wrapping_add(4);
-                            self.udf_bypass_last = None;
-                            self.udf_bypass_count = 0;
+                            self.cpu_error_bypass_last = None;
+                            self.cpu_error_bypass_count = 0;
                             return;
                         }
+                    }
+                }
+
+                // Actual instruction emulation is allowed above, but automated
+                // runs must surface traps instead of inventing a guest return.
+                if self.options.headless {
+                    panic!("Error during CPU execution: {error:?}");
+                }
+
+                // ---- Generic guest-trap recovery ----
+                //
+                // From here on use dynarmic's exact fault address; the legacy
+                // `pc` above may point into the middle of a Thumb-2 encoding.
+                let pc = fault_pc;
+                let trap_kind = self.classify_guest_trap(pc, is_thumb, instruction_len);
+
+                // A real instruction in a code section that dynarmic simply
+                // could not decode (unsupported/unimplemented encoding) is
+                // not an abort: the function it sits in is meant to keep
+                // running. Step over it as a no-op. This is deliberately kept
+                // out of the bypass counters below: an unsupported
+                // instruction in a hot loop would otherwise trip the
+                // same-LR runaway panic even though the guest is making
+                // perfectly good progress.
+                //
+                // Stepping over *one* such instruction is right; stepping
+                // over hundreds of different ones is not. A real function
+                // does not contain that many instructions dynarmic cannot
+                // decode, so past `MAX_UNDECODABLE_SITES` distinct sites the
+                // PC is evidently running through a data blob — the case
+                // `classify_guest_trap` reports statically as
+                // `GuestTrapKind::ExecutionInData` — and the recovery below
+                // has to get the guest out of it instead. This is the safety
+                // net for a misclassification: it bounds the damage if that
+                // static check misses one.
+                const MAX_UNDECODABLE_SITES: usize = 128;
+                // How many distinct sites get the full diagnostics dump and
+                // stack trace. A guest walking through a data blob reaches a
+                // new site every few instructions, so one line per site would
+                // flood the log.
+                const MAX_UNDECODABLE_SITE_DIAGNOSTICS: usize = 8;
+                if let GuestTrapKind::UndecodableInstruction { encoding } = trap_kind {
+                    let site_count = self
+                        .cpu_skipped_instruction_sites
+                        .entry(pc)
+                        .or_insert(0);
+                    *site_count = site_count.saturating_add(1);
+                    let site_count = *site_count;
+                    let distinct_sites = self.cpu_skipped_instruction_sites.len();
+                    if distinct_sites > MAX_UNDECODABLE_SITES {
+                        if site_count == 1 {
+                            log_no_panic!(
+                                "Warning: Undecodable instruction at {:#x} (encoding \
+                                 {:#x}) is one of {} distinct sites stepped over in \
+                                 this run, so the PC is being treated as running \
+                                 through data rather than code. Recovering the call \
+                                 instead of skipping it. LR={:#x}.",
+                                pc,
+                                encoding,
+                                distinct_sites,
+                                lr
+                            );
+                        }
+                    } else {
+                        if site_count == 1 || site_count == 1024 || site_count == 1 << 20 {
+                            log_no_panic!(
+                                "Warning: {:?} at {:#x} (encoding {:#x}, thumb={}, {} bytes) \
+                                 is inside a code section but is not a trap instruction, \
+                                 so dynarmic could not decode it. Skipping it as a no-op \
+                                 and continuing at {:#x}. LR={:#x}. (seen {} times at this \
+                                 site)",
+                                error,
+                                pc,
+                                encoding,
+                                is_thumb,
+                                instruction_len,
+                                pc.wrapping_add(instruction_len),
+                                lr,
+                                site_count
+                            );
+                        }
+                        if site_count == 1 {
+                            if distinct_sites <= MAX_UNDECODABLE_SITE_DIAGNOSTICS {
+                                log_no_panic!(
+                                    "Undecodable instruction diagnostics: {}. {}.",
+                                    self.dump_guest_code_around(pc, is_thumb),
+                                    self.describe_call_site_before(lr)
+                                );
+                                self.stack_trace_current();
+                            } else if distinct_sites == MAX_UNDECODABLE_SITE_DIAGNOSTICS + 1 {
+                                log_no_panic!(
+                                    "Warning: Undecodable instructions at {} distinct \
+                                     sites so far; suppressing further per-site \
+                                     diagnostics and stack traces.",
+                                    distinct_sites
+                                );
+                            }
+                        }
+                        self.cpu.regs_mut()[cpu::Cpu::PC] = pc.wrapping_add(instruction_len);
+                        return;
                     }
                 }
 
@@ -1900,67 +3492,346 @@ impl Environment {
                 const BYPASS_LIMIT: u32 = 256;
                 const LOG_RATE: u32 = 32;
                 let key = (pc, lr);
-                let count = if self.udf_bypass_last == Some(key) {
-                    self.udf_bypass_count = self.udf_bypass_count.saturating_add(1);
-                    self.udf_bypass_count
+                let count = if self.cpu_error_bypass_last == Some(key) {
+                    self.cpu_error_bypass_count = self.cpu_error_bypass_count.saturating_add(1);
+                    self.cpu_error_bypass_count
                 } else {
-                    self.udf_bypass_last = Some(key);
-                    self.udf_bypass_count = 1;
+                    self.cpu_error_bypass_last = Some(key);
+                    self.cpu_error_bypass_count = 1;
+                    1
+                };
+                self.cpu_error_bypass_total = self.cpu_error_bypass_total.saturating_add(1);
+                let total = self.cpu_error_bypass_total;
+
+                // Independently track how many times in a row we've faked a
+                // return to the SAME LR, ignoring the faulting PC. The `(pc,
+                // lr)` counter above resets to 1 whenever the faulting PC
+                // changes, so a guest that keeps calling through a bad/nil
+                // function pointer from a single call site — trapping at a
+                // handful of *different* garbage addresses but always
+                // returning to the same LR — never trips `BYPASS_LIMIT` and
+                // the emulator wedges forever.
+                //
+                // This is exactly the Rush Rally 2 startup hang: the faulting
+                // PC alternates between 0x4000 and 0x36c6ec30 while LR stays
+                // 0x2639a3, so the pair counter oscillates around 1 and the
+                // process spins until it's killed. Bounding the number of
+                // consecutive same-LR fake returns turns that infinite hang
+                // into a clean, actionable panic. We allow a larger budget
+                // here than `BYPASS_LIMIT` so genuinely recoverable cases
+                // (which do make forward progress and eventually settle on a
+                // stable LR) are unaffected.
+                const LR_BYPASS_LIMIT: u32 = 4096;
+                let lr_count = if self.cpu_error_bypass_last_lr == Some(lr) {
+                    self.cpu_error_bypass_lr_count = self.cpu_error_bypass_lr_count.saturating_add(1);
+                    self.cpu_error_bypass_lr_count
+                } else {
+                    self.cpu_error_bypass_last_lr = Some(lr);
+                    self.cpu_error_bypass_lr_count = 1;
                     1
                 };
 
-                if count == 1 || count % LOG_RATE == 0 {
+                // Count consecutive bypasses at the same faulting PC too. A
+                // guest that calls through one bad function pointer bounces
+                // back to the *same* bogus address from many different return
+                // sites: every `(pc, lr)` pair is new, so `count` stays 1, and
+                // LR differs each time, so `lr_count` stays 1 as well. Neither
+                // counter escalates and the guest keeps jumping until it
+                // wanders into data and dynarmic aborts the host process while
+                // compiling a block there (RetroArch, wild PC 0x4000 reached
+                // from eight different scripts, then 0x100000).
+                let pc_count = if self.cpu_error_bypass_last_pc == Some(pc) {
+                    self.cpu_error_bypass_pc_count = self.cpu_error_bypass_pc_count.saturating_add(1);
+                    self.cpu_error_bypass_pc_count
+                } else {
+                    self.cpu_error_bypass_last_pc = Some(pc);
+                    self.cpu_error_bypass_pc_count = 1;
+                    1
+                };
+                // Bypasses at one PC before the emulator stops trusting
+                // "return to LR" for it.
+                const PC_BYPASS_LIMIT: u32 = 4096;
+                if pc_count >= PC_BYPASS_LIMIT {
+                    panic!(
+                        "{error:?} bypass returned from PC={:#x} {} times in a row \
+                         (most recent LR {:#x}); giving up to avoid hanging. The \
+                         guest keeps jumping to one bogus address from many \
+                         different call sites — usually a function pointer that \
+                         points at an image header or a data blob.",
+                        pc, pc_count, lr
+                    );
+                }
+
+                if lr_count >= LR_BYPASS_LIMIT {
+                    panic!(
+                        "{error:?} bypass faked a return to LR={:#x} \
+                         {} times in a row (most recent faulting PC {:#x}); \
+                         giving up to avoid hanging. The guest is repeatedly \
+                         calling through a bad/nil function pointer from a \
+                         single call site — usually a framework stub that \
+                         returned a bogus object the game then dereferences \
+                         as a function.",
+                        lr, lr_count, pc
+                    );
+                }
+
+                // Decide how to recover *before* logging so the log says what
+                // actually happened.
+                //
+                // For a deliberate trap (`udf`/`trap`/`bkpt`) inside real
+                // code we can reason about the frame: the historical "branch
+                // to LR" is only correct if the trapping function has not
+                // pushed a frame and LR really is its return address. It is
+                // wrong in two common situations:
+                //
+                //  * LR is stale. Example (Asphalt 8 startup): a function
+                //    calls something at 0x1e3c2 (LR=0x1e3c7), that call
+                //    returns normally, and ~0x6b bytes later the *same*
+                //    function hits a `trap` at 0x1e432. LR still holds
+                //    0x1e3c7, so "returning" to it just re-runs the same
+                //    code and re-traps — 256 identical bypasses in a row,
+                //    then falling off the trap into whatever follows it.
+                //  * The trapping function has pushed `{r7, lr}`. Branching to
+                //    LR without restoring SP/r7 leaves the caller running on
+                //    the callee's frame; its epilogue then pops the callee's
+                //    record and "returns" into itself a second time.
+                //
+                // In both cases popping the validated frame record at r7
+                // (restore r7 and SP, return 0 to the saved LR) is the
+                // correct recovery, mirroring what `abort()`/`exit()`
+                // recovery already does in `libc::cxxabi::unwind_to_app_frame`.
+                //
+                // The static call-site analysis cannot see through indirect
+                // calls (`blx Rm`), so there is also a dynamic escalation:
+                // once the very same (PC, LR) pair has been bypassed
+                // `UNWIND_AFTER_REPEATS` times, branching to LR has evidently
+                // not moved the guest forward, and the frame is popped
+                // instead (if one can be validated) long before the
+                // `BYPASS_LIMIT` fall-through-the-trap last resort.
+                //
+                // Outside code sections (wild PC), and inside them but in a
+                // data blob rather than an instruction stream, the
+                // instruction bytes and call-site analysis are meaningless,
+                // so only the dynamic escalation applies on top of the legacy
+                // branch-to-LR.
+                const UNWIND_AFTER_REPEATS: u32 = 4;
+                if let GuestTrapKind::DeliberateTrap { .. } = trap_kind {
+                    let sp = self.cpu.regs()[cpu::Cpu::SP];
+                    self.last_deliberate_trap_bypass = Some((self.current_thread, sp));
+                }
+                // Number of wild-PC bypasses after which "fake return to LR"
+                // is assumed to be the thing keeping the guest stuck.
+                const WILD_PC_UNWIND_AFTER: u32 = 32;
+                let recovery = match trap_kind {
+                    GuestTrapKind::DeliberateTrap { .. }
+                    | GuestTrapKind::MisalignedInstruction { .. } => {
+                        self.plan_guest_trap_recovery(pc, lr, count >= UNWIND_AFTER_REPEATS)
+                    }
+                    GuestTrapKind::OutsideCode | GuestTrapKind::ExecutionInData { .. }
+                        if total >= WILD_PC_UNWIND_AFTER
+                            && self.lr_is_consistent_with_fault(lr, pc) != Some(true) =>
+                    {
+                        // LR is not a plausible return address (or there is
+                        // no call instruction before it), so "return to LR"
+                        // is what bounces the guest between garbage PCs.
+                        // Find the real return address on the stack instead.
+                        let sp = self.cpu.regs()[cpu::Cpu::SP];
+                        match self.validated_stack_return_address(sp) {
+                            Some((return_addr, caller_sp)) => GuestTrapRecovery::UnwindStack {
+                                return_addr,
+                                caller_sp,
+                                reason: "LR does not look like a return address and \
+                                         branching to it keeps leaving the code",
+                            },
+                            None => GuestTrapRecovery::ReturnToLr,
+                        }
+                    }
+                    GuestTrapKind::OutsideCode | GuestTrapKind::ExecutionInData { .. }
+                        if (lr & !1) == pc =>
+                    {
+                        GuestTrapRecovery::SkipInstruction {
+                            reason: "LR re-enters the same instruction",
+                        }
+                    }
+                    GuestTrapKind::OutsideCode | GuestTrapKind::ExecutionInData { .. }
+                        if count.max(pc_count) >= UNWIND_AFTER_REPEATS =>
+                    {
+                        match self.validated_guest_frame_record() {
+                            Some(frame) => GuestTrapRecovery::UnwindFrame {
+                                frame,
+                                reason: "branching to LR keeps re-trapping at the same site",
+                            },
+                            None => match self
+                                .validated_stack_return_address(self.cpu.regs()[cpu::Cpu::SP])
+                            {
+                                Some((return_addr, caller_sp)) => GuestTrapRecovery::UnwindStack {
+                                    return_addr,
+                                    caller_sp,
+                                    reason: "branching to LR keeps re-trapping at the same site \
+                                             and the frame-pointer chain is unusable",
+                                },
+                                None => GuestTrapRecovery::ReturnToLr,
+                            },
+                        }
+                    }
+                    _ => GuestTrapRecovery::ReturnToLr,
+                };
+
+                // Log the first sight of each new bypass site (and the point
+                // where the recovery strategy may escalate), but keyed on the
+                // *total* count so guests that cycle through many distinct
+                // (PC, LR) pairs stop flooding the log after LOG_RATE lines.
+                if total <= LOG_RATE
+                    && (count == 1 || count == UNWIND_AFTER_REPEATS || count % LOG_RATE == 0)
+                {
+                    let trap_description = match trap_kind {
+                        GuestTrapKind::DeliberateTrap { encoding } => {
+                            format!("deliberate trap instruction, encoding {encoding:#x}")
+                        }
+                        GuestTrapKind::UndecodableInstruction { encoding } => {
+                            format!("undecodable instruction, encoding {encoding:#x}")
+                        }
+                        GuestTrapKind::MisalignedInstruction { encoding } => format!(
+                            "PC is the second halfword of a bl/blx at {:#x}, execution is \
+                             misaligned with the instruction stream; encoding {encoding:#x}",
+                            pc.wrapping_sub(2)
+                        ),
+                        GuestTrapKind::ExecutionInData { encoding } => format!(
+                            "PC is inside a code section but the bytes there are not an \
+                             instruction stream — a literal pool, switch table or other \
+                             data; encoding {encoding:#x}"
+                        ),
+                        GuestTrapKind::OutsideCode => "PC is outside any code section".to_string(),
+                    };
+                    let recovery_description = match recovery {
+                        GuestTrapRecovery::ReturnToLr => {
+                            format!("Faking function return to LR ({lr:#x}) to bypass the guest trap.")
+                        }
+                        GuestTrapRecovery::UnwindFrame { frame, reason } => format!(
+                            "Unwinding the frame record at r7={:#x} (saved r7={:#x}, \
+                             saved LR={:#x}, caller SP={:#x}) and returning 0 to bypass \
+                             the guest trap, because {}.",
+                            frame.fp, frame.saved_fp, frame.saved_lr, frame.caller_sp, reason
+                        ),
+                        GuestTrapRecovery::UnwindStack {
+                            return_addr,
+                            caller_sp,
+                            reason,
+                        } => format!(
+                            "Unwinding the return address {:#x} from the guest stack \
+                             (caller SP={:#x}) and returning 0 to bypass the guest \
+                             trap, because {}.",
+                            return_addr, caller_sp, reason
+                        ),
+                        GuestTrapRecovery::SkipInstruction { reason } => format!(
+                            "Skipping the faulting instruction (continuing at {:#x}), because {}.",
+                            pc.wrapping_add(instruction_len),
+                            reason
+                        ),
+                    };
                     log_no_panic!(
-                        "Warning: Ignored UndefinedInstruction at {:#x}. \
-                         Faking function return to LR ({:#x}) to bypass crash! \
-                         cpsr={:#x} thumb={} instruction_len={} \
+                        "Warning: Ignored {:?} at {:#x} ({}). {} \
+                         LR={:#x} cpsr={:#x} thumb={} instruction_len={} \
                          (occurrence {} of at most {})",
+                        error,
                         pc,
+                        trap_description,
+                        recovery_description,
                         lr,
                         self.cpu.cpsr(),
-                        (self.cpu.cpsr() & cpu::Cpu::CPSR_THUMB) != 0,
+                        is_thumb,
                         instruction_len,
                         count,
                         BYPASS_LIMIT
                     );
-                }
-
-                if count >= BYPASS_LIMIT {
-                    panic!(
-                        "UndefinedInstruction at {:#x} looped {} times with \
-                         LR={:#x}; giving up to avoid hanging. This usually \
-                         means a framework stub returned bogus data that the \
-                         guest keeps re-trapping on.",
-                        pc, count, lr
-                    );
-                }
-
-                // Pathological self-loop: when LR (with Thumb bit cleared)
-                // points right back at the UDF we just trapped on, branching
-                // to LR would re-enter the trap and burn through BYPASS_LIMIT
-                // until the emulator panics. This shape shows up when a
-                // framework stub returns the address of its own UDF as the
-                // return target (e.g. PC=0x5cc86, LR=0x5cc87). Skip past the
-                // faulting instruction instead so the guest makes forward
-                // progress, and clear the bypass counter since we're no
-                // longer bypassing the same site.
-                if (lr & !1) == pc {
+                    if count == 1 {
+                        log_no_panic!(
+                            "Guest trap diagnostics: {}. {}.",
+                            self.dump_guest_code_around(pc, is_thumb),
+                            self.describe_call_site_before(lr)
+                        );
+                        if trap_kind != GuestTrapKind::OutsideCode {
+                            self.stack_trace_current();
+                        }
+                    }
+                } else if total == LOG_RATE + 1 {
                     log_no_panic!(
-                        "Warning: UndefinedInstruction self-loop at {:#x} \
-                         (LR={:#x} re-enters the same UDF). Advancing past \
-                         the faulting instruction instead of branching to LR.",
+                        "Warning: Ignored guest-trap bypass still active \
+                         ({} total so far); suppressing further per-site lines until \
+                         a new call site appears. Latest PC {:#x}, LR {:#x}.",
+                        total,
                         pc,
                         lr
                     );
+                }
+
+                if count >= BYPASS_LIMIT {
+                    // The same (PC, LR) pair has trapped BYPASS_LIMIT times.
+                    // The chosen recovery clearly does not help — the caller
+                    // keeps re-entering the faulting site (usually a framework
+                    // stub that returned bogus data the guest re-calls into).
+                    // Rather than killing the whole emulator, degrade
+                    // gracefully: skip past the faulting instruction (treat
+                    // the trap as a no-op) so execution continues in the
+                    // caller's body, and reset the counters so a later,
+                    // different loop still gets a fresh budget. A genuine
+                    // infinite hang is still bounded by LR_BYPASS_LIMIT
+                    // above and by the per-batch forward-progress reset in
+                    // `handle_cpu_state`.
+                    if count == BYPASS_LIMIT || count % (BYPASS_LIMIT * 4) == 0 {
+                        log_no_panic!(
+                            "Warning: {:?} at {:#x} looped {} times with LR={:#x}. \
+                             Bypassing it is not making progress, so skipping \
+                             the faulting instruction instead. This usually means \
+                             a framework stub returned data the guest keeps \
+                             re-trapping on.",
+                            error,
+                            pc,
+                            count,
+                            lr
+                        );
+                    }
                     self.cpu.regs_mut()[cpu::Cpu::PC] = pc.wrapping_add(instruction_len);
-                    self.udf_bypass_last = None;
-                    self.udf_bypass_count = 0;
+                    self.cpu_error_bypass_last = None;
+                    self.cpu_error_bypass_count = 0;
+                    // Deliberately NOT resetting `cpu_error_bypass_last_lr`
+                    // and `cpu_error_bypass_lr_count` here. Those two are the
+                    // only bound on a guest that keeps trapping at one site,
+                    // and wiping them on every BYPASS_LIMIT-th skip restarted
+                    // the (PC, LR) counter from zero forever: `LR_BYPASS_LIMIT`
+                    // could never be reached and the thread spun indefinitely,
+                    // printing "looped 256 times" hundreds of times over
+                    // (Asphalt 8 drift event, PC 0x2a00c / LR 0x29fe1). Real
+                    // forward progress still clears them in `handle_cpu_state`,
+                    // so a genuinely recovering guest is unaffected.
                     return;
                 }
 
-                // Instead of skipping forward through garbage data, pretend the
-                // faulting function returned to its caller.
-                self.cpu.branch(GuestFunction::from_addr_with_thumb_bit(lr));
+                self.apply_guest_trap_recovery(recovery, pc, instruction_len);
+                return;
+            }
+
+            // A memory abort raised by the one-shot null-write probe (see
+            // `touchHLE_cpu_write_impl`). This is the only way to learn which
+            // guest instruction stores through NULL, so report it and carry
+            // on: the store already reached the null page, and later nil
+            // writes are absorbed without probing again.
+            if !self.options.headless
+                && matches!(error, cpu::CpuError::MemoryError)
+                && crate::mem::null_write_probe_pending()
+            {
+                crate::mem::null_write_probe_clear();
+                log_no_panic!(
+                    "NULL-WRITE PROBE: the guest stored into the null page. \
+                     PC={:#x} LR={:#x} (thread {}, thumb={}). Code at PC: [{}]",
+                    self.cpu.regs()[cpu::Cpu::PC],
+                    self.cpu.regs()[cpu::Cpu::LR],
+                    self.current_thread,
+                    is_thumb,
+                    self.guest_code_words(self.cpu.regs()[cpu::Cpu::PC])
+                );
+                self.dump_all_regs();
+                self.stack_trace_current();
                 return;
             }
 
@@ -1996,7 +3867,18 @@ impl Environment {
     /// debugging) and decide what to do next.
     fn handle_cpu_state(&mut self, state: cpu::CpuState) -> ThreadNextAction {
         match state {
-            cpu::CpuState::Normal => ThreadNextAction::Continue,
+            cpu::CpuState::Normal => {
+                // The CPU executed a full batch of instructions without
+                // trapping: real forward progress. Clear the same-LR bypass
+                // runaway counter so an earlier, since-recovered burst of
+                // fake returns can't accumulate toward a false-positive
+                // panic. (The genuine runaway loop never reaches this state:
+                // it produces back-to-back guest-trap errors with no Normal
+                // batch in between.)
+                self.cpu_error_bypass_last_lr = None;
+                self.cpu_error_bypass_lr_count = 0;
+                ThreadNextAction::Continue
+            }
             cpu::CpuState::Svc(svc) => {
                 // The program counter is pointing at the
                 // instruction after the SVC, but we want the
@@ -2020,7 +3902,55 @@ impl Environment {
                             svc_pc,
                             svc,
                         ) {
-                            f.call_from_guest(self);
+                            // Successfully dispatching a host/linked function
+                            // is real forward progress, so clear the same-LR
+                            // bypass runaway counter (see `debug_cpu_error`).
+                            self.cpu_error_bypass_last_lr = None;
+                            self.cpu_error_bypass_lr_count = 0;
+                            // Snapshot r0-r7 before the host function runs, so
+                            // a nil-page write inside it can report the guest
+                            // arguments that produced the nil pointer.
+                            {
+                                std::sync::atomic::AtomicU32::store(
+                                    &crate::environment::LAST_HOST_CALL_THREAD,
+                                    self.current_thread as u32,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                                let regs = self.cpu.regs();
+                                for (slot, reg) in
+                                    crate::environment::LAST_HOST_CALL_REGS.iter().enumerate()
+                                {
+                                    std::sync::atomic::AtomicU32::store(
+                                        reg,
+                                        regs[slot],
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                }
+                            }
+                            let previous_origin = self.replace_direct_guest_call(true);
+                            {
+                                let _profile = crate::runtime_profile::scope(self.current_thread, self.dyld.svc_symbol(svc));
+                                f.call_from_guest(self);
+                            }
+                            self.replace_direct_guest_call(previous_origin);
+
+                            let guest_control_flow_redirected =
+                                std::mem::take(&mut self.guest_control_flow_redirected);
+                            if self.guest_termination_requested.is_some() {
+                                log_dbg!(
+                                    "Guest termination requested on thread {}; \
+                                     returning through the host boundary.",
+                                    self.current_thread
+                                );
+                                return ThreadNextAction::ReturnToHost;
+                            }
+                            if guest_control_flow_redirected {
+                                log_dbg!(
+                                    "Linked host function redirected guest control flow; \
+                                     skipping normal stub return."
+                                );
+                                return ThreadNextAction::Continue;
+                            }
 
                             // ORIGINAL LOGIC MERGED: Stack zeroing
                             if svc & dyld::Dyld::SVC_LAZY_LINK_RET_FLAG == 0 {
@@ -2044,7 +3974,17 @@ impl Environment {
                             }
                             ThreadNextAction::Continue
                         } else {
-                            self.cpu.regs_mut()[cpu::Cpu::PC] = svc_pc;
+                            // Returning None only means "restart" for the lazy
+                            // linker: it rewrote the trapping stub, so the SVC
+                            // must be re-executed. Any other unhandled id is a
+                            // stray `svc` from guest code, and rewinding PC
+                            // would trap on it forever, so skip past it (the
+                            // CPU has already advanced PC past the SVC).
+                            let lazy_link = svc & !dyld::Dyld::SVC_LAZY_LINK_RET_FLAG
+                                == dyld::Dyld::SVC_LAZY_LINK;
+                            if lazy_link {
+                                self.cpu.regs_mut()[cpu::Cpu::PC] = svc_pc;
+                            }
                             ThreadNextAction::Continue
                         }
                     }
@@ -2101,15 +4041,172 @@ impl Environment {
             );
             return;
         }
+        if self.guest_termination_requested.is_some() {
+            log_dbg!(
+                "Guest termination is pending on thread {}; returning to host.",
+                initial_thread
+            );
+            return;
+        }
 
         loop {
             while self
                 .remaining_ticks
                 .is_none_or(|remaining_ticks| remaining_ticks > 0)
             {
-                let state = self
-                    .cpu
-                    .run_or_step(&mut self.mem, self.remaining_ticks.as_mut());
+                let state = {
+                    let _profile = crate::runtime_profile::scope(self.current_thread, "guest.cpu");
+                    self.cpu.run_or_step(&mut self.mem, self.remaining_ticks.as_mut())
+                };
+                let diag_pc = self.cpu.regs()[crate::cpu::Cpu::PC];
+                std::sync::atomic::AtomicU32::store(
+                    &crate::environment::LAST_GUEST_PC,
+                    diag_pc,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                std::sync::atomic::AtomicU32::store(
+                    &crate::environment::LAST_GUEST_LR,
+                    self.cpu.regs()[crate::cpu::Cpu::LR],
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                let ring_i = std::sync::atomic::AtomicUsize::load(
+                    &crate::environment::GUEST_PC_RING_IDX,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                std::sync::atomic::AtomicU32::store(
+                    &crate::environment::GUEST_PC_RING[ring_i % 32],
+                    diag_pc,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                std::sync::atomic::AtomicUsize::store(
+                    &crate::environment::GUEST_PC_RING_IDX,
+                    ring_i.wrapping_add(1),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+
+                // Asphalt 8 (com.gameloft.asphalt8) v1.1.0 compatibility hacks,
+                // ported from the touchHLE-XaView fork. The game deliberately
+                // calls abort() when its DRM/network checks fail, which looks
+                // like a silent emulator crash. These unwinds skip the checks.
+                if self
+                    .bundle
+                    .bundle_identifier()
+                    .starts_with("com.gameloft.asphalt8")
+                {
+                    let pc = self.cpu.regs()[Cpu::PC];
+                    // BypassAsphaltDRM: deep stack unwind past the license check
+                    if pc == 0x00600ac4 {
+                        log!(
+                            "WARNING: Bypassing Asphalt DRM via deep stack unwind at {:#010x}!",
+                            pc
+                        );
+                        let fp0 = self.cpu.regs()[7];
+                        let fp1: GuestUSize = self.mem.read(mem::ConstPtr::from_bits(fp0));
+                        let fp2: GuestUSize = self.mem.read(mem::ConstPtr::from_bits(fp1));
+                        let target_lr: GuestUSize =
+                            self.mem.read(mem::ConstPtr::from_bits(fp2 + 4));
+                        self.cpu.regs_mut()[7] = fp2;
+                        self.cpu.regs_mut()[Cpu::SP] = fp1 + 8;
+                        self.cpu.regs_mut()[0] = 0;
+                        self.cpu
+                            .branch(abi::GuestFunction::from_addr_with_thumb_bit(target_lr));
+                    }
+                    // RestoreConditionalUnwinds: network module deadlocks
+                    if (pc == 0x00c3296c || pc == 0x00c32bfc) && self.current_thread != 0 {
+                        let fp0 = self.cpu.regs()[7];
+                        let prev_fp: GuestUSize = self.mem.read(mem::ConstPtr::from_bits(fp0));
+                        let target_lr: GuestUSize =
+                            self.mem.read(mem::ConstPtr::from_bits(fp0 + 4));
+                        let current_lr = self.cpu.regs()[Cpu::LR];
+                        if (current_lr & 0xFFFF0000) == 0x005b0000
+                            || (target_lr & 0xFFFF0000) == 0x005b0000
+                        {
+                            log!(
+                                "WARNING: Asphalt network deadlock safely unwound at {:#010x}! LR: {:#010x}",
+                                pc,
+                                target_lr
+                            );
+                            self.cpu.regs_mut()[7] = prev_fp;
+                            self.cpu.regs_mut()[Cpu::SP] = fp0 + 8;
+                            self.cpu.regs_mut()[0] = 0;
+                            self.cpu
+                                .branch(abi::GuestFunction::from_addr_with_thumb_bit(target_lr));
+                        }
+                    } else if (pc == 0x00c3375c || pc == 0x00c3376c) && self.current_thread != 0 {
+                        let fp0 = self.cpu.regs()[7];
+                        let fp1: GuestUSize = self.mem.read(mem::ConstPtr::from_bits(fp0));
+                        let prev_fp: GuestUSize = self.mem.read(mem::ConstPtr::from_bits(fp1));
+                        let target_lr: GuestUSize =
+                            self.mem.read(mem::ConstPtr::from_bits(fp1 + 4));
+                        if (target_lr & 0xFFFF0000) == 0x005b0000 {
+                            log!(
+                                "WARNING: Asphalt deep unwind of infinite parser loop! LR: {:#010x}",
+                                target_lr
+                            );
+                            self.cpu.regs_mut()[7] = prev_fp;
+                            self.cpu.regs_mut()[Cpu::SP] = fp1 + 8;
+                            self.cpu.regs_mut()[0] = 0;
+                            self.cpu
+                                .branch(abi::GuestFunction::from_addr_with_thumb_bit(target_lr));
+                        }
+                    } else if pc == 0x00c32b3c {
+                        // TargetedDoubleUnwind: smashed stack frame repair
+                        log!(
+                            "WARNING: Unwinding smashed Asphalt stack frame at {:#010x}! Thread: {}",
+                            pc,
+                            self.current_thread
+                        );
+                        let fp0 = self.cpu.regs()[7];
+                        let fp1: GuestUSize = self.mem.read(mem::ConstPtr::from_bits(fp0));
+                        if fp1 > fp0 && fp1.wrapping_sub(fp0) < 0x1000 {
+                            let saved_r4: GuestUSize =
+                                self.mem.read(mem::ConstPtr::from_bits(fp1 - 12));
+                            let saved_r5: GuestUSize =
+                                self.mem.read(mem::ConstPtr::from_bits(fp1 - 8));
+                            let saved_r6: GuestUSize =
+                                self.mem.read(mem::ConstPtr::from_bits(fp1 - 4));
+                            let saved_r7: GuestUSize = self.mem.read(mem::ConstPtr::from_bits(fp1));
+                            let saved_lr: GuestUSize =
+                                self.mem.read(mem::ConstPtr::from_bits(fp1 + 4));
+                            self.cpu.regs_mut()[4] = saved_r4;
+                            self.cpu.regs_mut()[5] = saved_r5;
+                            self.cpu.regs_mut()[6] = saved_r6;
+                            self.cpu.regs_mut()[7] = saved_r7;
+                            self.cpu.regs_mut()[Cpu::SP] = fp1 + 8;
+                            self.cpu.regs_mut()[0] = 0;
+                            self.cpu
+                                .branch(abi::GuestFunction::from_addr_with_thumb_bit(saved_lr | 1));
+                        } else {
+                            log!("FATAL: Asphalt stack chain corrupted beyond fp0!");
+                            self.cpu
+                                .branch(abi::GuestFunction::from_addr_with_thumb_bit(
+                                    0x00a8a1bd | 1,
+                                ));
+                        }
+                    }
+                    // BypassAsphaltOverdriveDeadlocks
+                    let lr = self.cpu.regs()[Cpu::LR];
+                    if (pc == 0x009d7784 && (lr == 0x0039418f || lr == 0x0039419b))
+                        || (pc == 0x009d7464 && lr == 0x0078df65)
+                        || (pc == 0x009d8334 && lr == 0x001722e1)
+                    {
+                        log!(
+                            "WARNING: Unwinding Asphalt Overdrive deadlock at PC: {:#010x}, LR: {:#010x}",
+                            pc,
+                            lr
+                        );
+                        let fp0 = self.cpu.regs()[7];
+                        let prev_fp: GuestUSize = self.mem.read(mem::ConstPtr::from_bits(fp0));
+                        let target_lr: GuestUSize =
+                            self.mem.read(mem::ConstPtr::from_bits(fp0 + 4));
+                        self.cpu.regs_mut()[7] = prev_fp;
+                        self.cpu.regs_mut()[Cpu::SP] = fp0 + 8;
+                        self.cpu.regs_mut()[0] = 0;
+                        self.cpu
+                            .branch(abi::GuestFunction::from_addr_with_thumb_bit(target_lr));
+                    }
+                }
+
                 match self.handle_cpu_state(state) {
                     ThreadNextAction::Continue => {}
                     ThreadNextAction::ReturnToHost => return,
@@ -2194,9 +4291,20 @@ impl Environment {
         // we make sure that this works by immediately fufilling conditions
         // (relocking mutexes, decrementing semaphores, etc.)!
         loop {
+            libc::dispatch::ensure_worker_capacity(self);
+
+            // One host timestamp per scheduler pass: the wake-up comparisons
+            // below used to make 1-3 `clock_gettime` calls per blocked thread
+            // (per pass), which on old Android devices adds up to a measurable
+            // slice of every scheduler iteration. All deadline comparisons in
+            // this pass are millisecond-scale, so a single shared timestamp is
+            // just as correct.
             // Try to find a new thread to execute, starting with the thread
             // following the one currently executing.
-            let mut next_awakening: Option<Instant> = None;
+            let now = Instant::now();
+            let guest_now = self.guest_clock.now_at(now);
+            let wall_now = self.guest_clock.system_time_at(now);
+            let mut next_awakening = libc::dispatch::next_deadline_at(self, now);
             for i in 0..self.threads.len() {
                 let thread_id = (self.current_thread + 1 + i) % self.threads.len();
                 let candidate = &mut self.threads[thread_id];
@@ -2206,7 +4314,7 @@ impl Environment {
                 }
                 match candidate.blocked_by {
                     ThreadBlock::Sleeping(sleeping_until) => {
-                        if sleeping_until <= Instant::now() {
+                        if sleeping_until <= now {
                             log_dbg!("Thread {} finished sleeping.", thread_id);
                             candidate.blocked_by = ThreadBlock::NotBlocked;
                             return thread_id;
@@ -2217,33 +4325,46 @@ impl Environment {
                             };
                         }
                     }
+                    ThreadBlock::GuestSleeping(due) => {
+                        if due <= guest_now {
+                            candidate.blocked_by = ThreadBlock::NotBlocked;
+                            return thread_id;
+                        }
+                        let host_due = self.guest_clock.host_deadline_at(due, now);
+                        next_awakening = Some(next_awakening.map_or(host_due, |d| d.min(host_due)));
+                    }
                     ThreadBlock::Mutex(mutex_id) => {
-                        if !self.mutex_state.mutex_is_locked(mutex_id) {
+                        if self.mutex_state.mutex_can_be_locked_by(mutex_id, thread_id) {
                             log_dbg!("Thread {} was unblocked due to mutex #{} unlocking, relocking mutex.", thread_id, mutex_id);
                             self.threads[thread_id].blocked_by = ThreadBlock::NotBlocked;
                             self.relock_unblocked_mutex_for_thread(thread_id, mutex_id);
                             return thread_id;
                         }
                     }
-                    ThreadBlock::Semaphore(sem) => {
-                        let host_sem_rc: &mut _ = self
-                            .libc_state
-                            .semaphore
-                            .open_semaphores
-                            .get_mut(&sem)
-                            .unwrap();
-                        let mut host_sem = (*host_sem_rc).borrow_mut();
-                        if host_sem.value > 0 {
-                            log_dbg!(
-                                "Thread {} has awaken on semaphore {:?} with value {}",
-                                thread_id,
-                                sem,
-                                host_sem.value
-                            );
-                            host_sem.value -= 1;
-                            host_sem.waiting.remove(&self.current_thread);
+                    ThreadBlock::TimedMutex(mutex_id, due) => {
+                        if due <= guest_now {
+                            self.mutex_state.cancel_mutex_wait(mutex_id);
                             self.threads[thread_id].blocked_by = ThreadBlock::NotBlocked;
                             return thread_id;
+                        }
+                        if self.mutex_state.mutex_can_be_locked_by(mutex_id, thread_id) {
+                            self.threads[thread_id].blocked_by = ThreadBlock::NotBlocked;
+                            self.relock_unblocked_mutex_for_thread(thread_id, mutex_id);
+                            self.threads[thread_id].timed_mutex_acquired = true;
+                            return thread_id;
+                        }
+                        let host_due = self.guest_clock.host_deadline_at(due, now);
+                        next_awakening = Some(next_awakening.map_or(host_due, |d| d.min(host_due)));
+                    }
+                    ThreadBlock::Semaphore(ref waiter) => {
+                        if waiter.result_at(now).is_some() {
+                            candidate.blocked_by = ThreadBlock::NotBlocked;
+                            return thread_id;
+                        }
+                        if let Some(due) = waiter.deadline {
+                            let host_due = self.guest_clock.host_deadline_at(due, now);
+                            next_awakening =
+                                Some(next_awakening.map_or(host_due, |d| d.min(host_due)));
                         }
                     }
                     ThreadBlock::Condition(cond, deadline) => {
@@ -2259,7 +4380,7 @@ impl Environment {
                             .waking
                             .front()
                             .is_some_and(|waking_thread| *waking_thread == thread_id)
-                            && !self.mutex_state.mutex_is_locked(mutex)
+                            && self.mutex_state.mutex_can_be_locked_by(mutex, thread_id)
                         {
                             log_dbg!("Thread {} is unblocking on cond var {:?}.", thread_id, cond);
                             host_cond.waking.pop_front();
@@ -2267,9 +4388,7 @@ impl Environment {
                             self.relock_unblocked_mutex_for_thread(thread_id, mutex);
                             return thread_id;
                         } else if let Some(deadline) = deadline {
-                            let time = SystemTime::now()
-                                .duration_since(SystemTime::UNIX_EPOCH)
-                                .unwrap();
+                            let time = wall_now.duration_since(SystemTime::UNIX_EPOCH).unwrap();
                             if deadline <= time {
                                 log_dbg!(
                                     "Thread {} is timed out on cond var {:?}.",
@@ -2293,7 +4412,7 @@ impl Environment {
                                 // ожидание
                                 // мьютекса (как в настоящем
                                 // pthread_cond_timedwait).
-                                if self.mutex_state.mutex_is_locked(mutex) {
+                                if !self.mutex_state.mutex_can_be_locked_by(mutex, thread_id) {
                                     log_dbg!(
                                         "Thread {} timed out on cond var {:?} but mutex is locked, blocking on mutex.",
                                         thread_id,
@@ -2314,7 +4433,7 @@ impl Environment {
                                 // Теперь эмулятор не упадет, а честно уснет до
                                 // этого момента.
                                 let remaining = deadline - time;
-                                let awakening = Instant::now() + remaining;
+                                let awakening = now + remaining;
                                 next_awakening = match next_awakening {
                                     None => Some(awakening),
                                     Some(other) => Some(other.min(awakening)),
@@ -2333,8 +4452,16 @@ impl Environment {
                             // Write the return value, unless the pointer to
                             // write to is null.
                             if !ptr.is_null() {
-                                self.mem
-                                    .write(ptr, self.threads[joinee_thread].return_value.unwrap());
+                                if let Some(rv) = self.threads[joinee_thread].return_value {
+                                    self.mem.write(ptr, rv);
+                                } else {
+                                    log_dbg!(
+                                        "Thread {} joined thread {} which has no return value (pthread_exit?); writing NULL",
+                                        self.current_thread,
+                                        joinee_thread
+                                    );
+                                    self.mem.write(ptr, Ptr::null());
+                                }
                             }
                             self.threads[thread_id].blocked_by = ThreadBlock::NotBlocked;
                             return thread_id;
@@ -2347,6 +4474,12 @@ impl Environment {
                     ThreadBlock::Suspended(cnt, _) => {
                         // Original enforced assertion
                         assert!(cnt > 0);
+                    }
+                    ThreadBlock::KeymgrLock(key) => {
+                        if self.libc_state.keymgr_processwide_ptr_is_unlocked(key) {
+                            self.threads[thread_id].blocked_by = ThreadBlock::NotBlocked;
+                            return thread_id;
+                        }
                     }
                 }
             }
@@ -2394,6 +4527,14 @@ impl Environment {
             .mem
             .alloc_and_write_cstr(self.fs.home_directory().as_str().as_bytes());
         self.env_vars.insert(b"HOME".to_vec(), home_value_cstr);
+        // iOS points TMPDIR at the app's writable tmp/ directory, with a
+        // trailing slash like confstr(_CS_DARWIN_USER_TEMP_DIR). SQLite's
+        // unixTempFileDir() and other POSIX code look here before falling
+        // back to "." (the read-only app bundle). See NSTemporaryDirectory:
+        // https://developer.apple.com/documentation/foundation/1409211-nstemporarydirectory
+        let tmp_dir = format!("{}/", self.fs.home_directory().join("tmp").as_str());
+        let tmp_value_cstr = self.mem.alloc_and_write_cstr(tmp_dir.as_bytes());
+        self.env_vars.insert(b"TMPDIR".to_vec(), tmp_value_cstr);
     }
 
     fn get_sorted_bin_indices(&self) -> Result<Vec<usize>, String> {
@@ -2401,7 +4542,7 @@ impl Environment {
             .bins
             .iter()
             .map(|bin| BinaryDependencyNode {
-                name: bin.name.clone(),
+                name: bin.loaded_path.clone(),
                 dependencies: bin.dynamic_libraries.clone(),
             })
             .collect();
@@ -2429,25 +4570,35 @@ impl Environment {
         // the coroutine boundary so it's ok.
         unsafe impl Send for WindowWrapper<'_> {}
 
+        const NO_WINDOW_MSG: &str =
+            "on_parent_stack_in_coroutine() was called while touchHLE is running in \
+             headless mode (no window). This function is only for code paths that \
+             need a real window (e.g. OpenGL ES, text input, dialogs); headless-safe \
+             callers must check env.window.is_none() first and skip the window-only \
+             work instead of routing through here.";
+
         if !self.yielder.is_null() {
             unsafe {
                 let yielder = self.yielder.as_ref().unwrap();
                 let wrapped = WindowWrapper {
-                    window: self.window.as_mut().unwrap(),
+                    window: self.window.as_mut().expect(NO_WINDOW_MSG),
                 };
                 let res = yielder.on_parent_stack(|| {
                     let wrapped = wrapped;
                     wrapped.window.on_main_stack = true;
                     f(wrapped.window, self.options.as_mut())
                 });
-                self.window.as_mut().unwrap().on_main_stack = false;
+                self.window.as_mut().expect(NO_WINDOW_MSG).on_main_stack = false;
                 res
             }
         } else {
             if let Some(w) = self.window.as_mut() {
                 w.on_main_stack = true;
             }
-            f(self.window.as_mut().unwrap(), self.options.as_mut())
+            f(
+                self.window.as_mut().expect(NO_WINDOW_MSG),
+                self.options.as_mut(),
+            )
         }
     }
 }
@@ -2463,11 +4614,12 @@ impl Drop for Environment {
         if let Some(w) = self.window.as_mut() {
             w.on_main_stack = false;
         }
-        if self.threads.is_empty()
-            || self
-                .threads
-                .iter()
-                .all(|thread| thread.host_context.is_none())
+        if self.interrupted_main_context.is_none()
+            && (self.threads.is_empty()
+                || self
+                    .threads
+                    .iter()
+                    .all(|thread| thread.host_context.is_none()))
         {
             ENVIRONMENT_INSTANCE_EXISTS.store(false, std::sync::atomic::Ordering::SeqCst);
             return;
@@ -2475,6 +4627,13 @@ impl Drop for Environment {
         unsafe {
             let mut env = std::mem::replace(self, Environment::new_fake());
             let panic_cell = env.panic_cell.clone();
+            let interrupted = env.interrupted_main_context.take();
+            panic_cell.set(Some(env));
+            std::mem::drop(interrupted);
+            env = panic_cell.take().unwrap_or_else(|| {
+                log_no_panic!("Did not receive env from interrupted shutdown context!");
+                std::process::exit(-1)
+            });
             let threads_len = env.threads.len();
             for i in 0..threads_len {
                 let host_context = env.threads[i].host_context.take();
@@ -2490,6 +4649,456 @@ impl Drop for Environment {
             *self = env;
         }
         ENVIRONMENT_INSTANCE_EXISTS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Decode the direct call instruction (`bl`/`blx <label>`) that produced the
+/// return address `lr`, using the supplied fallible guest-memory readers.
+///
+/// Returns `(call_site, target)` with both addresses lacking the Thumb bit.
+/// Returns `None` for indirect calls (`blx Rm`), for return addresses not
+/// preceded by a call instruction, and for unreadable memory.
+fn decode_direct_call_before(
+    lr: u32,
+    read_u16: impl Fn(u32) -> Option<u16>,
+    read_u32: impl Fn(u32) -> Option<u32>,
+) -> Option<(u32, u32)> {
+    let return_addr = lr & !1;
+    let lr_is_thumb = (lr & 1) != 0;
+
+    if lr_is_thumb {
+        // 16-bit `blx Rm`: 0100 0111 1mmm m000
+        let last_hw = read_u16(return_addr.wrapping_sub(2))?;
+        if (last_hw & 0xff87) == 0x4780 {
+            return None;
+        }
+        // 32-bit BL / BLX <label>:
+        //   hw1 = 11110 S imm10, hw2 = 11 J1 1 J2 imm11 (BL)
+        //                        hw2 = 11 J1 0 J2 imm10H 0 (BLX)
+        let call_site = return_addr.wrapping_sub(4);
+        let hw1 = read_u16(call_site)?;
+        let hw2 = last_hw;
+        let is_bl_prefix = (hw1 & 0xf800) == 0xf000;
+        let is_bl_suffix = (hw2 & 0xd000) == 0xd000;
+        let is_blx_suffix = (hw2 & 0xd001) == 0xc000;
+        if !is_bl_prefix || !(is_bl_suffix || is_blx_suffix) {
+            return None;
+        }
+        let is_blx = (hw2 & 0x1000) == 0;
+        let s = ((hw1 >> 10) & 1) as u32;
+        let j1 = ((hw2 >> 13) & 1) as u32;
+        let j2 = ((hw2 >> 11) & 1) as u32;
+        let i1 = (!(j1 ^ s)) & 1;
+        let i2 = (!(j2 ^ s)) & 1;
+        let imm10 = (hw1 & 0x03ff) as u32;
+        let imm11 = (hw2 & 0x07ff) as u32;
+        let raw = (s << 24) | (i1 << 23) | (i2 << 22) | (imm10 << 12) | (imm11 << 1);
+        // Sign-extend from 25 bits.
+        let imm32 = (((raw << 7) as i32) >> 7) as u32;
+        let base = if is_blx {
+            call_site.wrapping_add(4) & !3
+        } else {
+            call_site.wrapping_add(4)
+        };
+        Some((call_site, base.wrapping_add(imm32)))
+    } else {
+        let call_site = return_addr.wrapping_sub(4);
+        let insn = read_u32(call_site)?;
+        // BLX Rm: cccc 0001 0010 1111 1111 1111 0011 mmmm
+        if (insn & 0x0fff_fff0) == 0x012f_ff30 {
+            return None;
+        }
+        let imm24 = insn & 0x00ff_ffff;
+        let offset = (((imm24 << 8) as i32) >> 6) as u32;
+        // The BLX check must come first: its "condition" field is 0b1111.
+        if (insn & 0xfe00_0000) == 0xfa00_0000 {
+            // BLX <label> (always switches to Thumb)
+            let h = (insn >> 24) & 1;
+            Some((
+                call_site,
+                call_site
+                    .wrapping_add(8)
+                    .wrapping_add(offset)
+                    .wrapping_add(h << 1),
+            ))
+        } else if (insn & 0x0f00_0000) == 0x0b00_0000 {
+            // BL <label>
+            Some((call_site, call_site.wrapping_add(8).wrapping_add(offset)))
+        } else {
+            None
+        }
+    }
+}
+
+/// Given a direct call at `call_site` to `target`, could the function that
+/// contains `fault_pc` be the callee? If not, the return address produced by
+/// that call is stale with respect to the trap at `fault_pc`.
+fn direct_call_is_consistent_with_fault(call_site: u32, target: u32, fault_pc: u32) -> bool {
+    // The function that trapped must start at or before `fault_pc`, so a
+    // call that branched *past* the trap can't have called it.
+    if target > fault_pc {
+        return false;
+    }
+    // When the call site precedes the trap, the callee must also start after
+    // the call site: functions are contiguous, so a target at or before the
+    // call site is either the caller itself (recursion, which is handled via
+    // the frame record) or some unrelated function that has since returned.
+    if call_site < fault_pc && target <= call_site {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use crate::frameworks::foundation::ns_string;
+    use crate::objc::{class_addMethod, id, msg, msg_class, SEL};
+    use std::sync::Mutex;
+
+    static CALLBACKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn delegate_callback(env: &mut Environment, _: id, selector: SEL, application: id) {
+        assert_eq!(env.current_thread, 0);
+        let shared: id = msg_class![env; UIApplication sharedApplication];
+        assert_eq!(application, shared);
+        let name = selector.as_str(&env.mem).to_owned();
+        CALLBACKS.lock().unwrap().push(name.clone());
+        if name == "applicationWillTerminate:" {
+            // Re-entrancy must not deliver the lifecycle twice.
+            crate::frameworks::uikit::ui_application::prepare_for_termination(env);
+            let result = env.mem.alloc_and_write(mem::MutVoidPtr::null());
+            env.join_with_thread(1, result);
+            assert!(env.mem.read(result).is_null());
+            env.mem.free(result.cast_void());
+        }
+    }
+
+    fn notification_callback(env: &mut Environment, _: id, _: SEL, notification: id) {
+        assert_eq!(env.current_thread, 0);
+        let name: id = msg![env; notification name];
+        let object: id = msg![env; notification object];
+        let shared: id = msg_class![env; UIApplication sharedApplication];
+        assert_eq!(object, shared);
+        CALLBACKS
+            .lock()
+            .unwrap()
+            .push(ns_string::to_rust_string(env, name).into_owned());
+    }
+
+    fn save_worker(env: &mut Environment, _: mem::MutVoidPtr) -> mem::MutVoidPtr {
+        assert_eq!(env.current_thread, 1);
+        CALLBACKS
+            .lock()
+            .unwrap()
+            .push("save worker completed".to_owned());
+        mem::MutVoidPtr::null()
+    }
+
+    // UIKit calls the delegate before posting each notification. Apps can
+    // finish saving on worker threads before the environment is destroyed.
+    // https://developer.apple.com/documentation/uikit/uiapplicationdelegate/applicationwillterminate(_:)
+    #[test]
+    fn return_to_picker_delivers_main_thread_lifecycle_and_waits_for_save_worker() {
+        let _lock = ENVIRONMENT_TEST_LOCK.lock().unwrap();
+        CALLBACKS.lock().unwrap().clear();
+        let options = options::Options {
+            headless: true,
+            popup_errors: false,
+            ..Default::default()
+        };
+        let icon = image::Image::from_pixels(1, 1, vec![0; 4]);
+        let mut env = Environment::new_without_app(options, icon).unwrap();
+        let class = env.objc.get_known_class("NSObject", &mut env.mem);
+        let types = env.mem.alloc_and_write_cstr(b"v@:@");
+        let delegate_imp = env.dyld.create_guest_function(
+            &mut env.mem,
+            "[shutdown delegate test]",
+            &(delegate_callback as fn(&mut Environment, id, SEL, id)),
+        );
+        let notification_imp = env.dyld.create_guest_function(
+            &mut env.mem,
+            "[shutdown observer test]",
+            &(notification_callback as fn(&mut Environment, id, SEL, id)),
+        );
+        for (name, imp) in [
+            ("applicationWillResignActive:", delegate_imp),
+            ("applicationWillTerminate:", delegate_imp),
+            ("recordShutdownNotification:", notification_imp),
+        ] {
+            let selector = env
+                .objc
+                .register_host_selector(name.to_owned(), &mut env.mem);
+            assert!(class_addMethod(
+                &mut env,
+                class,
+                selector,
+                imp.to_ptr(),
+                types.cast_const()
+            ));
+        }
+        let (delegate, application, center) = {
+            let env = &mut env;
+            let delegate: id = msg_class![env; NSObject new];
+            let application =
+                crate::frameworks::uikit::ui_application::create_test_application(env);
+            assert!(!application.is_null());
+            () = msg![env; application setDelegate:delegate];
+            let center: id = msg_class![env; NSNotificationCenter defaultCenter];
+            (delegate, application, center)
+        };
+        let selector = env
+            .objc
+            .lookup_selector("recordShutdownNotification:")
+            .unwrap();
+        for name in [
+            "UIApplicationWillResignActiveNotification",
+            "UIApplicationWillTerminateNotification",
+        ] {
+            let name = ns_string::get_static_str(&mut env, name);
+            () = msg![&mut env; center addObserver:delegate selector:selector name:name object:application];
+        }
+        let worker = env.dyld.create_guest_function(
+            &mut env.mem,
+            "[shutdown save worker test]",
+            &(save_worker as fn(&mut Environment, mem::MutVoidPtr) -> mem::MutVoidPtr),
+        );
+        assert_eq!(
+            env.new_thread(
+                worker,
+                mem::MutVoidPtr::null(),
+                mem::Mem::SECONDARY_THREAD_DEFAULT_STACK_SIZE
+            ),
+            1
+        );
+        let stack = DefaultStack::new(16 * 1024 * 1024).unwrap();
+        let mut original: HostContext =
+            Coroutine::with_stack(stack, |yielder, env: Environment| {
+                run_guest_coroutine(yielder, env, |env| {
+                    let run_loop: id = msg_class![env; NSRunLoop mainRunLoop];
+                    () = msg![env; run_loop run];
+                    panic!("interrupted guest execution resumed during shutdown");
+                })
+            });
+        env = match original.resume(env) {
+            corosensei::CoroutineResult::Yield(env) => env,
+            corosensei::CoroutineResult::Return(_) => panic!("guest did not suspend"),
+        };
+        assert!(env.begin_return_to_picker(&mut original));
+        env.threads[0].host_context = Some(original);
+        assert!(matches!(env.run(), Some(GuestTermination::ReturnToPicker)));
+        assert_eq!(
+            *CALLBACKS.lock().unwrap(),
+            [
+                "applicationWillResignActive:",
+                "UIApplicationWillResignActiveNotification",
+                "applicationWillTerminate:",
+                "save worker completed",
+                "UIApplicationWillTerminateNotification",
+            ]
+        );
+    }
+
+    /// Ordinary failures must leave the coroutine as errors, including when
+    /// the entry is isolated for Windows forced-unwind compatibility.
+    #[test]
+    fn guest_coroutine_preserves_panic_and_environment_ownership() {
+        let _lock = ENVIRONMENT_TEST_LOCK.lock().unwrap();
+        let options = options::Options {
+            headless: true,
+            popup_errors: false,
+            ..Default::default()
+        };
+        let icon = image::Image::from_pixels(1, 1, vec![0; 4]);
+        let env = Environment::new_without_app(options, icon).unwrap();
+        let panic_cell = env.panic_cell.clone();
+        let mut context: HostContext = Coroutine::new(|yielder, env: Environment| {
+            run_guest_coroutine(yielder, env, |env| {
+                env.cpu.regs_mut()[3] = 42;
+                panic!("intentional guest coroutine failure");
+            })
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| context.resume(env)));
+        let payload = match result {
+            Err(payload) => payload,
+            Ok(_) => panic!("guest coroutine failure was masked"),
+        };
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"intentional guest coroutine failure")
+        );
+        let recovered = panic_cell.take().expect("guest panic lost the environment");
+        assert!(recovered.options.headless);
+        assert!(recovered.yielder.is_null());
+        assert_eq!(recovered.cpu.regs()[3], 42);
+        drop(context);
+        drop(recovered);
+        assert!(panic_cell.take().is_none());
+    }
+}
+
+#[cfg(test)]
+mod guest_trap_call_site_tests {
+    use super::*;
+
+    fn readers(
+        code: &[(u32, u16)],
+    ) -> (
+        impl Fn(u32) -> Option<u16> + '_,
+        impl Fn(u32) -> Option<u32> + '_,
+    ) {
+        let read_u16 = move |addr: u32| {
+            code.iter()
+                .find(|(a, _)| *a == addr)
+                .map(|(_, v)| *v)
+        };
+        let read_u32 = move |addr: u32| {
+            let lo = code.iter().find(|(a, _)| *a == addr).map(|(_, v)| *v)?;
+            let hi = code
+                .iter()
+                .find(|(a, _)| *a == addr.wrapping_add(2))
+                .map(|(_, v)| *v)?;
+            Some((lo as u32) | ((hi as u32) << 16))
+        };
+        (read_u16, read_u32)
+    }
+
+    #[test]
+    fn decodes_thumb_bl_forward_and_backward() {
+        // 0x8000: f000 f802  bl 0x8008
+        let code = [(0x8000, 0xf000), (0x8002, 0xf802)];
+        let (r16, r32) = readers(&code);
+        assert_eq!(decode_direct_call_before(0x8005, r16, r32), Some((0x8000, 0x8008)));
+
+        // 0x8000: f7ff ff00  bl 0x7e04
+        let code = [(0x8000, 0xf7ff), (0x8002, 0xff00)];
+        let (r16, r32) = readers(&code);
+        assert_eq!(decode_direct_call_before(0x8005, r16, r32), Some((0x8000, 0x7e04)));
+
+        // 0x1000: f7ff fffe  bl . (offset -4)
+        let code = [(0x1000, 0xf7ff), (0x1002, 0xfffe)];
+        let (r16, r32) = readers(&code);
+        assert_eq!(decode_direct_call_before(0x1005, r16, r32), Some((0x1000, 0x1000)));
+    }
+
+    #[test]
+    fn decodes_thumb_blx_label_with_word_alignment() {
+        // 0x8002: f000 e800  blx 0x8004 (Align(PC, 4) + 0)
+        let code = [(0x8002, 0xf000), (0x8004, 0xe800)];
+        let (r16, r32) = readers(&code);
+        assert_eq!(decode_direct_call_before(0x8007, r16, r32), Some((0x8002, 0x8004)));
+    }
+
+    #[test]
+    fn indirect_thumb_calls_are_not_decoded() {
+        // 0x8002: 4798  blx r3
+        let code = [(0x8000, 0xf000), (0x8002, 0x4798)];
+        let (r16, r32) = readers(&code);
+        assert_eq!(decode_direct_call_before(0x8005, r16, r32), None);
+    }
+
+    #[test]
+    fn non_call_instructions_before_lr_are_not_decoded() {
+        // 0x8000: 2000 bx lr-ish garbage, 0x8002: 4770 bx lr
+        let code = [(0x8000, 0x2000), (0x8002, 0x4770)];
+        let (r16, r32) = readers(&code);
+        assert_eq!(decode_direct_call_before(0x8005, r16, r32), None);
+        // Unreadable memory.
+        let (r16, r32) = readers(&[]);
+        assert_eq!(decode_direct_call_before(0x8005, r16, r32), None);
+    }
+
+    #[test]
+    fn decodes_arm_bl_and_blx() {
+        // 0x1000: eb000000  bl 0x1008
+        let code = [(0x1000, 0x0000), (0x1002, 0xeb00)];
+        let (r16, r32) = readers(&code);
+        assert_eq!(decode_direct_call_before(0x1004, r16, r32), Some((0x1000, 0x1008)));
+
+        // 0x1000: ebfffffe  bl . (offset -8)
+        let code = [(0x1000, 0xfffe), (0x1002, 0xebff)];
+        let (r16, r32) = readers(&code);
+        assert_eq!(decode_direct_call_before(0x1004, r16, r32), Some((0x1000, 0x1000)));
+
+        // 0x1000: fb000000  blx 0x100a (H=1), must not be mistaken for BL
+        let code = [(0x1000, 0x0000), (0x1002, 0xfb00)];
+        let (r16, r32) = readers(&code);
+        assert_eq!(decode_direct_call_before(0x1004, r16, r32), Some((0x1000, 0x100a)));
+
+        // 0x1000: e12fff33  blx r3
+        let code = [(0x1000, 0xff33), (0x1002, 0xe12f)];
+        let (r16, r32) = readers(&code);
+        assert_eq!(decode_direct_call_before(0x1004, r16, r32), None);
+    }
+
+    #[test]
+    fn stale_lr_is_detected_from_the_call_target() {
+        // Asphalt 8 shape: `bl` at 0x1e3c2 (LR=0x1e3c7), trap at 0x1e432 in
+        // the same function. A call to anything outside (0x1e3c2, 0x1e432]
+        // can't have produced a return address for the trapping function.
+        assert!(!direct_call_is_consistent_with_fault(0x1e3c2, 0x1e000, 0x1e432));
+        assert!(!direct_call_is_consistent_with_fault(0x1e3c2, 0x1e3c2, 0x1e432));
+        assert!(!direct_call_is_consistent_with_fault(0x1e3c2, 0x2a000, 0x1e432));
+        // A leaf callee located between the call site and the trap is a
+        // plausible owner of the trap, so LR may be genuine.
+        assert!(direct_call_is_consistent_with_fault(0x1e3c2, 0x1e400, 0x1e432));
+        assert!(direct_call_is_consistent_with_fault(0x1e3c2, 0x1e432, 0x1e432));
+        // Callee located before the caller: can't tell, so assume genuine.
+        assert!(direct_call_is_consistent_with_fault(0x2000, 0x1000, 0x1010));
+        // ...unless the call went past the trap.
+        assert!(!direct_call_is_consistent_with_fault(0x2000, 0x3000, 0x1010));
+    }
+}
+
+#[cfg(test)]
+mod guest_cpu_error_tests {
+    use super::*;
+
+    #[test]
+    fn guest_traps_are_recoverable_without_a_debugger() {
+        assert!(Environment::is_recoverable_guest_cpu_error(
+            &cpu::CpuError::UndefinedInstruction
+        ));
+        assert!(Environment::is_recoverable_guest_cpu_error(
+            &cpu::CpuError::Breakpoint
+        ));
+    }
+
+    #[test]
+    fn memory_errors_are_not_recoverable_without_a_debugger() {
+        assert!(!Environment::is_recoverable_guest_cpu_error(
+            &cpu::CpuError::MemoryError
+        ));
+    }
+}
+
+#[cfg(test)]
+mod heap_cap_tests {
+    use super::*;
+
+    /// The Default ceiling is derived from the RAM the Device model reports, so
+    /// two models that shipped with the same RAM must get the same ceiling.
+    /// The iPhone 5 and the iPhone 6 both have 1 GiB, and the iPhone 5 used to
+    /// report 512 MiB, which halved its ceiling alone.
+    #[test]
+    fn models_with_the_same_ram_get_the_same_default_ceiling() {
+        const MIB: GuestUSize = 1024 * 1024;
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPhone5), 512 * MIB);
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPhone6), 512 * MIB);
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPhone5c), 512 * MIB);
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPhone4), 256 * MIB);
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPhone4s), 256 * MIB);
+        // Tiny models hit the floor rather than being asked to run in 64 MiB.
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPhone3GS), 256 * MIB);
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPad3), 512 * MIB);
+        // The iPad 5 is an iPad6,11, not an iPad Air: 2 GiB of RAM.
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPad5), 1024 * MIB);
+        // The iPods are all below 1 GiB, so the floor, not half their RAM,
+        // decides their ceiling; none of them ends up with an unusable heap.
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPodTouch), 256 * MIB);
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPodTouch3), 256 * MIB);
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPodTouch4), 256 * MIB);
+        assert_eq!(default_guest_heap_cap(DeviceFamily::iPodTouch5), 256 * MIB);
     }
 }
 
@@ -2643,6 +5252,58 @@ mod dylib_sorting_tests {
         assert!(
             result.is_err(),
             "Sort should detect self-dependency as a cycle and return an error"
+        );
+    }
+
+    #[test]
+    fn bundled_initializers_use_resolved_image_paths() {
+        let first = "/Apps/Game.app/Frameworks/First.framework/Common";
+        let second = "/Apps/Game.app/Frameworks/Second.framework/Common";
+        let graph = create_dylib_graph(&[
+            ("/Apps/Game.app/main", &[first]),
+            (first, &[second]),
+            (second, &[]),
+        ]);
+        let sorted = generate_binary_load_order(&graph).unwrap();
+        assert_eq!(sorted, [2, 1, 0]);
+    }
+
+    #[test]
+    fn test_transitive_dependencies_and_aliases_are_loaded_once() {
+        let roots = vec![
+            "/usr/lib/libstdc++.6.dylib".to_owned(),
+            "/usr/lib/libstdc++.6.0.9.dylib".to_owned(),
+        ];
+        let mut visited = Vec::new();
+        let loaded = load_transitive_dependencies(&roots, |path| {
+            visited.push(path.to_owned());
+            let dependencies = match path {
+                "/usr/lib/libstdc++.6.dylib" | "/usr/lib/libstdc++.6.0.9.dylib" => {
+                    Some(vec!["/usr/lib/libgcc_s.1.dylib".to_owned()])
+                }
+                "/usr/lib/libgcc_s.1.dylib" => {
+                    Some(vec!["/usr/lib/libSystem.B.dylib".to_owned()])
+                }
+                _ => None,
+            };
+            Ok(dependencies.map(|dependencies| (path.to_owned(), dependencies)))
+        })
+        .unwrap();
+
+        assert_eq!(
+            loaded,
+            vec![
+                "/usr/lib/libstdc++.6.dylib".to_owned(),
+                "/usr/lib/libgcc_s.1.dylib".to_owned(),
+            ]
+        );
+        assert_eq!(
+            visited,
+            vec![
+                "/usr/lib/libstdc++.6.dylib".to_owned(),
+                "/usr/lib/libgcc_s.1.dylib".to_owned(),
+                "/usr/lib/libSystem.B.dylib".to_owned(),
+            ]
         );
     }
 }

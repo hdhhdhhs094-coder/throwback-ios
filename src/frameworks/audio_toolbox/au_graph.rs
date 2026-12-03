@@ -21,7 +21,9 @@ use crate::export_c_func;
 use crate::frameworks::audio_toolbox::audio_components::{
     self, AURenderCallbackStruct, AudioComponentInstance,
 };
-use crate::frameworks::audio_toolbox::audio_unit::{setup_audio_unit_for_render, AudioUnit};
+use crate::frameworks::audio_toolbox::audio_unit::{
+    notify_audio_unit_is_running, setup_audio_unit_for_render, AudioUnit,
+};
 use crate::frameworks::carbon_core::{paramErr, OSStatus};
 use crate::frameworks::core_foundation::cf_run_loop::CFRunLoopGetMain;
 use crate::frameworks::foundation::ns_run_loop;
@@ -77,8 +79,9 @@ struct GraphState {
     is_open: bool,
     is_initialized: bool,
     is_running: bool,
-    /// Какой узел является конечным выходом (RemoteIO).
-    /// Нужен, чтобы знать, какой `AudioUnit` стартовать в `AUGraphStart`.
+    /// Which external output started this graph when its generic output node used a separate handle.
+    bridged_output: Option<AudioUnit>,
+    /// Which node is the graph's output (RemoteIO).
     output_node: Option<AUNode>,
 }
 
@@ -186,13 +189,21 @@ fn AUGraphRemoveNode(env: &mut Environment, graph: AUGraph, node: AUNode) -> OSS
 }
 
 fn AUGraphCountNodes(env: &mut Environment, graph: AUGraph, out_count: MutPtr<u32>) -> OSStatus {
-    let count = State::get(&mut env.framework_state)
-        .graphs
-        .get(&graph)
-        .map(|s| s.nodes.len() as u32)
-        .unwrap_or(0);
+    if out_count.is_null() {
+        return paramErr;
+    }
+    let Some(state) = State::get(&mut env.framework_state).graphs.get(&graph) else {
+        return paramErr;
+    };
+    let count = state.nodes.len() as u32;
     env.mem.write(out_count, count);
     0
+}
+
+// The modern spelling of AUGraphCountNodes.
+// https://developer.apple.com/documentation/audiotoolbox/augraphgetnodecount(_:_:)
+fn AUGraphGetNodeCount(env: &mut Environment, graph: AUGraph, out_count: MutPtr<u32>) -> OSStatus {
+    AUGraphCountNodes(env, graph, out_count)
 }
 
 fn AUGraphGetIndNode(
@@ -248,8 +259,22 @@ fn AUGraphOpen(env: &mut Environment, graph: AUGraph) -> OSStatus {
     log_dbg!("AUGraphOpen({:?}) {} node(s)", graph, node_ids.len());
 
     for node_id in node_ids {
+        // Прокидываем описание узла (type, subtype, manufacturer) в
+        // создаваемый инстанс — для ответов на kAudioUnitProperty_ClassInfo.
+        let component_desc = State::get(&mut env.framework_state)
+            .graphs
+            .get(&graph)
+            .and_then(|s| s.nodes.get(&node_id))
+            .map(|n| {
+                let d = n.desc;
+                (
+                    d.component_type,
+                    d.component_sub_type,
+                    d.component_manufacturer,
+                )
+            });
         let guest_instance: AudioComponentInstance =
-            audio_components::create_audio_unit_instance(env);
+            audio_components::create_audio_unit_instance(env, component_desc);
         if let Some(state) = State::get(&mut env.framework_state).graphs.get_mut(&graph) {
             if let Some(graph_node) = state.nodes.get_mut(&node_id) {
                 graph_node.audio_unit = Some(guest_instance);
@@ -311,6 +336,120 @@ fn AUGraphStart(env: &mut Environment, graph: AUGraph) -> OSStatus {
     0
 }
 
+pub fn start_graph_for_output(env: &mut Environment, output_unit: AudioUnit) -> bool {
+    let output_component_type = audio_components::State::get(&mut env.framework_state)
+        .audio_component_instances
+        .get(&output_unit)
+        .and_then(|obj| obj.component_desc)
+        .map(|(component_type, _, _)| component_type);
+    let graphs: Vec<(AUGraph, Vec<AudioUnit>, bool)> = {
+        State::get(&mut env.framework_state)
+            .graphs
+            .iter()
+            .filter_map(|(graph, state)| {
+                if !state.is_initialized {
+                    return None;
+                }
+                let contains_output = state
+                    .nodes
+                    .values()
+                    .any(|node| node.audio_unit == Some(output_unit));
+                let has_connected_output = output_component_type == Some(kAudioUnitType_Output)
+                    && state.nodes.iter().any(|(node_id, node)| {
+                        let component_type = node.desc.component_type;
+                        component_type == kAudioUnitType_Output
+                            && state.connections.iter().any(|connection| {
+                                connection.source_node == *node_id
+                                    || connection.dest_node == *node_id
+                            })
+                    });
+                if !contains_output && !has_connected_output {
+                    return None;
+                }
+                Some((
+                    *graph,
+                    state
+                        .nodes
+                        .values()
+                        .filter_map(|node| node.audio_unit)
+                        .collect(),
+                    !contains_output,
+                ))
+            })
+            .collect()
+    };
+
+    if graphs.is_empty() {
+        return false;
+    }
+
+    for (graph, units, bridged) in graphs {
+        if let Some(state) = State::get(&mut env.framework_state).graphs.get_mut(&graph) {
+            state.is_running = true;
+            if bridged {
+                state.bridged_output = Some(output_unit);
+            }
+        }
+        for unit in units {
+            setup_audio_unit_for_render(env, unit);
+        }
+        if bridged {
+            setup_audio_unit_for_render(env, output_unit);
+        }
+    }
+    true
+}
+
+pub fn stop_graph_for_output(env: &mut Environment, output_unit: AudioUnit) {
+    let graphs: Vec<(AUGraph, Vec<AudioUnit>)> = {
+        State::get(&mut env.framework_state)
+            .graphs
+            .iter()
+            .filter_map(|(graph, state)| {
+                let contains_output = state
+                    .nodes
+                    .values()
+                    .any(|node| node.audio_unit == Some(output_unit));
+                if !contains_output && state.bridged_output != Some(output_unit) {
+                    return None;
+                }
+                Some((
+                    *graph,
+                    state
+                        .nodes
+                        .values()
+                        .filter_map(|node| node.audio_unit)
+                        .filter(|unit| *unit != output_unit)
+                        .collect(),
+                ))
+            })
+            .collect()
+    };
+
+    for (graph, units) in graphs {
+        if let Some(state) = State::get(&mut env.framework_state).graphs.get_mut(&graph) {
+            state.is_running = false;
+            state.bridged_output = None;
+        }
+        for unit in units {
+            let was_started = audio_components::State::get(&mut env.framework_state)
+                .audio_component_instances
+                .get(&unit)
+                .map(|obj| obj.started)
+                .unwrap_or(false);
+            if let Some(obj) = audio_components::State::get(&mut env.framework_state)
+                .audio_component_instances
+                .get_mut(&unit)
+            {
+                obj.started = false;
+            }
+            if was_started {
+                notify_audio_unit_is_running(env, unit);
+            }
+        }
+    }
+}
+
 fn AUGraphStop(env: &mut Environment, graph: AUGraph) -> OSStatus {
     let units: Vec<AudioUnit> = match State::get(&mut env.framework_state).graphs.get(&graph) {
         Some(s) => s.nodes.values().filter_map(|n| n.audio_unit).collect(),
@@ -318,11 +457,21 @@ fn AUGraphStop(env: &mut Environment, graph: AUGraph) -> OSStatus {
     };
 
     for unit in units {
+        let was_started = audio_components::State::get(&mut env.framework_state)
+            .audio_component_instances
+            .get(&unit)
+            .map(|obj| obj.started)
+            .unwrap_or(false);
+
         if let Some(obj) = audio_components::State::get(&mut env.framework_state)
             .audio_component_instances
             .get_mut(&unit)
         {
             obj.started = false;
+        }
+
+        if was_started {
+            notify_audio_unit_is_running(env, unit);
         }
     }
 
@@ -496,6 +645,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(AUGraphAddNode(_, _, _)),
     export_c_func!(AUGraphRemoveNode(_, _)),
     export_c_func!(AUGraphCountNodes(_, _)),
+    export_c_func!(AUGraphGetNodeCount(_, _)),
     export_c_func!(AUGraphGetIndNode(_, _, _)),
     export_c_func!(AUGraphNodeInfo(_, _, _, _)),
     export_c_func!(AUGraphOpen(_)),

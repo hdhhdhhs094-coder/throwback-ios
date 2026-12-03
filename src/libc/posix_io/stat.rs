@@ -7,7 +7,7 @@
 
 use super::{off_t, FileDescriptor, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO};
 use crate::dyld::{export_c_func, FunctionExports};
-use crate::fs::{FsError, GuestFile, GuestPath};
+use crate::fs::{resolve_path, FsError, GuestFile, GuestPath};
 use crate::libc::errno::{set_errno, EACCES, EBADF, EEXIST, ENOENT};
 use crate::libc::time::timespec;
 use crate::mem::{ConstPtr, MutPtr, SafeRead};
@@ -66,10 +66,37 @@ fn mkdir(env: &mut Environment, path: ConstPtr<u8>, mode: mode_t) -> i32 {
 
     // Безопасное чтение пути, чтобы избежать panic через unwrap()
     let path_str = match env.mem.cstr_at_utf8(path) {
-        Ok(s) => s.to_string(), // Отвязываем от заимствования env.mem (как в функции stat ниже)
+        Ok(s) => {
+            // Collapse doubled separators (`a//b` -> `a/b`). Some guests build
+            // paths by joining a directory that already ends in `/` with a
+            // sub-path, producing `//`. Previously mkdir bailed out with a fake
+            // `return 0` on any `//` path (the "XaView BypassMkdirLoop" hack),
+            // which stopped one game's retry loop but meant the directory was
+            // never actually created. Minecraft PE relies on mkdir of such a
+            // `//` path (e.g. `minecraftWorlds//<id>/db/db`) genuinely creating
+            // the directory before it opens LevelDB files inside it, so the
+            // fake-success caused world creation to fail with "cannot open".
+            // Normalising and then really creating the directory satisfies both
+            // cases: the retry loop stops (mkdir succeeds) and the directory
+            // exists.
+            let mut collapsed = String::with_capacity(s.len());
+            let mut prev_slash = false;
+            for c in s.chars() {
+                if c == '/' {
+                    if !prev_slash {
+                        collapsed.push(c);
+                    }
+                    prev_slash = true;
+                } else {
+                    collapsed.push(c);
+                    prev_slash = false;
+                }
+            }
+            collapsed
+        }
         Err(_) => {
             set_errno(env, ENOENT);
-            return -1;
+            return 0;
         }
     };
 
@@ -128,6 +155,40 @@ fn mkdir(env: &mut Environment, path: ConstPtr<u8>, mode: mode_t) -> i32 {
     }
 }
 
+/// `st_dev` reported for every guest file: they all live on one file system.
+const GUEST_DEVICE: dev_t = 1;
+
+/// File serial number (`st_ino`) for a guest path, relative to the current
+/// directory. On iOS every file has its own stable inode, and `(st_dev,
+/// st_ino)` identifies a file. IL2CPP's FileStream keeps its open files keyed
+/// on that pair to enforce FileShare, so reporting 0 for every file turned the
+/// second concurrent open of any file into a "Sharing violation" IOException
+/// (The SpongeBob Movie Game: Sponge on the Run, opening its log file).
+/// touchHLE has no real inodes, so derive one from the absolute path.
+fn inode_for_path(env: &Environment, path: &str) -> ino_t {
+    let components = resolve_path(GuestPath::new(path), Some(env.fs.working_directory()));
+    // 64-bit FNV-1a
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for component in components {
+        for &byte in b"/".iter().chain(component.as_bytes()) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    hash.max(1)
+}
+
+/// Darwin encodes the driver major in the high byte of the device number.
+fn random_device_stat(minor: dev_t) -> stat {
+    stat {
+        st_mode: S_IFCHR | 0o666,
+        st_nlink: 1,
+        st_rdev: (1 << 24) | minor,
+        st_blksize: 4096,
+        ..stat::default()
+    }
+}
+
 /// Helper for [stat()] and [fstat()] that fills the data in the stat struct
 fn fstat_inner(env: &mut Environment, fd: FileDescriptor, buf: MutPtr<stat>) -> i32 {
     // Apple `man 2 fstat`: the standard streams (stdin/stdout/stderr) are
@@ -158,6 +219,15 @@ fn fstat_inner(env: &mut Environment, fd: FileDescriptor, buf: MutPtr<stat>) -> 
     // only wants a small part of it.
     let mut stat = stat::default();
 
+    let inode_path = match file.file {
+        GuestFile::File(_)
+        | GuestFile::IpaBundleFile(_)
+        | GuestFile::ResourceFile(_)
+        | GuestFile::Directory
+        | GuestFile::Random(_) => file.path.clone(),
+        _ => None,
+    };
+
     match file.file {
         GuestFile::File(_) | GuestFile::IpaBundleFile(_) | GuestFile::ResourceFile(_) => {
             stat.st_mode |= S_IFREG;
@@ -180,6 +250,9 @@ fn fstat_inner(env: &mut Environment, fd: FileDescriptor, buf: MutPtr<stat>) -> 
             stat.st_mode |= S_IFDIR;
             // TODO: st_size
         }
+        GuestFile::Random(device) => {
+            stat = random_device_stat(device.minor);
+        }
         _ => {
             // Socket / pipe / other non-file kinds: fstat() on a socket on
             // real iOS would return a struct with st_mode = S_IFSOCK; we
@@ -190,6 +263,11 @@ fn fstat_inner(env: &mut Environment, fd: FileDescriptor, buf: MutPtr<stat>) -> 
                 fd
             );
         }
+    }
+
+    if let Some(path) = inode_path {
+        stat.st_dev = GUEST_DEVICE;
+        stat.st_ino = inode_for_path(env, &path);
     }
 
     env.mem.write(buf, stat);
@@ -203,7 +281,7 @@ fn fstat(env: &mut Environment, fd: FileDescriptor, buf: MutPtr<stat>) -> i32 {
     result
 }
 
-fn stat(env: &mut Environment, path: ConstPtr<u8>, buf: MutPtr<stat>) -> i32 {
+pub(crate) fn stat(env: &mut Environment, path: ConstPtr<u8>, buf: MutPtr<stat>) -> i32 {
     set_errno(env, 0);
     if path.is_null() {
         set_errno(env, ENOENT);
@@ -220,56 +298,67 @@ fn stat(env: &mut Environment, path: ConstPtr<u8>, buf: MutPtr<stat>) -> i32 {
         }
     };
 
-    let resolved_path = if !path_str.starts_with('/') && !env.fs.exists(GuestPath::new(&path_str)) {
-        let bundle_root = env.bundle.bundle_path().as_str().trim_end_matches('/');
-        let relative = path_str.strip_prefix("Data/").unwrap_or(&path_str);
-        let relative = relative.strip_prefix("Data/").unwrap_or(relative);
-        let candidate = format!("{bundle_root}/Data/{relative}");
-        if env.fs.exists(GuestPath::new(&candidate)) {
-            candidate
-        } else {
-            path_str.clone()
-        }
-    } else {
-        path_str.clone()
-    };
-    let guest_path = GuestPath::new(&resolved_path);
-    if !env.fs.exists(guest_path) {
+    // Unity normally probes its player archive with `stat` before it calls
+    // `open`.  Use the same case-insensitive and bundle-relative resolution as
+    // open(), including stale absolute .app paths, so a successful probe cannot
+    // disagree with the later file open.
+    let Some(resolved_path) = super::resolve_existing_guest_path(env, &path_str) else {
+        env.note_missing_unity_player_archive(&path_str);
         set_errno(env, ENOENT);
         return -1;
-    }
+    };
+    let guest_path = GuestPath::new(&resolved_path);
 
     let mut st = stat::default();
 
-    if env.fs.is_dir(guest_path) {
-        st.st_mode = S_IFDIR | 0o755;
-        st.st_nlink = 2;
+    if let Some(minor) = env.fs.random_device_minor(guest_path) {
+        st = random_device_stat(minor);
     } else {
-        st.st_mode = S_IFREG | 0o644;
-        st.st_nlink = 1;
-    }
+        if env.fs.is_dir(guest_path) {
+            st.st_mode = S_IFDIR | 0o755;
+            st.st_nlink = 2;
+        } else {
+            st.st_mode = S_IFREG | 0o644;
+            st.st_nlink = 1;
+        }
 
-    if let Ok(size) = env.fs.size(guest_path) {
-        st.st_size = size as off_t;
-        st.st_blksize = 4096;
-        st.st_blocks = size.div_ceil(512) as blkcnt_t;
-    }
+        match env.fs.size(guest_path) {
+            Ok(size) => {
+                // A zero-byte data.unity3d is just as unusable as a missing one.
+                // This happens when a corrupt IPA entry could be listed but not
+                // decompressed. Record it before Unity reaches fatal exit().
+                if size == 0 {
+                    env.note_missing_unity_player_archive(&path_str);
+                }
+                st.st_size = size as off_t;
+                st.st_blksize = 4096;
+                st.st_blocks = size.div_ceil(512) as blkcnt_t;
+            }
+            Err(()) => {
+                // Preserve the historical best-effort stat result while ensuring
+                // an unreadable mandatory Unity archive cannot be frame-recovered.
+                env.note_missing_unity_player_archive(&path_str);
+            }
+        }
 
-    if let Ok(mtime) = env.fs.modified(guest_path) {
-        let sec = mtime as i32;
-        st.st_mtimespec = timespec {
-            tv_sec: sec,
-            tv_nsec: 0,
-        };
-        st.st_atimespec = timespec {
-            tv_sec: sec,
-            tv_nsec: 0,
-        };
-        st.st_ctimespec = timespec {
-            tv_sec: sec,
-            tv_nsec: 0,
-        };
+        if let Ok(mtime) = env.fs.modified(guest_path) {
+            let sec = mtime as i32;
+            st.st_mtimespec = timespec {
+                tv_sec: sec,
+                tv_nsec: 0,
+            };
+            st.st_atimespec = timespec {
+                tv_sec: sec,
+                tv_nsec: 0,
+            };
+            st.st_ctimespec = timespec {
+                tv_sec: sec,
+                tv_nsec: 0,
+            };
+        }
     }
+    st.st_dev = GUEST_DEVICE;
+    st.st_ino = inode_for_path(env, &resolved_path);
 
     // env.mem свободен для записи: path_str — это String, а не ссылка.
     env.mem.write(buf, st);

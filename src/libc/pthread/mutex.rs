@@ -10,8 +10,8 @@
 
 use crate::dyld::{export_c_func, FunctionExports};
 use crate::libc::errno::{EBUSY, EINVAL};
-use crate::mem::{ConstPtr, MutPtr, Ptr, SafeRead};
-use crate::{Environment, MutexId, PTHREAD_MUTEX_DEFAULT};
+use crate::mem::{ConstPtr, MutPtr, SafeRead};
+use crate::{Environment, MutexId, MutexType, PTHREAD_MUTEX_DEFAULT};
 
 /// Apple's implementation is a 4-byte magic number followed by an 8-byte opaque
 /// region. We only have to match the size theirs has.
@@ -41,8 +41,15 @@ unsafe impl SafeRead for pthread_mutex_t {}
 const MAGIC_MUTEXATTR: u32 = u32::from_be_bytes(*b"MuAt");
 /// Arbitrarily-chosen magic number for `pthread_mutex_t` (not Apple's).
 const MAGIC_MUTEX: u32 = u32::from_be_bytes(*b"MUTX");
-/// Magic number used by `PTHREAD_MUTEX_INITIALIZER`. This is part of the ABI!
-const MAGIC_MUTEX_STATIC: u32 = 0x32AAABA7;
+/// Signatures written by the `PTHREAD_*_MUTEX_INITIALIZER` macros. These are
+/// part of the ABI: a statically-initialized guest `pthread_mutex_t` carries
+/// one of these in its first word until the first lock, at which point real
+/// libpthread lazily finishes setup. We do the same, registering a host mutex
+/// of the matching type. See Apple's libpthread `src/pthread_mutex.c`.
+const MAGIC_MUTEX_STATIC: u32 = 0x32AAABA7; // PTHREAD_MUTEX_INITIALIZER (normal)
+const MAGIC_MUTEX_STATIC_ERRORCHECK: u32 = 0x32AAABA1; // PTHREAD_ERRORCHECK_MUTEX_INITIALIZER
+const MAGIC_MUTEX_STATIC_RECURSIVE: u32 = 0x32AAABA2; // PTHREAD_RECURSIVE_MUTEX_INITIALIZER
+const MAGIC_MUTEX_STATIC_FIRSTFIT: u32 = 0x32AAABA3; // first-fit; behaves as normal for us
 
 #[allow(dead_code)]
 const PTHREAD_PROCESS_SHARED: i32 = 1;
@@ -203,93 +210,79 @@ pub fn pthread_mutex_init(
     0 // success
 }
 
-fn check_or_register_mutex(
-    env: &mut Environment,
-    mutex: MutPtr<pthread_mutex_t>,
-) -> Result<(), i32> {
-    let magic: u32 = env.mem.read(mutex.cast());
-    // This is a statically-initialized mutex, we need to register it, and
-    // change the magic number in the process.
-    if magic == MAGIC_MUTEX_STATIC {
-        log_dbg!(
-            "Detected statically-initialized mutex at {:?}, registering.",
-            mutex
-        );
-        pthread_mutex_init(env, mutex, Ptr::null());
-        Ok(())
-    } else if magic == MAGIC_MUTEX {
-        Ok(())
-    } else {
-        Err(EINVAL)
+/// Darwin recognizes static mutex initializers on first use. Zero-filled or
+/// clobbered storage has an invalid signature and must be left untouched.
+/// https://github.com/apple-oss-distributions/Libc/blob/Libc-594.1.4/pthreads/pthread_mutex.c
+fn mutex_id(env: &mut Environment, mutex: MutPtr<pthread_mutex_t>) -> Option<MutexId> {
+    if mutex.is_null() {
+        return None;
     }
+    let data = env.mem.read(mutex);
+    let type_ = match data.magic {
+        MAGIC_MUTEX => {
+            return env
+                .mutex_state
+                .contains_mutex(data.mutex_id)
+                .then_some(data.mutex_id)
+        }
+        MAGIC_MUTEX_STATIC | MAGIC_MUTEX_STATIC_FIRSTFIT => MutexType::PTHREAD_MUTEX_NORMAL,
+        MAGIC_MUTEX_STATIC_ERRORCHECK => MutexType::PTHREAD_MUTEX_ERRORCHECK,
+        MAGIC_MUTEX_STATIC_RECURSIVE => MutexType::PTHREAD_MUTEX_RECURSIVE,
+        _ => return None,
+    };
+    let mutex_id = env.mutex_state.init_mutex(type_);
+    env.mem.write(
+        mutex,
+        pthread_mutex_t {
+            magic: MAGIC_MUTEX,
+            mutex_id,
+        },
+    );
+    Some(mutex_id)
 }
 
 pub fn pthread_mutex_lock(env: &mut Environment, mutex: MutPtr<pthread_mutex_t>) -> i32 {
-    match check_or_register_mutex(env, mutex) {
-        Ok(_) => {}
-        Err(e) => {
-            return e;
-        }
+    let Some(id) = mutex_id(env, mutex) else {
+        return EINVAL;
     };
-    let mutex_data = env.mem.read(mutex);
-    let mutex_id = mutex_data.mutex_id;
-    log_dbg!("About to lock mutex #{} ({:#x})", mutex_id, mutex.to_bits());
-    env.lock_mutex(mutex_id).err().unwrap_or(0)
+    env.lock_mutex(id).err().unwrap_or(0)
 }
 
 pub fn pthread_mutex_trylock(env: &mut Environment, mutex: MutPtr<pthread_mutex_t>) -> i32 {
-    match check_or_register_mutex(env, mutex) {
-        Ok(_) => {}
-        Err(e) => {
-            return e;
-        }
+    let Some(id) = mutex_id(env, mutex) else {
+        return EINVAL;
     };
-    let mutex_data = env.mem.read(mutex);
-    if env.mutex_state.mutex_is_locked(mutex_data.mutex_id)
-        && !(env.mutex_state.mutex_is_recursive(mutex_data.mutex_id)
-            && env
-                .mutex_state
-                .mutex_is_locked_by(mutex_data.mutex_id, env.current_thread))
+    if !env
+        .mutex_state
+        .mutex_can_be_locked_by(id, env.current_thread)
     {
-        EBUSY
-    } else {
-        pthread_mutex_lock(env, mutex)
+        return EBUSY;
     }
+    env.lock_mutex(id).err().unwrap_or(0)
 }
 
 pub fn pthread_mutex_unlock(env: &mut Environment, mutex: MutPtr<pthread_mutex_t>) -> i32 {
-    match check_or_register_mutex(env, mutex) {
-        Ok(_) => {}
-        Err(e) => {
-            return e;
-        }
+    let Some(id) = mutex_id(env, mutex) else {
+        return EINVAL;
     };
-    let mutex_data = env.mem.read(mutex);
-    let mutex_id = mutex_data.mutex_id;
-    log_dbg!(
-        "About to unlock mutex #{} ({:#x})",
-        mutex_id,
-        mutex.to_bits()
-    );
-    env.unlock_mutex(mutex_id).err().unwrap_or(0)
+    env.unlock_mutex(id).err().unwrap_or(0)
 }
 
-pub fn pthread_mutex_destroy(env: &mut Environment, mutex: MutPtr<pthread_mutex_t>) -> i32 {
-    match check_or_register_mutex(env, mutex) {
-        Ok(_) => {}
-        Err(e) => {
-            return e;
-        }
+fn pthread_mutex_destroy(env: &mut Environment, mutex: MutPtr<pthread_mutex_t>) -> i32 {
+    let Some(id) = mutex_id(env, mutex) else {
+        return EINVAL;
     };
-    let mutex_id = env.mem.read(mutex).mutex_id;
+    if let Err(error) = env.mutex_state.destroy_mutex(id) {
+        return error;
+    }
     env.mem.write(
         mutex,
         pthread_mutex_t {
             magic: 0,
-            mutex_id: 0xFFFFFFFFFFFFFFFF,
+            mutex_id: 0,
         },
     );
-    env.mutex_state.destroy_mutex(mutex_id).err().unwrap_or(0)
+    0
 }
 
 pub const FUNCTIONS: FunctionExports = &[

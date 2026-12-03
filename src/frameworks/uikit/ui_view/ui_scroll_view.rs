@@ -9,10 +9,9 @@
 
 pub mod ui_text_view;
 
-use crate::abi::{GuestArg, GuestRet};
 use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::NSInteger;
-use crate::mem::SafeRead;
+use crate::frameworks::uikit::ui_geometry::UIEdgeInsets;
 use crate::objc::{
     id, impl_HostObject_with_superclass, msg, nil, objc_classes, ClassExports, NSZonePtr, SEL,
 };
@@ -38,6 +37,10 @@ pub struct UIScrollViewHostObject {
     always_bounce_vertical: bool,
     always_bounce_horizontal: bool,
     bounces: bool,
+    /// `UIScrollView.bouncesZoom` (default: true).
+    bounces_zoom: bool,
+    /// `UIScrollView.delaysContentTouches` (default: true).
+    delays_content_touches: bool,
     paging_enabled: bool,
     directional_lock_enabled: bool,
     minimum_zoom_scale: CGFloat,
@@ -53,34 +56,6 @@ pub struct UIScrollViewHostObject {
     indicator_style: UIScrollViewIndicatorStyle,
 }
 impl_HostObject_with_superclass!(UIScrollViewHostObject);
-
-#[derive(Copy, Clone, Debug, Default)]
-#[repr(C, packed)]
-struct UIEdgeInsets {
-    top: CGFloat,
-    left: CGFloat,
-    bottom: CGFloat,
-    right: CGFloat,
-}
-unsafe impl SafeRead for UIEdgeInsets {}
-impl GuestRet for UIEdgeInsets {}
-impl GuestArg for UIEdgeInsets {
-    const REG_COUNT: usize = 4;
-    fn from_regs(regs: &[u32]) -> Self {
-        UIEdgeInsets {
-            top: GuestArg::from_regs(&regs[0..1]),
-            left: GuestArg::from_regs(&regs[1..2]),
-            bottom: GuestArg::from_regs(&regs[2..3]),
-            right: GuestArg::from_regs(&regs[3..4]),
-        }
-    }
-    fn to_regs(self, regs: &mut [u32]) {
-        GuestArg::to_regs(self.top, &mut regs[0..1]);
-        GuestArg::to_regs(self.left, &mut regs[1..2]);
-        GuestArg::to_regs(self.bottom, &mut regs[2..3]);
-        GuestArg::to_regs(self.right, &mut regs[3..4]);
-    }
-}
 
 impl Default for UIScrollViewHostObject {
     fn default() -> Self {
@@ -99,6 +74,8 @@ impl Default for UIScrollViewHostObject {
             always_bounce_vertical: false,
             always_bounce_horizontal: false,
             bounces: true,
+            bounces_zoom: true,
+            delays_content_touches: true,
             paging_enabled: false,
             directional_lock_enabled: false,
             minimum_zoom_scale: 1.0,
@@ -182,6 +159,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (bool)scrollEnabled {
     env.objc.borrow::<UIScrollViewHostObject>(this).scroll_enabled
 }
+// UIKit's property getter is `-isScrollEnabled`; `-scrollEnabled` is the
+// older spelling. Apps use both, so answer both from the same flag.
+- (bool)isScrollEnabled {
+    env.objc.borrow::<UIScrollViewHostObject>(this).scroll_enabled
+}
 - (())setScrollEnabled:(bool)enabled {
     env.objc.borrow_mut::<UIScrollViewHostObject>(this).scroll_enabled = enabled;
 }
@@ -213,6 +195,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow_mut::<UIScrollViewHostObject>(this).bounces = bounces;
 }
 
+- (bool)bouncesZoom {
+    env.objc.borrow::<UIScrollViewHostObject>(this).bounces_zoom
+}
+- (())setBouncesZoom:(bool)bounces {
+    env.objc.borrow_mut::<UIScrollViewHostObject>(this).bounces_zoom = bounces;
+}
+
 - (bool)alwaysBounceVertical {
     env.objc.borrow::<UIScrollViewHostObject>(this).always_bounce_vertical
 }
@@ -227,8 +216,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow_mut::<UIScrollViewHostObject>(this).always_bounce_horizontal = value;
 }
 
-- (())setDelaysContentTouches:(bool)_value {
-    // TODO
+- (bool)delaysContentTouches {
+    env.objc.borrow::<UIScrollViewHostObject>(this).delays_content_touches
+}
+- (())setDelaysContentTouches:(bool)value {
+    env.objc.borrow_mut::<UIScrollViewHostObject>(this).delays_content_touches = value;
 }
 
 // MARK: - Scroll indicators

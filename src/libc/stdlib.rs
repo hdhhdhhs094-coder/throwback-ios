@@ -8,9 +8,11 @@
 
 use crate::abi::{CallFromHost, GuestFunction};
 use crate::dyld::{export_c_func, export_c_func_aliased, FunctionExports};
+use crate::environment::GuestTermination;
 use crate::fs::{resolve_path, GuestPath};
 use crate::libc::clocale::{setlocale, LC_CTYPE};
 use crate::libc::errno::{set_errno, EINVAL};
+use crate::libc::signal::{raise_signal, RaiseOutcome, SIGABRT};
 use crate::libc::string::strlen;
 use crate::libc::wchar::wchar_t;
 use crate::mem::{ConstPtr, ConstVoidPtr, GuestUSize, MutPtr, MutVoidPtr, Ptr, SafeRead};
@@ -33,8 +35,9 @@ pub struct State {
     /// `0x1234ABCD330E` until `srand48`/`seed48` are called.
     drand48: Drand48State,
     pub atexit_handlers: Vec<GuestFunction>,
+    /// Buffer returned by the last `ecvt`/`fcvt` call.
+    cvt_buffer: Option<MutPtr<u8>>,
 }
-
 
 /// State for the POSIX `drand48`/`lrand48`/`mrand48` family. Mirrors what real
 /// libc keeps internally — a 48-bit state plus the multiplier `a` and addend
@@ -127,6 +130,9 @@ fn malloc(env: &mut Environment, mut size: GuestUSize) -> MutVoidPtr {
     let ptr = env.mem.alloc(size);
     if ptr.is_null() {
         set_errno(env, crate::libc::errno::ENOMEM);
+    } else {
+        let site = env.cpu.regs()[crate::cpu::Cpu::LR];
+        crate::mem::note_allocation_site(site, size);
     }
     ptr.cast()
 }
@@ -170,7 +176,12 @@ fn calloc(env: &mut Environment, count: GuestUSize, size: GuestUSize) -> MutVoid
         total = 1;
         // Защита от падения
     }
-    env.mem.calloc(total)
+    let ptr = env.mem.calloc(total);
+    if !ptr.is_null() {
+        let site = env.cpu.regs()[crate::cpu::Cpu::LR];
+        crate::mem::note_allocation_site(site, total);
+    }
+    ptr
 }
 
 fn NSZoneMalloc(env: &mut Environment, _zone: id, mut size: GuestUSize) -> MutVoidPtr {
@@ -248,7 +259,10 @@ fn posix_memalign(
     // Over-allocate so that we definitely have room for an aligned slice
     // plus a 4-byte header storing the original allocation pointer.
     let header: GuestUSize = std::mem::size_of::<u32>() as GuestUSize;
-    let Some(over) = size.checked_add(alignment).and_then(|s| s.checked_add(header)) else {
+    let Some(over) = size
+        .checked_add(alignment)
+        .and_then(|s| s.checked_add(header))
+    else {
         return crate::libc::errno::ENOMEM;
     };
     let raw = env.mem.alloc(over);
@@ -274,7 +288,11 @@ fn valloc(env: &mut Environment, size: GuestUSize) -> MutVoidPtr {
     const PAGE_SIZE: GuestUSize = 4096;
     let out: MutPtr<MutVoidPtr> = env.mem.alloc(4).cast();
     let rc = posix_memalign(env, out, PAGE_SIZE, size);
-    let ptr = if rc == 0 { env.mem.read(out) } else { MutVoidPtr::null() };
+    let ptr = if rc == 0 {
+        env.mem.read(out)
+    } else {
+        MutVoidPtr::null()
+    };
     env.mem.free(out.cast());
     ptr
 }
@@ -397,6 +415,12 @@ where
     Ok(count - offset)
 }
 
+// atoll has strtoll's decimal conversion semantics.
+// https://github.com/apple-oss-distributions/Libc/blob/main/stdlib/FreeBSD/atoll.c
+fn atoll(env: &mut Environment, string: ConstPtr<u8>) -> i64 {
+    strtoll(env, string, Ptr::null(), 10)
+}
+
 fn atoi(env: &mut Environment, s: ConstPtr<u8>) -> i32 {
     set_errno(env, 0);
     let (res, _) = strtol_inner(env, s, 10).unwrap_or((0, 0));
@@ -477,6 +501,16 @@ fn arc4random_addrandom(env: &mut Environment) -> u32 {
 fn arc4random(env: &mut Environment) -> u32 {
     env.libc_state.stdlib.arc4random = prng(env.libc_state.stdlib.arc4random);
     env.libc_state.stdlib.arc4random
+}
+
+/// Fill all requested bytes from the host's cryptographic random source.
+/// https://github.com/apple-oss-distributions/Libc/blob/main/gen/FreeBSD/arc4random.c
+fn arc4random_buf(env: &mut Environment, buffer: MutVoidPtr, size: GuestUSize) {
+    if size == 0 {
+        return;
+    }
+    getrandom::getrandom(env.mem.bytes_at_mut(buffer.cast(), size))
+        .expect("Could not obtain cryptographic random bytes");
 }
 
 /// `arc4random_uniform(upper_bound)` — returns a uniformly distributed
@@ -791,38 +825,162 @@ fn unsetenv(env: &mut Environment, name: ConstPtr<u8>) -> i32 {
     }
 }
 
-fn exit(env: &mut Environment, exit_code: i32) {
-    set_errno(env, 0);
-
-    // Забираем список функций через mem::take, чтобы избежать проблем с borrow
-    // checker,
-    // так как вызов call_from_host требует мутабельного доступа к env.
-    let handlers = std::mem::take(&mut env.libc_state.stdlib.atexit_handlers);
-
-    // По стандарту atexit вызывает функции в обратном порядке (LIFO), поэтому
-    // делаем .rev()
-    for func in handlers.into_iter().rev() {
-        log_dbg!("Executing atexit handler: {:?}", func);
-        // Вызываем гостевую функцию (она не принимает аргументов и ничего не
-        // возвращает)
-        let _: () = func.call_from_host(env, ());
+/// Try to turn a guest-only termination request into a non-local guest return.
+pub(crate) fn recover_guest_termination(env: &mut Environment, termination: &str) -> bool {
+    // Headless CLI runs (including TestApp) must preserve exact exit statuses
+    // and fail immediately on assertions or aborts.
+    if env.options.headless {
+        return false;
     }
 
-    // Log the exit so it's clear in CI/run logs why the process stopped;
-    // previously this exited silently, which made the logs end abruptly with no
-    // explanation.
-    echo!("App called exit({}); touchHLE will now quit.", exit_code);
-    std::process::exit(exit_code);
+    if let Some(path) = env.missing_unity_player_archive() {
+        echo!(
+            "Guest {} follows unavailable Unity player archive {:?}; refusing \
+             unsafe frame recovery.",
+            termination,
+            path
+        );
+        return false;
+    }
+
+    if env.guest_trap_bypass_still_on_stack() {
+        echo!(
+            "Guest {} happens inside a call chain that already hit a \
+             deliberate trap instruction; refusing frame recovery and ending \
+             the guest session cleanly.",
+            termination
+        );
+        return false;
+    }
+
+    log!(
+        "Guest {} on emulated thread {}; attempting validated frame recovery.",
+        termination,
+        env.current_thread
+    );
+    env.stack_trace_current();
+
+    if env.libc_state.signal.fatal_delivered {
+        echo!(
+            "Guest {} follows an earlier fatal hardware signal; refusing \
+             frame recovery and ending the guest session.",
+            termination
+        );
+        return false;
+    }
+
+    let Some(continuation) = crate::libc::cxxabi::unwind_to_app_frame(env) else {
+        return false;
+    };
+
+    echo!(
+        "Guest {} was recovered by unwinding to app frame {:#010x}.",
+        termination,
+        continuation.addr_with_thumb_bit()
+    );
+    true
+}
+
+/// End the guest process without terminating the host process.
+///
+/// This only requests a return through the active host boundary; it never exits
+/// or panics the emulator process directly.
+pub(crate) fn end_guest_termination(
+    env: &mut Environment,
+    termination: &str,
+    result: GuestTermination,
+) {
+    if matches!(result, GuestTermination::Signal(_)) {
+        env.libc_state.mmap.log_recent_calls();
+    }
+    echo!(
+        "App called {}; ending the guest session through the return-to-host \
+         path.",
+        termination
+    );
+    env.request_guest_termination(result);
+}
+
+/// Resume a validated app caller when possible, otherwise end only the guest.
+pub(crate) fn recover_or_end_guest_termination(
+    env: &mut Environment,
+    termination: &str,
+    result: GuestTermination,
+) {
+    if !recover_guest_termination(env, termination) {
+        end_guest_termination(env, termination, result);
+    }
+}
+
+/// End the session cleanly (after `main` returns or the last thread exits),
+/// running `atexit` handlers without attempting DRM-style frame recovery.
+pub(crate) fn exit_session(env: &mut Environment, exit_code: i32) {
+    set_errno(env, 0);
+    let termination = format!("exit({exit_code})");
+    let handlers = std::mem::take(&mut env.libc_state.stdlib.atexit_handlers);
+    for func in handlers.into_iter().rev() {
+        log_dbg!("Executing atexit handler: {:?}", func);
+        let _: () = func.call_from_host(env, ());
+        if env.is_guest_termination_requested() {
+            log_dbg!("An atexit handler requested controlled guest termination.");
+            return;
+        }
+    }
+
+    end_guest_termination(env, &termination, GuestTermination::Exit(exit_code));
+}
+
+/// Recover from nested DRM/SDK `exit` calls in GUI sessions when possible;
+/// otherwise run registered `atexit` handlers and end the guest session.
+pub(crate) fn exit(env: &mut Environment, exit_code: i32) {
+    set_errno(env, 0);
+    let termination = format!("exit({exit_code})");
+    if let Some(path) = env.missing_unity_player_archive().map(str::to_owned) {
+        echo!(
+            "Guest {} follows unavailable Unity player archive {:?}; ending \
+             the guest session without running atexit handlers.",
+            termination,
+            path
+        );
+        end_guest_termination(env, &termination, GuestTermination::Exit(exit_code));
+        return;
+    }
+    if recover_guest_termination(env, &termination) {
+        return;
+    }
+
+    exit_session(env, exit_code);
+}
+
+/// Shared implementation for termination functions that do not run `atexit`
+/// handlers (`_exit`, `_Exit` and `quick_exit`).
+fn immediate_exit(env: &mut Environment, name: &str, exit_code: i32) {
+    set_errno(env, 0);
+    let termination = format!("{name}({exit_code})");
+    recover_or_end_guest_termination(env, &termination, GuestTermination::Exit(exit_code));
+}
+
+fn _exit(env: &mut Environment, exit_code: i32) {
+    immediate_exit(env, "_exit", exit_code);
+}
+
+fn _Exit(env: &mut Environment, exit_code: i32) {
+    immediate_exit(env, "_Exit", exit_code);
+}
+
+fn quick_exit(env: &mut Environment, exit_code: i32) {
+    immediate_exit(env, "quick_exit", exit_code);
 }
 
 fn abort(env: &mut Environment) {
-    // abort() means the guest hit a fatal error (e.g. a failed assertion or an
-    // uncaught C++ exception calling std::terminate). Log it with a guest stack
-    // trace before quitting so the cause is visible, instead of exiting
-    // silently.
-    echo!("App called abort(); the guest encountered a fatal error.");
-    env.stack_trace_current();
-    std::process::exit(1);
+    let outcome = raise_signal(env, SIGABRT);
+    if outcome == RaiseOutcome::DefaultActionPerformed
+        || env.is_guest_termination_requested()
+        || env.is_guest_control_flow_redirected()
+    {
+        return;
+    }
+    recover_or_end_guest_termination(env, "abort()", GuestTermination::Signal(SIGABRT));
 }
 
 fn bsearch(
@@ -870,6 +1028,46 @@ fn strtof(env: &mut Environment, nptr: ConstPtr<u8>, endptr: MutPtr<ConstPtr<u8>
     number as f32
 }
 
+// `long double` on the iOS armv7 ABI is identical to `double`, so strtold*
+// return f64 exactly like strtod. The `_l` locale-aware variants take a
+// trailing `locale_t` we can ignore: our parsing is already locale-independent
+// (always the C locale). These were previously missing, so the dyld linker
+// installed return-0 stubs for them — which broke every guest that parses
+// numbers through them. Minecraft PE 0.14, for instance, parses its UI layout
+// percentage strings ("100%", "31.25%") with strtold_l; a stubbed 0 collapsed
+// all percentage-sized controls (main-menu buttons, title logo) to zero size,
+// making them invisible and untappable while fixed-pixel controls still worked.
+fn strtold(env: &mut Environment, nptr: ConstPtr<u8>, endptr: MutPtr<MutPtr<u8>>) -> f64 {
+    strtod(env, nptr, endptr)
+}
+
+fn strtold_l(
+    env: &mut Environment,
+    nptr: ConstPtr<u8>,
+    endptr: MutPtr<MutPtr<u8>>,
+    _locale: ConstVoidPtr,
+) -> f64 {
+    strtod(env, nptr, endptr)
+}
+
+fn strtod_l(
+    env: &mut Environment,
+    nptr: ConstPtr<u8>,
+    endptr: MutPtr<MutPtr<u8>>,
+    _locale: ConstVoidPtr,
+) -> f64 {
+    strtod(env, nptr, endptr)
+}
+
+fn strtof_l(
+    env: &mut Environment,
+    nptr: ConstPtr<u8>,
+    endptr: MutPtr<ConstPtr<u8>>,
+    _locale: ConstVoidPtr,
+) -> f32 {
+    strtof(env, nptr, endptr)
+}
+
 pub fn strtoul(
     env: &mut Environment,
     str: ConstPtr<u8>,
@@ -877,6 +1075,14 @@ pub fn strtoul(
     base: i32,
 ) -> u32 {
     set_errno(env, 0);
+    let base = base as u32;
+    if base != 0 && !(2..=36).contains(&base) {
+        if !endptr.is_null() {
+            env.mem.write(endptr, str.cast_mut());
+        }
+        set_errno(env, EINVAL);
+        return 0;
+    }
     let parse_res = str_to_int_inner_generic(
         env,
         |env, s, idx| Ok(env.mem.read(s + idx)),
@@ -910,14 +1116,22 @@ fn strtoull(
     base: i32,
 ) -> u64 {
     set_errno(env, 0);
+    let base = base as u32;
+    if base != 0 && !(2..=36).contains(&base) {
+        if !endptr.is_null() {
+            env.mem.write(endptr, str.cast_mut());
+        }
+        set_errno(env, EINVAL);
+        return 0;
+    }
     let parse_res = str_to_int_inner_generic(
         env,
         |env, s, idx| Ok(env.mem.read(s + idx)),
         |_, _, _| (),
         str.cast_mut(),
-        0, // starting offset
-        base.try_into().unwrap(),
-        u32::MAX, // <--- ИСПРАВЛЕНО НА u32::MAX
+        0,
+        base,
+        u32::MAX,
         |s, base| u64::from_str_radix(s, base).unwrap_or(u64::MAX),
         |num| num.wrapping_neg(),
     );
@@ -937,13 +1151,26 @@ fn strtoull(
     }
 }
 
-fn strtoll(
+fn strtoull_l(
     env: &mut Environment,
     str: ConstPtr<u8>,
     endptr: MutPtr<MutPtr<u8>>,
     base: i32,
-) -> i64 {
+    _locale: ConstVoidPtr,
+) -> u64 {
+    strtoull(env, str, endptr, base)
+}
+
+fn strtoll(env: &mut Environment, str: ConstPtr<u8>, endptr: MutPtr<MutPtr<u8>>, base: i32) -> i64 {
     set_errno(env, 0);
+    let base = base as u32;
+    if base != 0 && !(2..=36).contains(&base) {
+        if !endptr.is_null() {
+            env.mem.write(endptr, str.cast_mut());
+        }
+        set_errno(env, EINVAL);
+        return 0;
+    }
     let parse_res = str_to_int_inner_generic(
         env,
         |env, s, idx| Ok(env.mem.read(s + idx)),
@@ -952,15 +1179,25 @@ fn strtoll(
         0, // starting offset
         base.try_into().unwrap(),
         u32::MAX, // max_length
-        |s, base| i64::from_str_radix(s, base).unwrap_or(i64::MAX),
-        |num| num.checked_mul(-1).unwrap_or(i64::MIN),
+        |s, base| i128::from_str_radix(s, base).unwrap_or(i128::MAX),
+        |num| -num,
     );
     match parse_res {
         Ok((res, len)) => {
             if !endptr.is_null() {
                 env.mem.write(endptr, (str + len).cast_mut());
             }
-            res
+            match i64::try_from(res) {
+                Ok(value) => value,
+                Err(_) => {
+                    set_errno(env, super::errno::ERANGE);
+                    if res < 0 {
+                        i64::MIN
+                    } else {
+                        i64::MAX
+                    }
+                }
+            }
         }
         Err(_) => {
             if !endptr.is_null() {
@@ -969,6 +1206,16 @@ fn strtoll(
             0
         }
     }
+}
+
+fn strtoll_l(
+    env: &mut Environment,
+    str: ConstPtr<u8>,
+    endptr: MutPtr<MutPtr<u8>>,
+    base: i32,
+    _locale: ConstVoidPtr,
+) -> i64 {
+    strtoll(env, str, endptr, base)
 }
 
 fn strtol(env: &mut Environment, str: ConstPtr<u8>, endptr: MutPtr<MutPtr<u8>>, base: i32) -> i32 {
@@ -989,18 +1236,62 @@ fn strtol(env: &mut Environment, str: ConstPtr<u8>, endptr: MutPtr<MutPtr<u8>>, 
     }
 }
 
+fn dirname(env: &mut Environment, path: MutPtr<u8>) -> MutPtr<u8> {
+    if path.is_null() {
+        set_errno(env, EINVAL);
+        return Ptr::null();
+    }
+
+    let len = strlen(env, path.cast_const());
+    let mut bytes: Vec<u8> = (0..len).map(|i| env.mem.read(path + i)).collect();
+    while bytes.len() > 1 && bytes.last() == Some(&b'/') {
+        bytes.pop();
+    }
+
+    let output = if bytes.is_empty() {
+        b".".to_vec()
+    } else if let Some(slash) = bytes.iter().rposition(|&b| b == b'/') {
+        if slash == 0 {
+            b"/".to_vec()
+        } else {
+            bytes[..slash].to_vec()
+        }
+    } else {
+        b".".to_vec()
+    };
+
+    for (i, byte) in output.iter().enumerate() {
+        env.mem.write(path + i as GuestUSize, *byte);
+    }
+    env.mem.write(path + output.len() as GuestUSize, b'\0');
+    path
+}
+
 fn realpath(
     env: &mut Environment,
     file_name: ConstPtr<u8>,
     resolve_name: MutPtr<u8>,
 ) -> MutPtr<u8> {
-    assert!(!resolve_name.is_null());
-    let file_name_str = env.mem.cstr_at_utf8(file_name).unwrap();
+    let file_name_str = match env.mem.cstr_at_utf8(file_name) {
+        Ok(s) => s,
+        Err(_) => {
+            set_errno(env, EINVAL);
+            return Ptr::null();
+        }
+    };
     let resolved = resolve_path(
         GuestPath::new(file_name_str),
         Some(env.fs.working_directory()),
     );
     let result = format!("/{}", resolved.join("/"));
+    let resolve_name = if resolve_name.is_null() {
+        // POSIX: when @resolve_name is NULL, realpath() must allocate a
+        // buffer for the resolved path (up to PATH_MAX bytes).
+        let buf: MutPtr<u8> = env.mem.alloc((result.len() + 1) as GuestUSize).cast();
+        buf
+    } else {
+        resolve_name
+    };
     env.mem
         .bytes_at_mut(resolve_name, result.len() as GuestUSize)
         .copy_from_slice(result.as_bytes());
@@ -1036,8 +1327,12 @@ fn wcstombs(
     pwcs: MutPtr<wchar_t>,
     n: GuestUSize,
 ) -> GuestUSize {
+    // The conversion below produces UTF-8, which is also right for ASCII text
+    // in the C locale. BioShock switches LC_CTYPE to UTF-8 before calling this.
+    // TODO: support other locales
     let ctype_locale = setlocale(env, LC_CTYPE, Ptr::null());
-    assert_eq!(env.mem.read(ctype_locale), b'C');
+    let ctype_locale = env.mem.cstr_at(ctype_locale);
+    assert!(ctype_locale == b"C" || ctype_locale.ends_with(b"UTF-8"));
     if n == 0 {
         return 0;
     }
@@ -1094,11 +1389,6 @@ fn system(env: &mut Environment, cmd: ConstPtr<u8>) -> i32 {
             0
         }
     }
-}
-
-fn dladdr(_env: &mut Environment, _addr: ConstVoidPtr, _info: MutVoidPtr) -> i32 {
-    // FakeDladdr
-    0
 }
 
 fn kqueue(_env: &mut Environment) -> i32 {
@@ -1178,6 +1468,7 @@ fn __assert_rtn(
         file_str,
         line
     );
+    abort(env);
 }
 
 fn __assert(env: &mut Environment, expr: ConstPtr<u8>, file: ConstPtr<u8>, line: i32) {
@@ -1189,6 +1480,7 @@ fn __assert(env: &mut Environment, expr: ConstPtr<u8>, file: ConstPtr<u8>, line:
         file_str,
         line
     );
+    abort(env);
 }
 
 fn __assert_fail(
@@ -1208,99 +1500,162 @@ fn __assert_fail(
         file_str,
         line
     );
+    abort(env);
 }
 
 fn read_cstr_safe(env: &mut Environment, ptr: ConstPtr<u8>) -> String {
     if ptr.is_null() {
         return "(null)".to_string();
     }
-    // Read bytes until NUL terminator.
-    let mut bytes = Vec::new();
-    let mut offset = 0u32;
-    loop {
-        let b: u8 = env.mem.read(ptr + offset);
-        if b == 0 {
-            break;
-        }
-        bytes.push(b);
-        offset += 1;
-    }
-    String::from_utf8(bytes).unwrap_or_else(|_| "(invalid utf-8)".to_string())
+    // Assertions can arrive after guest memory corruption. Keep diagnostics
+    // bounded rather than scanning an unterminated guest buffer forever.
+    String::from_utf8(env.mem.cstr_at(ptr).to_vec())
+        .unwrap_or_else(|_| "(invalid utf-8)".to_string())
 }
 
-#[allow(non_snake_case)]
-fn _fcvt(
+/// Digits of `value`'s magnitude like `__dtoa()` returns them, without
+/// trailing zeros (but "0" for zero), together with the position of the
+/// decimal point relative to them. `fixed` selects `ndigit` digits after the
+/// decimal point (dtoa mode 3) instead of `ndigit` significant digits (mode
+/// 2). Callers handle infinities and NaNs.
+fn dtoa_digits(value: f64, ndigit: i32, fixed: bool) -> (Vec<u8>, i32) {
+    const MAX_DIGITS: usize = 80;
+    let value = value.abs();
+    if value == 0.0 {
+        return (b"0".to_vec(), 1);
+    }
+    let (mut digits, decpt) = if fixed {
+        let formatted = format!("{:.*}", ndigit.clamp(0, MAX_DIGITS as i32) as usize, value);
+        let (int_part, frac_part) = formatted.split_once('.').unwrap_or((&formatted, ""));
+        let all = format!("{int_part}{frac_part}").into_bytes();
+        let zeros = all.iter().take_while(|&&c| c == b'0').count();
+        (all[zeros..].to_vec(), int_part.len() as i32 - zeros as i32)
+    } else {
+        let precision = (ndigit.clamp(1, MAX_DIGITS as i32) - 1) as usize;
+        let formatted = format!("{:.*e}", precision, value);
+        let (mantissa, exponent) = formatted.split_once('e').unwrap();
+        let digits = mantissa.bytes().filter(|&c| c != b'.').collect();
+        (digits, exponent.parse::<i32>().unwrap() + 1)
+    };
+    while digits.last() == Some(&b'0') {
+        digits.pop();
+    }
+    (digits, decpt)
+}
+
+/// Shared implementation of `ecvt` and `fcvt`, like FreeBSD's `__cvt`, which
+/// Apple's libc uses: the digits are padded with zeros to `ndigit`
+/// significant digits (`ecvt`) or `ndigit` digits after the decimal point
+/// (`fcvt`), and are returned in a buffer that the next call reuses.
+fn cvt(
     env: &mut Environment,
     value: f64,
-    ndigits: i32,
+    ndigit: i32,
     decpt: MutPtr<i32>,
     sign: MutPtr<i32>,
+    fixed: bool,
 ) -> MutPtr<u8> {
-    set_errno(env, 0);
-    let is_negative = value.is_sign_negative() && value != 0.0;
-    let val_abs = value.abs();
-    // Format the number with the requested fractional digits
-    let ndigits_usize = ndigits.max(0) as usize;
-    let formatted = format!("{:.*}", ndigits_usize, val_abs);
-
-    let mut digits = String::with_capacity(formatted.len());
-    let mut decimal_pos = formatted.len() as i32;
-    let mut dot_found = false;
-
-    // Extract decimal position and remove the dot from the string
-    for (i, c) in formatted.chars().enumerate() {
-        if c == '.' {
-            decimal_pos = i as i32;
-            dot_found = true;
-        } else {
-            digits.push(c);
+    let ndigit = ndigit.max(0);
+    let (digits, point, negative) = if value.is_nan() || value.is_infinite() {
+        let digits = if value.is_nan() { "nan" } else { "inf" };
+        (digits.as_bytes().to_vec(), 0, value.is_sign_negative())
+    } else if value == 0.0 {
+        let len = ndigit.max(1) as usize;
+        (vec![b'0'; len], if fixed { 0 } else { 1 }, false)
+    } else {
+        let (mut digits, point) = dtoa_digits(value, ndigit, fixed);
+        let len = if fixed { ndigit + point } else { ndigit };
+        while (digits.len() as i32) < len {
+            digits.push(b'0');
         }
-    }
-
-    if !dot_found {
-        decimal_pos = digits.len() as i32;
-    }
-
-    // Remove leading zero for numbers < 1 to match C behavior
-    if digits.starts_with('0') && decimal_pos == 1 && digits.len() > 1 {
-        digits.remove(0);
-        decimal_pos -= 1;
-    }
-
+        (digits, point, value < 0.0)
+    };
     if !decpt.is_null() {
-        env.mem.write(decpt, decimal_pos);
+        env.mem.write(decpt, point);
     }
     if !sign.is_null() {
-        env.mem.write(sign, if is_negative { 1 } else { 0 });
+        env.mem.write(sign, negative as i32);
     }
 
-    // Allocate in guest memory and CAST to a u8 pointer
-    let buf_len = (digits.len() + 1) as GuestUSize;
-    let buf: MutPtr<u8> = env.mem.alloc(buf_len).cast();
-
-    env.mem
-        .bytes_at_mut(buf, digits.len() as GuestUSize)
-        .copy_from_slice(digits.as_bytes());
-    env.mem.write(buf + digits.len() as GuestUSize, b'\0');
+    if let Some(old) = env.libc_state.stdlib.cvt_buffer.take() {
+        env.mem.free(old.cast());
+    }
+    let buf = env.mem.alloc_and_write_cstr(&digits);
+    env.libc_state.stdlib.cvt_buffer = Some(buf);
     buf
 }
 
-#[allow(non_snake_case)]
-fn _gcvt(env: &mut Environment, value: f64, ndigit: i32, buf: MutPtr<u8>) -> MutPtr<u8> {
-    set_errno(env, 0);
-    let ndigit = ndigit.max(0) as usize;
-    // В Rust нет точного аналога "g", поэтому мы используем стандартный трейт
-    // Display
-    // с указанием точности (количества знаков после запятой).
-    let s = format!("{:.*}", ndigit, value);
+fn ecvt(
+    env: &mut Environment,
+    value: f64,
+    ndigit: i32,
+    decpt: MutPtr<i32>,
+    sign: MutPtr<i32>,
+) -> MutPtr<u8> {
+    cvt(env, value, ndigit, decpt, sign, false)
+}
 
-    let bytes = s.as_bytes();
-    let len = bytes.len() as GuestUSize;
-    if !buf.is_null() {
-        env.mem.bytes_at_mut(buf, len).copy_from_slice(bytes);
-        env.mem.write(buf + len, b'\0');
+fn fcvt(
+    env: &mut Environment,
+    value: f64,
+    ndigit: i32,
+    decpt: MutPtr<i32>,
+    sign: MutPtr<i32>,
+) -> MutPtr<u8> {
+    cvt(env, value, ndigit, decpt, sign, true)
+}
+
+/// `gcvt()`, following FreeBSD's implementation: `ndigit` significant
+/// digits without trailing zeros, in exponential form when the decimal point
+/// would be outside them.
+fn gcvt(env: &mut Environment, value: f64, ndigit: i32, buf: MutPtr<u8>) -> MutPtr<u8> {
+    if buf.is_null() {
+        return buf;
     }
-
+    let mut out = Vec::new();
+    if ndigit <= 0 {
+        // Nothing to write but the terminator.
+    } else if value.is_nan() || value.is_infinite() {
+        let text = format!(
+            "{}{}",
+            if value.is_sign_negative() { "-" } else { "" },
+            if value.is_nan() { "nan" } else { "inf" }
+        );
+        out.extend(text.bytes().take(ndigit as usize));
+    } else {
+        let (digits, decpt) = dtoa_digits(value, ndigit, false);
+        if value < 0.0 {
+            out.push(b'-');
+        }
+        if decpt < 0 || decpt > ndigit {
+            out.push(digits[0]);
+            out.push(b'.');
+            if digits.len() > 1 {
+                out.extend_from_slice(&digits[1..]);
+            } else {
+                out.push(b'0');
+            }
+            let exponent = decpt - 1;
+            let sign = if exponent < 0 { '-' } else { '+' };
+            out.extend(format!("e{}{}", sign, exponent.abs()).bytes());
+        } else {
+            let decpt = decpt as usize;
+            for i in 0..decpt {
+                out.push(*digits.get(i).unwrap_or(&b'0'));
+            }
+            if digits.len() > decpt {
+                if decpt == 0 {
+                    out.push(b'0');
+                }
+                out.push(b'.');
+                out.extend_from_slice(&digits[decpt..]);
+            }
+        }
+    }
+    env.mem
+        .bytes_at_mut(buf, out.len() as GuestUSize)
+        .copy_from_slice(&out);
+    env.mem.write(buf + out.len() as GuestUSize, b'\0');
     buf
 }
 
@@ -1614,19 +1969,39 @@ fn flistxattr(
 /// call).
 ///
 /// Return value: Z_OK (0) on success.
-fn inflateReset2(
-    _env: &mut Environment,
-    _strm: MutVoidPtr,
-    _window_bits: i32,
-) -> i32 {
+fn inflateReset2(_env: &mut Environment, _strm: MutVoidPtr, _window_bits: i32) -> i32 {
     // Z_OK = 0. We cannot easily call back into the guest's inflateReset
     // from host code without the full z_stream layout. However, the most
     // common pattern is that inflateReset2 is called right after inflateInit2
     // (which already set window bits) or before any actual inflate call.
     // Returning Z_OK lets the app proceed — the stream state was already
     // initialized by the guest's inflateInit2 which IS in the old libz.
-    log_dbg!("inflateReset2(strm={:?}, windowBits={}) -> Z_OK (stubbed)", _strm, _window_bits);
+    log_dbg!(
+        "inflateReset2(strm={:?}, windowBits={}) -> Z_OK (stubbed)",
+        _strm,
+        _window_bits
+    );
     0 // Z_OK
+}
+
+/// `int getloadavg(double loadavg[], int nelem)`
+///
+/// Samples the system load averages. There is no real load on an emulated
+/// device, so report a calm fixed load (as an idle device would).
+fn getloadavg(env: &mut Environment, loadavg: MutPtr<f64>, nelem: i32) -> i32 {
+    if nelem < 0 {
+        return -1;
+    }
+    if nelem == 0 {
+        return 0;
+    }
+    let count = nelem.min(3);
+    let samples = [0.5, 0.5, 0.5];
+    for i in 0..count {
+        env.mem
+            .write(loadavg + i as GuestUSize, samples[i as usize]);
+    }
+    count
 }
 
 pub const FUNCTIONS: FunctionExports = &[
@@ -1640,8 +2015,10 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(valloc(_)),
     export_c_func!(atexit(_)),
     export_c_func!(atoi(_)),
+    export_c_func!(atoll(_)),
     export_c_func!(atol(_)),
     export_c_func!(atof(_)),
+    export_c_func!(getloadavg(_, _)),
     export_c_func!(strtod(_, _)),
     export_c_func!(srand(_)),
     export_c_func!(sranddev()),
@@ -1650,6 +2027,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(srandom(_)),
     export_c_func!(random()),
     export_c_func!(arc4random()),
+    export_c_func!(arc4random_buf(_, _)),
     export_c_func!(arc4random_uniform(_)),
     export_c_func!(arc4random_stir()),
     export_c_func!(arc4random_addrandom()),
@@ -1671,16 +2049,26 @@ pub const FUNCTIONS: FunctionExports = &[
     // <--- ИСПРАВЛЕНИЕ НА 3 АРГУМЕНТА ГОСТЯ
     export_c_func!(unsetenv(_)),
     export_c_func!(exit(_)),
+    export_c_func!(_exit(_)),
+    export_c_func!(_Exit(_)),
+    export_c_func!(quick_exit(_)),
     export_c_func!(abort()),
     export_c_func_aliased!("_abort", abort()),
     export_c_func!(bsearch(_, _, _, _, _)),
     export_c_func!(strtof(_, _)),
+    export_c_func!(strtold(_, _)),
+    export_c_func!(strtold_l(_, _, _)),
+    export_c_func!(strtod_l(_, _, _)),
+    export_c_func!(strtof_l(_, _, _)),
     export_c_func!(strtoul(_, _, _)),
     export_c_func!(strtoull(_, _, _)),
+    export_c_func!(strtoull_l(_, _, _, _)),
     export_c_func!(strtoll(_, _, _)),
+    export_c_func!(strtoll_l(_, _, _, _)),
     export_c_func_aliased!("strtoq", strtoll(_, _, _)),
     export_c_func_aliased!("strtouq", strtoull(_, _, _)),
     export_c_func!(strtol(_, _, _)),
+    export_c_func!(dirname(_)),
     export_c_func!(realpath(_, _)),
     export_c_func_aliased!("realpath$DARWIN_EXTSN", realpath(_, _)),
     // mbstowcs and wcstombs are exported from libc::wchar; not duplicated here.
@@ -1690,10 +2078,10 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(__assert_rtn(_, _, _, _)),
     export_c_func!(__assert(_, _, _)),
     export_c_func!(__assert_fail(_, _, _, _)),
-    export_c_func!(_fcvt(_, _, _, _)),
-    export_c_func!(_gcvt(_, _, _)),
+    export_c_func!(ecvt(_, _, _, _)),
+    export_c_func!(fcvt(_, _, _, _)),
+    export_c_func!(gcvt(_, _, _)),
     export_c_func!(system(_)),
-    export_c_func!(dladdr(_, _)),
     export_c_func!(kqueue()),
     export_c_func!(_NSGetExecutablePath(_, _)),
     export_c_func!(kevent(_, _, _, _, _, _)),

@@ -4,7 +4,7 @@
  * file, you can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-use super::ns_string::to_rust_string;
+use super::ns_string::{self, to_rust_string};
 use super::NSUInteger;
 use crate::frameworks::foundation::ns_keyed_unarchiver::decode_current_data;
 use crate::frameworks::foundation::NSRange;
@@ -23,6 +23,80 @@ pub(super) struct NSDataHostObject {
 }
 
 impl HostObject for NSDataHostObject {}
+
+fn write_cocoa_file_read_error(env: &mut Environment, error_ptr: MutVoidPtr, code: i32) {
+    if error_ptr.is_null() {
+        return;
+    }
+    let domain = crate::frameworks::foundation::ns_string::get_static_str(
+        env,
+        crate::frameworks::foundation::ns_error::NSCocoaErrorDomain,
+    );
+    let ns_error: id = msg_class![env; NSError alloc];
+    let ns_error: id = msg![env; ns_error initWithDomain:domain code:code userInfo:nil];
+    autorelease(env, ns_error);
+    env.mem.write(error_ptr.cast(), ns_error);
+}
+
+const NSDataBase64Encoding64CharacterLineLength: NSUInteger = 1 << 0;
+const NSDataBase64Encoding76CharacterLineLength: NSUInteger = 1 << 1;
+const NSDataBase64EncodingEndLineWithCarriageReturn: NSUInteger = 1 << 4;
+const NSDataBase64EncodingEndLineWithLineFeed: NSUInteger = 1 << 5;
+
+/// Standard Base64 (RFC 4648, `+/` alphabet, `=` padding), as produced by
+/// Apple's `-base64EncodedDataWithOptions:` and
+/// `-base64EncodedStringWithOptions:`. With a line length option the output
+/// is split into lines joined by the requested line ending (CR LF if none is
+/// given), with no ending after the last line.
+/// https://developer.apple.com/documentation/foundation/nsdatabase64encodingoptions
+fn base64_encode_with_options(input: &[u8], options: NSUInteger) -> Vec<u8> {
+    let encoded = base64_encode(input);
+    let line_length = if options & NSDataBase64Encoding64CharacterLineLength != 0 {
+        64
+    } else if options & NSDataBase64Encoding76CharacterLineLength != 0 {
+        76
+    } else {
+        return encoded;
+    };
+    let mut line_ending = Vec::new();
+    if options & NSDataBase64EncodingEndLineWithCarriageReturn != 0 {
+        line_ending.push(b'\r');
+    }
+    if options & NSDataBase64EncodingEndLineWithLineFeed != 0 {
+        line_ending.push(b'\n');
+    }
+    if line_ending.is_empty() {
+        line_ending.extend_from_slice(b"\r\n");
+    }
+    encoded
+        .chunks(line_length)
+        .collect::<Vec<_>>()
+        .join(&line_ending[..])
+}
+
+fn base64_encode(input: &[u8]) -> Vec<u8> {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(ALPHABET[(b0 >> 2) as usize]);
+        out.push(ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize]);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize]);
+        } else {
+            out.push(b'=');
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[(b2 & 0x3f) as usize]);
+        } else {
+            out.push(b'=');
+        }
+    }
+    out
+}
 
 pub const CLASSES: ClassExports = objc_classes! {
 
@@ -84,10 +158,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 + (id)dataWithContentsOfFile:(id)path
                      options:(NSUInteger)options
                        error:(MutVoidPtr)error {
-    let _ = options;
-    let _ = error;
     let new: id = msg![env; this alloc];
-    let new: id = msg![env; new initWithContentsOfFile:path];
+    let new: id = msg![env; new initWithContentsOfFile:path options:options error:error];
     autorelease(env, new)
 }
 
@@ -106,10 +178,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 + (id)dataWithContentsOfURL:(id)url
                     options:(NSUInteger)options
                       error:(MutVoidPtr)error {
-    let _ = options;
-    let _ = error;
     let new: id = msg![env; this alloc];
-    let new: id = msg![env; new initWithContentsOfURL:url];
+    let new: id = msg![env; new initWithContentsOfURL:url options:options error:error];
     autorelease(env, new)
 }
 
@@ -163,18 +233,61 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)initWithContentsOfURL:(id)url {
-    if url == nil {
-        release(env, this);
-        return nil;
-    }
-    let path: id = msg![env; url path];
-    msg![env; this initWithContentsOfFile:path]
+    msg![env; this initWithContentsOfURL:url options:0u32 error:(MutVoidPtr::null())]
 }
 
 - (id)initWithContentsOfURL:(id)url
                     options:(NSUInteger)_options
-                      error:(MutVoidPtr)_error {
-    msg![env; this initWithContentsOfURL:url]
+                      error:(MutVoidPtr)error_ptr {
+    // `*error` is only written on failure: callers may pass an uninitialized
+    // pointer.
+    if url == nil {
+        write_cocoa_file_read_error(env, error_ptr, 258);
+        release(env, this);
+        return nil;
+    }
+
+    let is_file: bool = msg![env; url isFileURL];
+    if is_file {
+        let path: id = msg![env; url path];
+        return msg![env; this initWithContentsOfFile:path options:0u32 error:error_ptr];
+    }
+
+    let result = crate::frameworks::foundation::url_loading::send(
+        crate::frameworks::foundation::url_loading::get_request_from_url(env, url),
+        env.options.network_access,
+    );
+    match result {
+        Ok(response) => {
+            if response.body.is_empty() {
+                return this;
+            }
+            let length: NSUInteger = response.body.len().try_into().unwrap_or(u32::MAX);
+            let bytes: MutPtr<u8> = env.mem.alloc(length).cast();
+            env.mem
+                .bytes_at_mut(bytes, length)
+                .copy_from_slice(&response.body);
+            let initialized: id = msg![env;
+                this initWithBytes:(bytes.cast_const().cast_void()) length:length];
+            env.mem.free(bytes.cast());
+            initialized
+        }
+        Err(network_error) => {
+            if !error_ptr.is_null() {
+                let error = crate::frameworks::foundation::url_loading::make_foundation_error(
+                    env,
+                    &network_error,
+                );
+                crate::frameworks::foundation::url_loading::write_error_out_parameter(
+                    env,
+                    error_ptr,
+                    error,
+                );
+            }
+            release(env, this);
+            nil
+        }
+    }
 }
 
 - (id)initWithContentsOfFile:(id)path {
@@ -183,7 +296,24 @@ pub const CLASSES: ClassExports = objc_classes! {
         return nil;
     }
     let path_str = to_rust_string(env, path);
-    let Ok(bytes) = env.fs.read(GuestPath::new(&path_str)) else {
+    let bytes = env.fs.read(GuestPath::new(&path_str)).ok();
+    let lower_path = path_str.to_ascii_lowercase();
+    if crate::env_flag_cached!("TOUCHHLE_TRACE_RESOURCES")
+        && [".fnt", ".png", ".plist", ".jpg", ".jpeg"]
+            .iter()
+            .any(|extension| lower_path.ends_with(extension))
+    {
+        static RESOURCE_TRACE_COUNT: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        if RESOURCE_TRACE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 300 {
+            log!(
+                "[RESOURCE-TRACE] NSData path={:?} bytes={:?}",
+                path_str,
+                bytes.as_ref().map(Vec::len)
+            );
+        }
+    }
+    let Some(bytes) = bytes else {
         log_dbg!("NSData: Failed to read file at {:?}", path_str);
         release(env, this);
         return nil;
@@ -204,8 +334,21 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)initWithContentsOfFile:(id)path
                      options:(NSUInteger)_options
-                       error:(MutVoidPtr)_error {
-    msg![env; this initWithContentsOfFile:path]
+                       error:(MutVoidPtr)error_ptr {
+    if path == nil {
+        write_cocoa_file_read_error(env, error_ptr, 258);
+        release(env, this);
+        return nil;
+    }
+    let result: id = msg![env; this initWithContentsOfFile:path];
+    if result == nil {
+        write_cocoa_file_read_error(
+            env,
+            error_ptr,
+            crate::frameworks::foundation::ns_error::NSFileReadNoSuchFileError,
+        );
+    }
+    result
 }
 
 - (id)initWithContentsOfMappedFile:(id)path {
@@ -250,6 +393,45 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (NSUInteger)length {
     env.objc.borrow::<NSDataHostObject>(this).length
+}
+- (id)base64EncodedDataWithOptions:(NSUInteger)options {
+    let source = {
+        let host = env.objc.borrow::<NSDataHostObject>(this);
+        if host.length == 0 || host.bytes.is_null() {
+            Vec::new()
+        } else {
+            env.mem
+                .bytes_at(host.bytes.cast_const().cast(), host.length)
+                .to_vec()
+        }
+    };
+    let encoded = base64_encode_with_options(&source, options);
+    let len = encoded.len() as NSUInteger;
+    if len == 0 {
+        return msg_class![env; NSData data];
+    }
+    let buffer: MutVoidPtr = env.mem.alloc(len);
+    env.mem
+        .bytes_at_mut(buffer.cast(), len)
+        .copy_from_slice(&encoded);
+    msg_class![env; NSData dataWithBytesNoCopy:buffer length:len freeWhenDone:true]
+}
+
+// https://developer.apple.com/documentation/foundation/nsdata/1413546-base64encodedstringwithoptions
+- (id)base64EncodedStringWithOptions:(NSUInteger)options { // NSString*
+    let data: id = msg![env; this base64EncodedDataWithOptions:options];
+    let encoded = {
+        let bytes: ConstVoidPtr = msg![env; data bytes];
+        let length: NSUInteger = msg![env; data length];
+        if length == 0 {
+            String::new()
+        } else {
+            // Base64 output is always ASCII.
+            String::from_utf8(env.mem.bytes_at(bytes.cast(), length).to_vec()).unwrap()
+        }
+    };
+    let string = ns_string::from_rust_string(env, encoded);
+    autorelease(env, string)
 }
 
 // =========================================================================
@@ -394,10 +576,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     let success: bool = msg![env; this writeToFile:path atomically:false];
     if !success {
         log!("Warning: NSData writeToFile:options:error: failed");
-    }
-    if !error.is_null() {
-        let error_ptr: MutPtr<id> = error.cast();
-        env.mem.write(error_ptr, nil);
+        if !error.is_null() {
+            let error_ptr: MutPtr<id> = error.cast();
+            env.mem.write(error_ptr, nil);
+        }
     }
     success
 }
@@ -671,4 +853,31 @@ pub fn to_rust_slice(env: &mut Environment, data: id) -> &[u8] {
     }
     let casted_ptr: ConstPtr<u8> = borrowed_data.bytes.cast_const().cast();
     env.mem.bytes_at(casted_ptr, borrowed_data.length)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_line_length_options() {
+        let input = [0u8; 60]; // 80 Base64 characters
+        let plain = base64_encode_with_options(&input, 0);
+        assert_eq!(plain.len(), 80);
+        assert!(!plain.contains(&b'\r') && !plain.contains(&b'\n'));
+
+        let crlf = base64_encode_with_options(&input, NSDataBase64Encoding64CharacterLineLength);
+        assert_eq!(crlf, [&plain[..64], b"\r\n", &plain[64..]].concat());
+
+        let lf = base64_encode_with_options(
+            &input,
+            NSDataBase64Encoding76CharacterLineLength | NSDataBase64EncodingEndLineWithLineFeed,
+        );
+        assert_eq!(lf, [&plain[..76], b"\n", &plain[76..]].concat());
+
+        // No line ending after a final full line.
+        let short =
+            base64_encode_with_options(&[0u8; 48], NSDataBase64Encoding64CharacterLineLength);
+        assert_eq!(short.len(), 64);
+    }
 }

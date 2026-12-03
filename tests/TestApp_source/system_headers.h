@@ -16,6 +16,7 @@
 #include <CoreFoundation/CFURL.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 // Objective-C runtime
 
@@ -40,6 +41,34 @@ static inline NSRange NSMakeRange(NSUInteger loc, NSUInteger len) {
 
 #define nil ((id)0)
 
+typedef void *Ivar;
+typedef id (*IMP)(id, SEL, ...);
+#ifdef __cplusplus
+extern "C" {
+#endif
+Class objc_getClass(const char *name);
+Class object_getClass(id object);
+Class class_getSuperclass(Class cls);
+size_t class_getInstanceSize(Class cls);
+BOOL class_isMetaClass(Class cls);
+Class objc_allocateClassPair(Class superclass, const char *name, size_t extraBytes);
+void objc_registerClassPair(Class cls);
+void objc_disposeClassPair(Class cls);
+BOOL class_addIvar(Class cls, const char *name, size_t size, uint8_t alignment,
+                   const char *types);
+BOOL class_addMethod(Class cls, SEL name, IMP imp, const char *types);
+Ivar class_getInstanceVariable(Class cls, const char *name);
+ptrdiff_t ivar_getOffset(Ivar ivar);
+id object_getIvar(id object, Ivar ivar);
+void object_setIvar(id object, Ivar ivar, id value);
+Ivar object_getInstanceVariable(id object, const char *name, void **value);
+Ivar object_setInstanceVariable(id object, const char *name, void *value);
+void *object_getIndexedIvars(id object);
+SEL sel_registerName(const char *name);
+#ifdef __cplusplus
+}
+#endif
+
 // id objc_msgSend(id, SEL, ...);
 
 // Foundation
@@ -58,7 +87,28 @@ static inline NSRange NSMakeRange(NSUInteger loc, NSUInteger len) {
 - (void)dealloc;
 - (NSUInteger)retainCount;
 - (id)performSelector:(SEL)selector;
+- (id)performSelector:(SEL)selector withObject:(id)object;
 - (BOOL)respondsToSelector:(SEL)selector;
+@end
+
+
+@interface NSBundle : NSObject
++ (NSBundle *)mainBundle;
+// `NSString` is declared further down this header, so these use `id`.
++ (instancetype)bundleWithPath:(id)path;
++ (instancetype)bundleWithIdentifier:(id)identifier;
+- (id)bundleIdentifier;
+- (id)pathForResource:(id)name ofType:(id)extension;
+- (id)loadNibNamed:(id)name owner:(id)owner options:(id)options;
+@end
+
+@interface NSUserDefaults : NSObject
++ (NSUserDefaults *)standardUserDefaults;
+- (id)objectForKey:(id)key;
+- (void)setObject:(id)value forKey:(id)key;
+- (void)removeObjectForKey:(id)key;
+- (void)registerDefaults:(id)defaults;
+- (id)persistentDomainForName:(id)domain;
 @end
 
 @interface NSAutoreleasePool : NSObject
@@ -78,6 +128,11 @@ static inline NSRange NSMakeRange(NSUInteger loc, NSUInteger len) {
 @interface NSDictionary<KeyType, ObjectType> : NSObject
 + (instancetype)dictionaryWithObjects:(NSArray<ObjectType> *)objects
                               forKeys:(NSArray<KeyType> *)keys;
+// Required by the `@{key: value}` literal syntax: Clang looks up this
+// selector to type-check a dictionary literal.
++ (instancetype)dictionaryWithObjects:(const id [])objects
+                              forKeys:(const id [])keys
+                                count:(NSUInteger)count;
 - (NSUInteger)count;
 - (ObjectType)objectForKey:(KeyType)aKey;
 - (BOOL)isEqualToDictionary:(NSDictionary *)otherDictionary;
@@ -112,6 +167,8 @@ typedef enum {
 @end
 
 @interface NSNumber : NSValue
++ (NSNumber *)numberWithInt:(int)value;
++ (NSNumber *)numberWithUnsignedInt:(unsigned)value;
 + (NSNumber *)numberWithFloat:(float)value;
 + (NSNumber *)numberWithBool:(bool)value;
 @end
@@ -140,6 +197,7 @@ typedef double NSTimeInterval;
 @end
 
 @interface NSURL : NSObject
++ (instancetype)URLWithString:(NSString *)string;
 @end
 
 @interface NSData : NSObject
@@ -319,6 +377,26 @@ void CGContextSetRGBFillColor(CGContextRef c, CGFloat r, CGFloat g, CGFloat b,
                               CGFloat a);
 void CGContextFillRect(CGContextRef c, CGRect rect);
 
+typedef enum {
+  kCGBlendModeNormal,
+  kCGBlendModeMultiply,
+  kCGBlendModeScreen,
+  kCGBlendModeOverlay,
+  kCGBlendModeDarken,
+  kCGBlendModeLighten,
+  kCGBlendModeColorDodge,
+  kCGBlendModeColorBurn,
+  kCGBlendModeSoftLight,
+  kCGBlendModeHardLight,
+  kCGBlendModeDifference,
+  kCGBlendModeExclusion,
+  kCGBlendModeHue,
+  kCGBlendModeSaturation,
+  kCGBlendModeColor,
+  kCGBlendModeLuminosity,
+} CGBlendMode;
+void CGContextSetBlendMode(CGContextRef c, CGBlendMode mode);
+
 // `CGFont.h` and `CGContext.h` text functions.
 
 typedef struct _CGFont *CGFontRef;
@@ -356,6 +434,9 @@ CFTimeInterval CACurrentMediaTime();
 - (void)setToValue:(id)value;
 @end
 @interface CALayer : NSObject
+- (CGFloat)contentsScale;
+- (void)setContents:(id)contents;
+- (void)renderInContext:(CGContextRef)context;
 - (void)setAffineTransform:(CGAffineTransform)transform;
 - (void)setAnchorPoint:(CGPoint)point;
 - (void)setCornerRadius:(CGFloat)radius;
@@ -412,6 +493,7 @@ typedef enum {
 @interface UIApplication : NSObject
 + (instancetype)sharedApplication;
 - (id)delegate;
+- (BOOL)canOpenURL:(NSURL *)url;
 @end
 @interface UIScreen : NSObject
 + (instancetype)mainScreen;
@@ -449,6 +531,9 @@ typedef enum {
 @end
 @class UIWindow;
 @interface UIView : UIResponder
++ (Class)layerClass;
+- (CGFloat)contentScaleFactor;
+- (void)setContentScaleFactor:(CGFloat)scale;
 - (instancetype)initWithFrame:(CGRect)frame;
 - (CALayer *)layer;
 - (CGRect)bounds;
@@ -471,7 +556,6 @@ typedef enum {
 - (void)setAlpha:(CGFloat)alpha;
 - (BOOL)isHidden;
 - (void)setHidden:(BOOL)hidden;
-- (CALayer *)layer;
 @end
 @interface UIWindow : UIView
 - (void)makeKeyAndVisible;

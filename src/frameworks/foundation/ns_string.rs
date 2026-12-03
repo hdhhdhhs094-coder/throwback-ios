@@ -17,7 +17,7 @@ use super::{
     NSComparisonResult, NSNotFound, NSOrderedAscending, NSOrderedDescending, NSOrderedSame,
     NSRange, NSUInteger,
 };
-use crate::abi::VaList;
+use crate::abi::{CallFromHost, GuestFunction, VaList};
 use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::ns_string;
 use crate::frameworks::uikit::ui_font::{
@@ -237,12 +237,18 @@ fn encode_string(string: &str, encoding: NSStringEncoding, lossy: bool) -> Optio
         NSUTF16BigEndianStringEncoding => {
             Some(string.encode_utf16().flat_map(u16::to_be_bytes).collect())
         }
-        NSUTF32LittleEndianStringEncoding => {
-            Some(string.chars().flat_map(|c| (c as u32).to_le_bytes()).collect())
-        }
-        NSUTF32BigEndianStringEncoding | NSUTF32StringEncoding => {
-            Some(string.chars().flat_map(|c| (c as u32).to_be_bytes()).collect())
-        }
+        NSUTF32LittleEndianStringEncoding => Some(
+            string
+                .chars()
+                .flat_map(|c| (c as u32).to_le_bytes())
+                .collect(),
+        ),
+        NSUTF32BigEndianStringEncoding | NSUTF32StringEncoding => Some(
+            string
+                .chars()
+                .flat_map(|c| (c as u32).to_be_bytes())
+                .collect(),
+        ),
         _ => {
             if let Some(enc) = encoding_rs_for(encoding) {
                 let (cow, _, had_errors) = enc.encode(string);
@@ -413,9 +419,7 @@ impl StringHostObject {
                         "Warning: NSString decode with unimplemented encoding {:#x}; using lossy UTF-8 fallback.",
                         encoding
                     );
-                    StringHostObject::Utf8(Cow::Owned(
-                        String::from_utf8_lossy(&bytes).into_owned(),
-                    ))
+                    StringHostObject::Utf8(Cow::Owned(String::from_utf8_lossy(&bytes).into_owned()))
                 }
             }
         }
@@ -508,7 +512,7 @@ impl CodeUnitIterator<'_> {
 
 pub fn with_format(env: &mut Environment, format: id, args: VaList) -> String {
     let format_string = to_rust_string(env, format);
-    println!("Formatting {:?} ({:?})", format, format_string);
+    log_dbg!("Formatting {:?} ({:?})", format, format_string);
 
     let res = crate::libc::stdio::printf::printf_inner::<true, _>(
         env,
@@ -529,6 +533,157 @@ pub fn from_rust_ordering(ordering: std::cmp::Ordering) -> NSComparisonResult {
         std::cmp::Ordering::Less => NSOrderedAscending,
         std::cmp::Ordering::Equal => NSOrderedSame,
         std::cmp::Ordering::Greater => NSOrderedDescending,
+    }
+}
+
+/// Length in UTF-16 code units of the character starting at `index`.
+fn utf16_char_len(units: &[u16], index: usize) -> usize {
+    if let Some(&first) = units.get(index) {
+        if (0xd800..0xdc00).contains(&first) {
+            if let Some(&second) = units.get(index + 1) {
+                if (0xdc00..0xe000).contains(&second) {
+                    return 2;
+                }
+            }
+        }
+    }
+    1
+}
+
+/// Decodes the character starting at `index`, if it is well-formed.
+fn utf16_char_at(units: &[u16], index: usize) -> Option<char> {
+    let &first = units.get(index)?;
+    if (0xd800..0xdc00).contains(&first) {
+        let &second = units.get(index + 1)?;
+        if !(0xdc00..0xe000).contains(&second) {
+            return None;
+        }
+        let code_point =
+            0x10000 + (((first as u32) - 0xd800) << 10) + ((second as u32) - 0xdc00);
+        char::from_u32(code_point)
+    } else {
+        char::from_u32(first as u32)
+    }
+}
+
+/// True for Unicode combining marks that belong to the preceding composed
+/// character sequence (the ranges covered by the general categories Mn, Mc
+/// and Me, which are the ones UIKit treats as "not a new character").
+fn is_combining_mark(c: char) -> bool {
+    matches!(c as u32,
+        0x0300..=0x036f | 0x0483..=0x0489 | 0x0591..=0x05bd | 0x05bf..=0x05c7 |
+        0x0610..=0x061a | 0x064b..=0x065f | 0x0670..=0x0670 | 0x06d6..=0x06dc |
+        0x0e31..=0x0e31 | 0x0e34..=0x0e3a | 0x0e47..=0x0e4e |
+        0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe20..=0xfe2f)
+}
+
+/// Splits `units[start..end]` into NSString enumeration units and returns
+/// their `(start, end)` pairs, both in UTF-16 code units.
+fn enumerate_string_units(
+    units: &[u16],
+    start: usize,
+    end: usize,
+    options: NSUInteger,
+) -> Vec<(usize, usize)> {
+    // NSStringEnumerationOptions: the low four bits select the unit type.
+    const BY_COMPOSED_CHARACTER_SEQUENCES: NSUInteger = 2;
+    const BY_WORDS: NSUInteger = 3;
+    const BY_SENTENCES: NSUInteger = 4;
+    let unit = options & 0xf;
+    let mut ranges = Vec::new();
+    let mut i = start;
+    while i < end {
+        let mut j;
+        match unit {
+            BY_COMPOSED_CHARACTER_SEQUENCES => {
+                j = i + utf16_char_len(units, i);
+                // A base character plus its combining marks is one unit.
+                while j < end {
+                    match utf16_char_at(units, j) {
+                        Some(c) if is_combining_mark(c) => {
+                            j += utf16_char_len(units, j);
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            BY_WORDS => {
+                // Keep whitespace runs and word runs separate, like Apple:
+                // a word is a run of non-whitespace code units.
+                let word = !utf16_char_at(units, i).map_or(false, char::is_whitespace);
+                j = i + utf16_char_len(units, i);
+                while j < end {
+                    let this_word = !utf16_char_at(units, j).map_or(false, char::is_whitespace);
+                    if this_word != word {
+                        break;
+                    }
+                    j += utf16_char_len(units, j);
+                }
+            }
+            BY_SENTENCES => {
+                j = i + utf16_char_len(units, i);
+                while j < end {
+                    let c = utf16_char_at(units, j);
+                    j += utf16_char_len(units, j);
+                    if matches!(c, Some('.' | '!' | '?')) {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                // ByLines (0) and ByParagraphs (1), plus any unknown unit
+                // type, are treated as newline-delimited.
+                // A line/paragraph includes its terminator, which keeps the
+                // ranges contiguous. Treat a lone '\r' and "\r\n" as one
+                // terminator, like NSString does.
+                j = i + utf16_char_len(units, i);
+                while j < end {
+                    let c = utf16_char_at(units, j);
+                    j += utf16_char_len(units, j);
+                    match c {
+                        Some('\n') => break,
+                        Some('\r') => {
+                            if j < end && utf16_char_at(units, j) == Some('\n') {
+                                j += 1;
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        ranges.push((i, j.min(end)));
+        i = j;
+    }
+    ranges
+}
+
+#[cfg(test)]
+mod enumeration_unit_tests {
+    use super::*;
+
+    fn units(text: &str, options: NSUInteger) -> Vec<(usize, usize)> {
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let end = utf16.len();
+        enumerate_string_units(&utf16, 0, end, options)
+    }
+
+    #[test]
+    fn composed_character_sequences_are_one_unit_per_grapheme() {
+        assert_eq!(units("abc", 2), vec![(0, 1), (1, 2), (2, 3)]);
+        // A base letter plus a combining acute accent stays one unit.
+        assert_eq!(units("a\u{301}b", 2), vec![(0, 2), (2, 3)]);
+        // A character outside the BMP occupies two UTF-16 code units.
+        assert_eq!(units("\u{1f600}a", 2), vec![(0, 2), (2, 3)]);
+    }
+
+    #[test]
+    fn words_and_lines_split_like_nsstring() {
+        assert_eq!(units("ab cd", 3), vec![(0, 2), (2, 3), (3, 5)]);
+        assert_eq!(units("a\nb", 0), vec![(0, 2), (2, 3)]);
+        // "\r\n" is a single line terminator.
+        assert_eq!(units("a\r\nb", 0), vec![(0, 3), (3, 4)]);
     }
 }
 
@@ -700,7 +855,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     if this == nil { return 0; }
     let host_object = env.objc.borrow_mut::<StringHostObject>(this);
     let (utf16, did_convert) = host_object.convert_to_utf16_inplace();
-    if did_convert { println!("[{:?} length]: converted string to UTF-16", this); }
+    if did_convert { log_dbg!("[{:?} length]: converted string to UTF-16", this); }
     utf16.len().try_into().unwrap()
 }
 
@@ -712,10 +867,15 @@ pub const CLASSES: ClassExports = objc_classes! {
     smallest_encoding(env, this)
 }
 
+- (bool)canBeConvertedToEncoding:(NSStringEncoding)encoding {
+    let string = to_rust_string(env, this);
+    encode_string(&string, encoding, false).is_some()
+}
+
 - (u16)characterAtIndex:(NSUInteger)index {
     let host_object = env.objc.borrow_mut::<StringHostObject>(this);
     let (utf16, did_convert) = host_object.convert_to_utf16_inplace();
-    if did_convert { println!("[{:?} characterAtIndex:{:?}]: converted string to UTF-16", this, index); }
+    if did_convert { log_dbg!("[{:?} characterAtIndex:{:?}]: converted string to UTF-16", this, index); }
 
     let idx = index as usize;
     if idx >= utf16.len() {
@@ -778,45 +938,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (NSRange)rangeOfString:(id)search_string options:(NSStringCompareOptions)options {
+    // The options are flags and are often combined (e.g.
+    // NSCaseInsensitiveSearch | NSLiteralSearch); the ranged variant handles
+    // them as such.
     let len: NSUInteger = msg![env; this length];
-    let len_search: NSUInteger = msg![env; search_string length];
-    if len_search == 0 { return NSRange { location: NSNotFound as NSUInteger, length: 0 }; }
-    match options {
-        NSLiteralSearch | 0 => {
-            for i in 0..len {
-                if is_match_at_position(env, this, search_string, i, len, len_search, |a, b| a == b) {
-                    return NSRange { location: i, length: len_search }
-                }
-            }
-        },
-        NSCaseInsensitiveSearch => {
-            let compare = |a, b| {
-                let (Some(a_c), Some(b_c)) = (char::from_u32(a as u32), char::from_u32(b as u32)) else { return false; };
-                a_c.to_lowercase().eq(b_c.to_lowercase())
-            };
-            for i in 0..len {
-                if is_match_at_position(env, this, search_string, i, len, len_search, compare) {
-                    return NSRange { location: i, length: len_search }
-                }
-            }
-        },
-        NSBackwardsSearch => {
-            for i in (0..len).rev() {
-                if is_match_at_position(env, this, search_string, i, len, len_search, |a, b| a == b) {
-                    return NSRange { location: i, length: len_search }
-                }
-            }
-        },
-        _ => {
-            println!("Warning: rangeOfString:options: unhandled options {}, falling back to literal search", options);
-            for i in 0..len {
-                if is_match_at_position(env, this, search_string, i, len, len_search, |a, b| a == b) {
-                    return NSRange { location: i, length: len_search }
-                }
-            }
-        }
-    }
-    NSRange { location: NSNotFound as NSUInteger, length: 0 }
+    let whole = NSRange { location: 0, length: len };
+    msg![env; this rangeOfString:search_string options:options range:whole]
 }
 
 - (NSRange)rangeOfString:(id)search_string options:(NSStringCompareOptions)options range:(NSRange)search_range {
@@ -898,6 +1025,15 @@ pub const CLASSES: ClassExports = objc_classes! {
     let str = to_rust_string(env, str).to_string();
     to_rust_string(env, this).ends_with(&str)
 }
+// iOS 8+. `rangeOfString:` would work but returns an NSRange; SDKs such as
+// Appodeal call this directly during start-up and expect a BOOL.
+- (bool)containsString:(id)str {
+    if str == nil {
+        return false;
+    }
+    let str = to_rust_string(env, str).to_string();
+    to_rust_string(env, this).contains(&str)
+}
 
 - (NSComparisonResult)localizedCompare:(id)other {
     assert!(to_rust_string(env, this).is_ascii());
@@ -947,69 +1083,50 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     let mut a_iter = env.objc.borrow::<StringHostObject>(this).iter_code_units().peekable();
     let mut b_iter = env.objc.borrow::<StringHostObject>(other).iter_code_units().peekable();
-    let mask = if mask == 0 { NSLiteralSearch } else { mask };
-    match mask {
-        NSCaseInsensitiveSearch => {
-            loop {
-                let a_next = a_iter.next();
-                let b_next = b_iter.next();
-                let (Some(a_unit), Some(b_unit)) = (a_next, b_next) else { return from_rust_ordering(a_next.cmp(&b_next)); };
-                let (a_c, b_c) = match (char::from_u32(a_unit as u32), char::from_u32(b_unit as u32)) {
-                    (Some(a), Some(b)) => (a, b),
-                    _ => {
-                        // One of the code units is a UTF-16 surrogate half
-                        // (`char::from_u32` rejects U+D800..=U+DFFF). Fall
-                        // back to byte-order comparison on the raw u16s
-                        // rather than panicking the host.
-                        log!(
-                            "Warning: NSString compare: unpaired surrogate(s) at U+{:04X}/U+{:04X}; falling back to code-unit compare.",
-                            a_unit,
-                            b_unit
-                        );
-                        let ord = a_unit.cmp(&b_unit);
-                        if ord != std::cmp::Ordering::Equal { return from_rust_ordering(ord); }
-                        continue;
-                    }
-                };
-
-                let insensitive_order = a_c.to_lowercase().cmp(b_c.to_lowercase());
-                if insensitive_order != std::cmp::Ordering::Equal { return from_rust_ordering(insensitive_order); }
+    // The options are flags and are often combined, e.g.
+    // NSCaseInsensitiveSearch | NSLiteralSearch for dictionary lookups (word
+    // games). NSLiteralSearch only disables Unicode canonical equivalence,
+    // which this code-unit based comparison never applies anyway, and
+    // NSBackwardsSearch/NSAnchoredSearch don't affect a whole-string compare.
+    let case_insensitive = mask & NSCaseInsensitiveSearch != 0;
+    let numeric = mask & NSNumericSearch != 0;
+    if !case_insensitive && !numeric {
+        return from_rust_ordering(a_iter.cmp(b_iter));
+    }
+    loop {
+        let a_next = a_iter.next();
+        let b_next = b_iter.next();
+        let (Some(a_unit), Some(b_unit)) = (a_next, b_next) else { return from_rust_ordering(a_next.cmp(&b_next)); };
+        let (a_c, b_c) = match (char::from_u32(a_unit as u32), char::from_u32(b_unit as u32)) {
+            (Some(a), Some(b)) => (a, b),
+            _ => {
+                // One of the code units is a UTF-16 surrogate half
+                // (`char::from_u32` rejects U+D800..=U+DFFF). Fall back to
+                // byte-order comparison on the raw u16s rather than
+                // panicking the host.
+                log!(
+                    "Warning: NSString compare: unpaired surrogate(s) at U+{:04X}/U+{:04X}; falling back to code-unit compare.",
+                    a_unit,
+                    b_unit
+                );
+                let ord = a_unit.cmp(&b_unit);
+                if ord != std::cmp::Ordering::Equal { return from_rust_ordering(ord); }
+                continue;
             }
-        },
-        NSLiteralSearch => from_rust_ordering(a_iter.cmp(b_iter)),
-        NSNumericSearch => {
-            loop {
-                let a_next = a_iter.next();
-                let b_next = b_iter.next();
-                let (Some(a_unit), Some(b_unit)) = (a_next, b_next) else { return from_rust_ordering(a_next.cmp(&b_next)); };
-                let (a_c, b_c) = match (char::from_u32(a_unit as u32), char::from_u32(b_unit as u32)) {
-                    (Some(a), Some(b)) => (a, b),
-                    _ => {
-                        log!(
-                            "Warning: NSString compare (numeric): unpaired surrogate(s) at U+{:04X}/U+{:04X}; falling back to code-unit compare.",
-                            a_unit,
-                            b_unit
-                        );
-                        let ord = a_unit.cmp(&b_unit);
-                        if ord != std::cmp::Ordering::Equal { return from_rust_ordering(ord); }
-                        continue;
-                    }
-                };
-                if a_c.is_ascii_digit() && b_c.is_ascii_digit() {
-                    let a_int = ascii_number(&mut a_iter, a_c);
-                    let b_int = ascii_number(&mut b_iter, b_c);
+        };
 
-                    let numeric_order = a_int.cmp(&b_int);
-                    if numeric_order != std::cmp::Ordering::Equal { return from_rust_ordering(numeric_order); }
-                } else {
-                    let char_order = a_c.cmp(&b_c);
-                    if char_order != std::cmp::Ordering::Equal { return from_rust_ordering(char_order); }
-                }
-            }
-        },
-        _ => {
-            println!("Warning: compare:options: unhandled mask {}, falling back to literal search", mask);
-            from_rust_ordering(a_iter.cmp(b_iter))
+        if numeric && a_c.is_ascii_digit() && b_c.is_ascii_digit() {
+            let a_int = ascii_number(&mut a_iter, a_c);
+            let b_int = ascii_number(&mut b_iter, b_c);
+            let numeric_order = a_int.cmp(&b_int);
+            if numeric_order != std::cmp::Ordering::Equal { return from_rust_ordering(numeric_order); }
+        } else {
+            let char_order = if case_insensitive {
+                a_c.to_lowercase().cmp(b_c.to_lowercase())
+            } else {
+                a_c.cmp(&b_c)
+            };
+            if char_order != std::cmp::Ordering::Equal { return from_rust_ordering(char_order); }
         }
     }
 }
@@ -1218,10 +1335,89 @@ pub const CLASSES: ClassExports = objc_classes! {
     msg![env; ranged getCharacters:buffer]
 }
 
+// Apple's
+// <https://developer.apple.com/documentation/foundation/nsstring/1416774-enumeratesubstringsinrange>:
+// calls `void (^)(NSString *substring, NSRange substringRange,
+// NSRange enclosingRange, BOOL *stop)` once per enumeration unit (lines,
+// paragraphs, words, sentences or composed character sequences). Apps use it
+// to walk text one character at a time and rebuild a filtered copy; without
+// it a character-by-character validator silently sees no characters and
+// replaces the user's input with an empty string.
+//
+// `enclosingRange` is the enclosing paragraph/sentence/line for word and
+// sentence enumeration on iOS; this implementation walks units directly and
+// reports the unit itself, which is what the common validators use.
+- (())enumerateSubstringsInRange:(NSRange)range
+                        options:(NSUInteger)options
+                     usingBlock:(MutVoidPtr)block {
+    // NSStringEnumerationOptions bits that change the iteration itself.
+    const NS_ENUMERATION_REVERSE: NSUInteger = 1 << 8;
+    const NS_ENUMERATION_SUBSTRING_NOT_REQUIRED: NSUInteger = 1 << 9;
+    if block.is_null() {
+        return;
+    }
+    let invoke_ptr_addr: MutPtr<u32> = Ptr::from_bits(block.to_bits() + 12);
+    let invoke_addr: u32 = env.mem.read(invoke_ptr_addr);
+    if invoke_addr == 0 {
+        log!(
+            "Warning: enumerateSubstringsInRange:options:usingBlock: block at \
+             {:?} has NULL invoke pointer; skipping.",
+            block
+        );
+        return;
+    }
+    let invoke = GuestFunction::from_addr_with_thumb_bit(invoke_addr);
+    let block_arg: ConstVoidPtr = block.cast_const();
+
+    let text = to_rust_string(env, this);
+    let units: Vec<u16> = text.encode_utf16().collect();
+    // Ranges and lengths are in UTF-16 code units, like -[NSString length].
+    let text_len = units.len() as NSUInteger;
+    let location = range.location;
+    let length = range.length;
+    let start = location.min(text_len) as usize;
+    let end = location
+        .saturating_add(length)
+        .min(text_len) as usize;
+    let mut ranges = enumerate_string_units(&units, start, end, options);
+    if options & NS_ENUMERATION_REVERSE != 0 {
+        ranges.reverse();
+    }
+
+    let stop_allocation = env.mem.alloc(4);
+    let stop: MutPtr<u8> = stop_allocation.cast();
+    for (unit_start, unit_end) in ranges {
+        let substring = if options & NS_ENUMERATION_SUBSTRING_NOT_REQUIRED != 0 {
+            nil
+        } else {
+            let substring = String::from_utf16_lossy(&units[unit_start..unit_end]);
+            let substring = from_rust_string(env, substring);
+            autorelease(env, substring)
+        };
+        let substring_range = NSRange {
+            location: unit_start as NSUInteger,
+            length: (unit_end - unit_start) as NSUInteger,
+        };
+        env.mem.write(stop, 0u8);
+        <GuestFunction as CallFromHost<
+            (),
+            (ConstVoidPtr, id, NSRange, NSRange, MutPtr<u8>),
+        >>::call_from_host(
+            &invoke,
+            env,
+            (block_arg, substring, substring_range, substring_range, stop),
+        );
+        if env.mem.read(stop) != 0 {
+            break;
+        }
+    }
+    env.mem.free(stop_allocation);
+}
+
 - (())getCharacters:(MutPtr<unichar>)buffer {
     let host_object = env.objc.borrow_mut::<StringHostObject>(this);
     let (utf16, did_convert) = host_object.convert_to_utf16_inplace();
-    if did_convert { println!("[{:?} getCharacters:{:?}]: converted string to UTF-16", this, buffer); }
+    if did_convert { log_dbg!("[{:?} getCharacters:{:?}]: converted string to UTF-16", this, buffer); }
 
     let len: GuestUSize = guest_size_of::<unichar>() * utf16.len() as GuestUSize;
     let tmp_vec: Vec<u8> = utf16.iter().flat_map(|c| u16::to_le_bytes(*c)).collect();
@@ -1478,6 +1674,32 @@ pub const CLASSES: ClassExports = objc_classes! {
     msg![env; file_manager fileExistsAtPath:path]
 }
 
+// Two more selectors from the same family of app-provided NSString
+// categories. Both are absent from Apple's public NSString API; apps ship
+// them as categories (often "NSString+UniqueId" or a model-object helper),
+// and partial IPA decryption can leave the category's selector names
+// unreadable, so the runtime falls through to us.
+//
+// `-uniqueId` must be stable for a given receiver and must not collide
+// between different objects. We derive it from the string contents plus the
+// object address, which keeps equal-but-distinct receivers distinct and
+// avoids introducing a retain cycle or a side table that would outlive the
+// string.
+- (id)uniqueId {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    to_rust_string(env, this).hash(&mut hasher);
+    let id = format!("{:016x}-{:08x}", hasher.finish(), this.to_bits());
+    let string = from_rust_string(env, id);
+    autorelease(env, string)
+}
+
+// The matching setter is a no-op: the value is only meaningful to the app's
+// own (missing) category, and returning nil/0 here would be no better than
+// the previous "does not respond" fallback. Keeping the selector implemented
+// suppresses the per-call warning without changing object lifetime.
+- (())setSignature:(id)_signature {}
+
 - (id)stringByAddingPercentEscapesUsingEncoding:(NSStringEncoding)encoding {
     let bytes = bytes_for_percent_escaping(env, this, encoding);
     let mut escaped = String::with_capacity(bytes.len());
@@ -1609,6 +1831,18 @@ pub const CLASSES: ClassExports = objc_classes! {
     ui_font::size_with_font(env, font, &text, None)
 }
 
+- (CGSize)sizeWithAttributes:(id)attributes {
+    let text = to_rust_string(env, this);
+    let font_key = get_static_str(env, "NSFont");
+    let font: id = msg![env; attributes objectForKey:font_key];
+    let font: id = if font == nil {
+        msg_class![env; UIFont systemFontOfSize:12.0]
+    } else {
+        font
+    };
+    ui_font::size_with_font(env, font, &text, None)
+}
+
 - (CGSize)sizeWithFont:(id)font forWidth:(CGFloat)width lineBreakMode:(UILineBreakMode)line_break_mode {
     let text = to_rust_string(env, this);
     let size = CGSize { width, height: 99999.0 };
@@ -1713,14 +1947,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (i32)intValue {
     let st = to_rust_string(env, this);
-    let st = st.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    let (sign, rest) = match st.strip_prefix('-') {
-        Some(r) => (-1i64, r),
-        None    => (1i64, st.strip_prefix('+').unwrap_or(st)),
-    };
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    let magnitude: i64 = digits.parse().unwrap_or(0);
-    (sign * magnitude).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    decimal_prefix_value(&st).clamp(i32::MIN.into(), i32::MAX.into()) as i32
+}
+
+// https://developer.apple.com/documentation/foundation/nsstring/1414309-longlongvalue
+- (i64)longLongValue {
+    let st = to_rust_string(env, this);
+    decimal_prefix_value(&st)
 }
 
 - (id)lowercaseString {
@@ -1967,7 +2200,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)mergeWithPrevious:(id)previous {
-    println!(
+    log_dbg!(
         "NSMutableString mergeWithPrevious: previous={:?} — returning self",
         previous
     );
@@ -2089,8 +2322,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)initWithCoder:(id)coder {
     let class: Class = msg![env; coder class];
     let nib_archive_class: Class = msg_class![env; _touchHLE_NIBArchiveDecoder class];
+    let keyed_unarchiver_class: Class = msg_class![env; NSKeyedUnarchiver class];
     let new_str = if env.objc.class_is_subclass_of(class, nib_archive_class) {
         _nib_archive_decoder::decode_current_string(env, coder)
+    } else if env.objc.class_is_subclass_of(class, keyed_unarchiver_class) {
+        super::ns_keyed_unarchiver::decode_current_string(env, coder)
     } else {
         println!("Warning: _touchHLE_NSString initWithCoder: unsupported coder class, returning empty string");
         get_static_str(env, "")
@@ -2112,7 +2348,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let bytes_u8: ConstPtr<u8> = bytes.cast();
     let length: NSUInteger = msg![env; data length];
     let new = msg![env; this initWithBytes:bytes_u8 length:length encoding:encoding];
-    println!("initWithData:encoding: {}", to_rust_string(env, new));
+    log_dbg!("initWithData:encoding: {}", to_rust_string(env, new));
     new
 }
 
@@ -2154,6 +2390,36 @@ pub const CLASSES: ClassExports = objc_classes! {
     *env.objc.borrow_mut(this) = StringHostObject::Utf16(code_units);
     this
 }
+- (id)initWithCharactersNoCopy:(ConstPtr<unichar>)characters length:(NSUInteger)len freeWhenDone:(bool)free_when_done {
+    if characters.is_null() && len != 0 {
+        release(env, this);
+        return nil;
+    }
+    let code_units: Vec<u16> = if len == 0 {
+        Vec::new()
+    } else {
+        env.mem
+            .bytes_at(characters.cast(), len * 2)
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect()
+    };
+    *env.objc.borrow_mut(this) = StringHostObject::Utf16(code_units);
+    // The buffer belongs to the receiver when freeWhenDone is YES; we copied
+    // it into `StringHostObject`, so it can be released immediately.
+    if free_when_done {
+        env.mem.free(characters.cast_mut().cast());
+    }
+    this
+}
+
+// Not a Foundation selector: some apps (Dolphin's phone port among them) send
+// `-count` to a string, which real Foundation would reject. Answer it the only
+// sensible way for the compatibility path.
+- (NSUInteger)count {
+    msg![env; this length]
+}
+
 
 - (id)initWithContentsOfFile:(id)path {
     if path == nil {
@@ -2184,10 +2450,19 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)initWithContentsOfFile:(id)path encoding:(NSStringEncoding)encoding error:(MutPtr<id>)error {
     if path == nil {
+        if !error.is_null() {
+            env.mem.write(error, nil);
+        }
+        if crate::env_flag_cached!("TOUCHHLE_TRACE_RESOURCES") {
+            log!("[RESOURCE-TRACE] NSString initWithContentsOfFile:encoding:error: received nil path");
+        }
         release(env, this);
         return nil;
     }
     let path_str = to_rust_string(env, path);
+    if crate::env_flag_cached!("TOUCHHLE_TRACE_RESOURCES") && path_str.to_ascii_lowercase().ends_with(".fnt") {
+        log!("[RESOURCE-TRACE] NSString fnt path={:?} encoding={} error_out={:?}", path_str, encoding, error);
+    }
     let bytes = match env.fs.read(GuestPath::new(&path_str)) {
         Ok(b) => b,
         Err(_) => {
@@ -2199,6 +2474,26 @@ pub const CLASSES: ClassExports = objc_classes! {
             return nil;
         }
     };
+    if crate::env_flag_cached!("TOUCHHLE_TRACE_RESOURCES")
+        && path_str.to_ascii_lowercase().ends_with(".fnt")
+    {
+        log!(
+            "[RESOURCE-TRACE] NSString read path={:?} bytes={} requested_encoding={} first_bytes={:02x?}",
+            path_str,
+            bytes.len(),
+            encoding,
+            &bytes[..bytes.len().min(16)]
+        );
+    }
+    if crate::env_flag_cached!("TOUCHHLE_TRACE_RESOURCES") && path_str.to_ascii_lowercase().ends_with(".fnt") {
+        let preview = String::from_utf8_lossy(&bytes[..bytes.len().min(96)]);
+        log!("[RESOURCE-TRACE] NSString fnt bytes={} preview={:?}", bytes.len(), preview);
+    }
+    // Like Apple's implementation, leave `*error` alone on success: callers
+    // may pass a pointer they never initialized, since it's only meant to be
+    // read on failure. Gangstar: Miami Vindication passes stack garbage that
+    // happens to point at one of its C++ vtables, and writing nil there made
+    // a later virtual call jump to address 0.
     let host_object = StringHostObject::decode(Cow::Owned(bytes), encoding);
     *env.objc.borrow_mut(this) = host_object;
     this
@@ -2206,6 +2501,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)initWithContentsOfFile:(id)path usedEncoding:(MutPtr<NSUInteger>)enc error:(MutPtr<id>)error {
     if path == nil {
+        if !error.is_null() {
+            env.mem.write(error, nil);
+        }
         release(env, this);
         return nil;
     }
@@ -2232,6 +2530,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     if !enc.is_null() {
         env.mem.write(enc, encoding);
     }
+    // `*error` is left alone on success, see above.
     let host_object = StringHostObject::decode(Cow::Owned(bytes), encoding);
     *env.objc.borrow_mut(this) = host_object;
     this
@@ -2309,6 +2608,15 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)CGImage {
     nil
+}
+
+- (id)stringByResolvingSymlinksInPath {
+    // Apple: expands a leading tilde, resolves symlinks, removes "." and
+    // ".." components, and strips a "/private" prefix. touchHLE's guest
+    // filesystem has no symlinks, so there is nothing to resolve, and the
+    // result is what stringByStandardizingPath already produces (it also
+    // expands the tilde via stringByExpandingTildeInPath).
+    msg![env; this stringByStandardizingPath]
 }
 
 - (NSUInteger)lengthOfBytesUsingEncoding:(NSUInteger)encoding {
@@ -2406,7 +2714,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let string = {
         let host_object = env.objc.borrow_mut::<StringHostObject>(this);
         let (orig_string, did_convert) = host_object.convert_to_utf16_inplace();
-        if did_convert { println!("[{:?} componentsSeparatedByCharactersInSet]: converted string to UTF-16", this); }
+        if did_convert { log_dbg!("[{:?} componentsSeparatedByCharactersInSet]: converted string to UTF-16", this); }
         orig_string.clone()
     };
     let substrings: Vec<&[u16]> = { string.split(|&c| msg![env; cset characterIsMember:c]).collect() };
@@ -2418,7 +2726,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)substringWithRange:(NSRange)range {
     let host_object = env.objc.borrow_mut::<StringHostObject>(this);
     let (orig_string, did_convert) = host_object.convert_to_utf16_inplace();
-    if did_convert { println!("[{:?} substringWithRange]: converted string to UTF-16", this); }
+    if did_convert { log_dbg!("[{:?} substringWithRange]: converted string to UTF-16", this); }
 
     let start = range.location as usize;
     let end = start.saturating_add(range.length as usize);
@@ -2437,7 +2745,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (NSRange)lineRangeForRange:(NSRange)range {
     let host_object = env.objc.borrow_mut::<StringHostObject>(this);
     let (orig_string, did_convert) = host_object.convert_to_utf16_inplace();
-    if did_convert { println!("[{:?} lineRangeForRange]: converted string to UTF-16", this); }
+    if did_convert { log_dbg!("[{:?} lineRangeForRange]: converted string to UTF-16", this); }
     let (start, end, _) = line_range_helper(orig_string, range, true, true);
     NSRange { location: start, length: end - start }
 }
@@ -2458,7 +2766,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())getLineStart:(MutPtr<NSUInteger>)start_ptr end:(MutPtr<NSUInteger>)end_ptr contentsEnd:(MutPtr<NSUInteger>)contents_end_ptr forRange:(NSRange)range {
     let host_object = env.objc.borrow_mut::<StringHostObject>(this);
     let (orig_string, did_convert) = host_object.convert_to_utf16_inplace();
-    if did_convert { println!("[{:?} getLineStart]: converted string to UTF-16", this); }
+    if did_convert { log_dbg!("[{:?} getLineStart]: converted string to UTF-16", this); }
     let get_start = !start_ptr.is_null();
     let get_end = !end_ptr.is_null() || !contents_end_ptr.is_null();
     let (start, end, contents_end) = line_range_helper(orig_string, range, get_start, get_end);
@@ -2559,22 +2867,21 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)initWithCapacity:(NSUInteger)_capacity { msg![env; this init] }
 
 - (id)initWithCoder:(id)coder {
-    // NIB archives store some UI strings (placeholder text, default
-    // contents of UITextField, IASK setting titles, etc.) as
-    // NSMutableString instances. Without this method, NIB decoding warns
-    // "does not respond to selector initWithCoder:" and the property
-    // becomes nil, which on Minecraft PE shows up as empty Create World
-    // text fields and a non-functional keyboard.
+    // NIB and keyed archives store some UI strings as NSMutableString.
     let class: Class = msg![env; coder class];
     let nib_archive_class: Class = msg_class![env; _touchHLE_NIBArchiveDecoder class];
-    if env.objc.class_is_subclass_of(class, nib_archive_class) {
-        let decoded = _nib_archive_decoder::decode_current_string(env, coder);
-        if decoded != nil {
-            () = msg![env; this setString:decoded];
-            release(env, decoded);
-        }
+    let keyed_unarchiver_class: Class = msg_class![env; NSKeyedUnarchiver class];
+    let decoded = if env.objc.class_is_subclass_of(class, nib_archive_class) {
+        _nib_archive_decoder::decode_current_string(env, coder)
+    } else if env.objc.class_is_subclass_of(class, keyed_unarchiver_class) {
+        super::ns_keyed_unarchiver::decode_current_string(env, coder)
     } else {
         println!("Warning: _touchHLE_NSMutableString initWithCoder: unsupported coder class, returning empty string");
+        return this;
+    };
+    if decoded != nil {
+        () = msg![env; this setString:decoded];
+        release(env, decoded);
     }
     this
 }
@@ -2639,7 +2946,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)substringWithRange:(NSRange)range {
     let host_object = env.objc.borrow_mut::<StringHostObject>(this);
     let (orig_string, did_convert) = host_object.convert_to_utf16_inplace();
-    if did_convert { println!("[{:?} substringWithRange]: converted string to UTF-16", this); }
+    if did_convert { log_dbg!("[{:?} substringWithRange]: converted string to UTF-16", this); }
 
     let start = range.location as usize;
     let end = start.saturating_add(range.length as usize);
@@ -2872,6 +3179,34 @@ fn is_match_at_position<F: Fn(u16, u16) -> bool>(
     })
 }
 
+/// The value of the decimal integer at the start of `s`, after leading
+/// whitespace and an optional sign, as read by `-intValue` and
+/// `-longLongValue`. Returns 0 if there is none and saturates on overflow
+/// (Apple: "Returns LLONG_MAX or LLONG_MIN on overflow").
+fn decimal_prefix_value(s: &str) -> i64 {
+    let s = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let (negative, rest) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let mut value: i64 = 0;
+    for digit in rest.bytes().take_while(u8::is_ascii_digit) {
+        let digit = i64::from(digit - b'0');
+        let next = value.checked_mul(10).and_then(|v| {
+            if negative {
+                v.checked_sub(digit)
+            } else {
+                v.checked_add(digit)
+            }
+        });
+        match next {
+            Some(next) => value = next,
+            None => return if negative { i64::MIN } else { i64::MAX },
+        }
+    }
+    value
+}
+
 fn float_value_common<F: std::str::FromStr + Default>(env: &mut Environment, string: id) -> F {
     let st = to_rust_string(env, string);
     let st = st.trim_start();
@@ -2972,6 +3307,17 @@ fn line_range_helper(
 #[cfg(test)]
 mod ns_string_tests {
     use super::*;
+    #[test]
+    fn decimal_prefix_value_matches_long_long_value() {
+        assert_eq!(decimal_prefix_value(""), 0);
+        assert_eq!(decimal_prefix_value("abc"), 0);
+        assert_eq!(decimal_prefix_value("  \t-42xyz"), -42);
+        assert_eq!(decimal_prefix_value("+1700000000123"), 1_700_000_000_123);
+        assert_eq!(decimal_prefix_value("9223372036854775807"), i64::MAX);
+        assert_eq!(decimal_prefix_value("-9223372036854775808"), i64::MIN);
+        assert_eq!(decimal_prefix_value("99999999999999999999"), i64::MAX);
+        assert_eq!(decimal_prefix_value("-99999999999999999999"), i64::MIN);
+    }
     #[test]
     fn linerange_tests() {
         let range = |x, y| NSRange {
@@ -3088,17 +3434,9 @@ fn string_by_replacing_occurrences_inner(
         let res = msg![env; source copy];
         return autorelease(env, res);
     }
-    let case_insensitive = match options {
-        0 => false,
-        NSCaseInsensitiveSearch => true,
-        _ => {
-            println!(
-                "Warning: unhandled options {}, falling back to case-sensitive",
-                options
-            );
-            false
-        }
-    };
+    // NSLiteralSearch doesn't change a code-unit based search; other options
+    // (e.g. NSAnchoredSearch) are ignored.
+    let case_insensitive = options & NSCaseInsensitiveSearch != 0;
     let mut result: Utf16String = Vec::new();
     loop {
         if let Some(new_main_iter) = main_iter.strip_prefix(&target_iter, case_insensitive) {

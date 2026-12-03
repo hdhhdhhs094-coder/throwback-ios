@@ -3,8 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
-//! `UIKeyboard` — keyboard appearance/dismissal stubs and notification
-//! constants.
+//! `UIKeyboard` — host soft keyboard bridge and notification constants.
 
 use crate::dyld::{ConstantExports, HostConstant};
 use crate::frameworks::core_graphics::CGSize;
@@ -161,6 +160,36 @@ pub struct State {
     ui_keyboard_impl_shared_instance: Option<id>,
 }
 
+pub fn start_text_input(env: &mut crate::Environment) {
+    if env.window.is_some() {
+        env.on_parent_stack_in_coroutine(|window, _| window.start_text_input());
+    }
+}
+
+pub fn stop_text_input(env: &mut crate::Environment) {
+    if env.window.is_some() {
+        env.on_parent_stack_in_coroutine(|window, _| window.stop_text_input());
+    }
+}
+
+pub fn is_text_input_active(env: &mut crate::Environment) -> bool {
+    if env.window.is_none() {
+        return false;
+    }
+    let mut active = false;
+    env.on_parent_stack_in_coroutine(|window, _| active = window.is_text_input_active());
+    active
+}
+
+pub fn is_screen_keyboard_shown(env: &mut crate::Environment) -> bool {
+    if env.window.is_none() {
+        return false;
+    }
+    let mut shown = false;
+    env.on_parent_stack_in_coroutine(|window, _| shown = window.is_screen_keyboard_shown());
+    shown
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -183,7 +212,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 + (bool)isOnScreen {
-    false
+    is_screen_keyboard_shown(env)
 }
 
 + (CGSize)defaultSizeForOrientation:(NSInteger)_orientation {
@@ -196,23 +225,23 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())orderInWithAnimation:(bool)_animated {
-    log!("UIKeyboard orderInWithAnimation: stubbed (no keyboard shown)");
+    start_text_input(env);
 }
 
 - (())orderOutWithAnimation:(bool)_animated {
-    log!("UIKeyboard orderOutWithAnimation: stubbed");
+    stop_text_input(env);
 }
 
 - (())activate {
-    log!("UIKeyboard activate: stubbed");
+    start_text_input(env);
 }
 
 - (())deactivate {
-    log!("UIKeyboard deactivate: stubbed");
+    stop_text_input(env);
 }
 
 - (bool)isVisible {
-    false
+    is_screen_keyboard_shown(env)
 }
 
 @end
@@ -231,7 +260,31 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 + (id)activeInstance {
-    nil
+    if is_text_input_active(env) {
+        msg_class![env; this sharedInstance]
+    } else {
+        nil
+    }
+}
+
+- (())orderInWithAnimation:(bool)_animated {
+    start_text_input(env);
+}
+
+- (())orderOutWithAnimation:(bool)_animated {
+    stop_text_input(env);
+}
+
+- (())activate {
+    start_text_input(env);
+}
+
+- (())deactivate {
+    stop_text_input(env);
+}
+
+- (bool)isVisible {
+    is_screen_keyboard_shown(env)
 }
 
 - (())setDelegate:(id)_delegate {
@@ -318,8 +371,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 /// Helper called by text-input views (UITextField, UITextView) to post the
 /// standard keyboard-will/did-show notifications with an empty frame userInfo.
-/// In touchHLE we never actually show a keyboard, but apps that observe these
-/// notifications (to scroll their content) need them to fire.
+/// The host soft keyboard itself is shown through SDL text input.
 pub fn post_keyboard_notifications(env: &mut crate::Environment, will_show: bool) {
     use crate::frameworks::foundation::ns_string::get_static_str;
     use crate::objc::msg;
@@ -340,6 +392,69 @@ pub fn post_keyboard_notifications(env: &mut crate::Environment, will_show: bool
     let center: crate::objc::id = msg_class![env; NSNotificationCenter defaultCenter];
 
     let user_info: crate::objc::id = msg_class![env; NSMutableDictionary new];
+
+    // iOS puts the keyboard's geometry in the notification's userInfo, and
+    // apps use it to move their own content out of the way:
+    //
+    //   UIKeyboardFrameBeginUserInfoKey  — NSValue(CGRect), starting frame
+    //   UIKeyboardFrameEndUserInfoKey    — NSValue(CGRect), final frame
+    //   UIKeyboardAnimationDurationUserInfoKey — NSNumber, seconds
+    //   UIKeyboardAnimationCurveUserInfoKey    — NSNumber, UIViewAnimationCurve
+    //
+    // Both frames are in *screen* coordinates and describe the keyboard's
+    // rectangle at the bottom of the display. Posting an empty dictionary, as
+    // this used to do, leaves apps reading a nil frame: Minecraft PE 0.16.2
+    // asks for `UIKeyboardFrameBeginUserInfoKey` and, with no frame, never
+    // considers the keyboard visible — so every typed character it receives is
+    // discarded (issue reported for 0.16.2).
+    //
+    // https://developer.apple.com/documentation/uikit/uikeyboardframeenduserinfokey
+    let screen: crate::objc::id = msg_class![env; UIScreen mainScreen];
+    let bounds: crate::frameworks::core_graphics::CGRect = msg![env; screen bounds];
+    let (screen_width, screen_height) = (bounds.size.width, bounds.size.height);
+    // The simulated keyboard is the iPhone one: it takes the bottom of the
+    // display. Apple's on-screen keyboard is ~216 points tall in portrait and
+    // ~162 in landscape on this device class.
+    let keyboard_height = if screen_width > screen_height {
+        162.0
+    } else {
+        216.0
+    };
+    let visible_frame = crate::frameworks::core_graphics::CGRect {
+        origin: crate::frameworks::core_graphics::CGPoint {
+            x: 0.0,
+            y: screen_height - keyboard_height,
+        },
+        size: crate::frameworks::core_graphics::CGSize {
+            width: screen_width,
+            height: keyboard_height,
+        },
+    };
+    // Hidden: same size, pushed just below the display.
+    let hidden_frame = crate::frameworks::core_graphics::CGRect {
+        origin: crate::frameworks::core_graphics::CGPoint {
+            x: 0.0,
+            y: screen_height,
+        },
+        size: visible_frame.size,
+    };
+    let (begin_frame, end_frame) = if will_show {
+        (hidden_frame, visible_frame)
+    } else {
+        (visible_frame, hidden_frame)
+    };
+    let begin_value: crate::objc::id = msg_class![env; NSValue valueWithCGRect:begin_frame];
+    let end_value: crate::objc::id = msg_class![env; NSValue valueWithCGRect:end_frame];
+    let duration_value: crate::objc::id = msg_class![env; NSNumber numberWithDouble:0.25];
+    let curve_value: crate::objc::id = msg_class![env; NSNumber numberWithInteger:7];
+    let begin_key = get_static_str(env, UIKeyboardFrameBeginUserInfoKey);
+    let end_key = get_static_str(env, UIKeyboardFrameEndUserInfoKey);
+    let duration_key = get_static_str(env, UIKeyboardAnimationDurationUserInfoKey);
+    let curve_key = get_static_str(env, UIKeyboardAnimationCurveUserInfoKey);
+    let _: () = msg![env; user_info setObject:begin_value forKey:begin_key];
+    let _: () = msg![env; user_info setObject:end_value forKey:end_key];
+    let _: () = msg![env; user_info setObject:duration_value forKey:duration_key];
+    let _: () = msg![env; user_info setObject:curve_value forKey:curve_key];
 
     for name in [will_name, did_name] {
         let ns_name = get_static_str(env, name);

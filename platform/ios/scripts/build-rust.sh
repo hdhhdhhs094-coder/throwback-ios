@@ -19,10 +19,10 @@ if [ ! -f "$CORE_ENTRY" ]; then
 fi
 
 case "$TARGET" in
-    aarch64-apple-ios-sim|aarch64-apple-ios)
+    aarch64-apple-ios-sim|x86_64-apple-ios|aarch64-apple-ios)
         ;;
     *)
-        echo "Usage: $0 [aarch64-apple-ios-sim|aarch64-apple-ios]" >&2
+        echo "Usage: $0 [aarch64-apple-ios-sim|x86_64-apple-ios|aarch64-apple-ios]" >&2
         exit 2
         ;;
 esac
@@ -31,7 +31,7 @@ case "$CONFIGURATION" in
     Debug|Release)
         ;;
     *)
-        echo "Usage: $0 [aarch64-apple-ios-sim|aarch64-apple-ios] [Debug|Release]" >&2
+        echo "Usage: $0 [aarch64-apple-ios-sim|x86_64-apple-ios|aarch64-apple-ios] [Debug|Release]" >&2
         exit 2
         ;;
 esac
@@ -96,6 +96,11 @@ if [ ! -d "$TOUCHHLE_BOOST_ROOT/boost" ]; then
 fi
 
 case "$TARGET" in
+    x86_64-apple-ios)
+        SDKROOT=$(xcrun --sdk iphonesimulator --show-sdk-path)
+        CARGO_TARGET_X86_64_APPLE_IOS_RUSTFLAGS="$IOS_LINK_ARGS"
+        export SDKROOT CARGO_TARGET_X86_64_APPLE_IOS_RUSTFLAGS
+        ;;
     aarch64-apple-ios-sim)
         SDKROOT=$(xcrun --sdk iphonesimulator --show-sdk-path)
         CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS="$IOS_LINK_ARGS"
@@ -109,6 +114,19 @@ case "$TARGET" in
 esac
 
 export CARGO_TARGET_DIR TOUCHHLE_BOOST_ROOT
+
+# This repository's Dynarmic submodule lacks the changes the iOS JIT needs
+# (MAP_JIT memory with separate writable and executable views, and so on).
+# Build HyperHLE's core from a patched copy, so the submodule the other
+# platforms build from stays untouched. Another core brings its own Dynarmic.
+if [ "$CORE_REPO" = "$REPO" ]; then
+    TOUCHHLE_DYNARMIC_DIR=$(sh "$ROOT/scripts/patched-source.sh" \
+        "$REPO/vendor/dynarmic" "$ROOT/patches/dynarmic-ios-jit.patch" \
+        "$REPO/build/dynarmic-ios-src")
+    export TOUCHHLE_DYNARMIC_DIR
+else
+    unset TOUCHHLE_DYNARMIC_DIR
+fi
 export CMAKE_TOOLCHAIN_FILE CMAKE_GENERATOR CMAKE DEVELOPER_DIR IPHONEOS_DEPLOYMENT_TARGET
 export CFLAGS CXXFLAGS
 
