@@ -425,5 +425,8 @@ com.gameloft.BackStab: --zero-memory-on-alloc
 fi.twomenandadog.zombiecatchers: --ignore-main-runloop-stop --device-family=iphone-4
 
 # Pixel Gun 3D (Unity 4.5, Mono): checks its version online at startup, and
-# its Mono heap outgrows the 3GS profile.
-zombiegun3d.YLQ9477Q2U: --device-family=iphone-4s --memory-limit=512 --allow-network-access
+# its Mono heap outgrows the 3GS profile. --present-mode=direct keeps it on the
+# GPU present path; without it the mode falls back to readback (a per-frame
+# GPU->CPU copy) that drops the game to a few FPS and freezes the window on
+# resume from background.
+zombiegun3d.YLQ9477Q2U: --present-mode=direct --device-family=iphone-4s --memory-limit=512 --allow-network-access

@@ -1002,10 +1002,14 @@ private struct LibraryView: View {
             }
         }
         .touchHLEOnChange(of: scenePhase) { newPhase in
-            if newPhase == .active {
-                library.reload()
-                jitEnabled = touchhle_ios_jit_available()
-            }
+            // Only refresh the library when it is actually on screen. While a
+            // game runs the emulator owns the main thread and the window, so
+            // calling into the core here (or reloading) on resume can race it.
+            guard newPhase == .active,
+                  !library.isLaunching,
+                  !library.isImporting else { return }
+            library.reload()
+            jitEnabled = touchhle_ios_jit_available()
         }
     }
 

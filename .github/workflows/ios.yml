@@ -8,8 +8,8 @@ on:
     branches: [ "main" ]
   workflow_dispatch:
     inputs:
-      full_optimization:
-        description: "Full optimization (fat LTO, one codegen unit): slowest build, a few percent faster emulation"
+      quick_build:
+        description: "Quick build (thin LTO, 16 codegen units): builds faster but the emulator runs slower. Leave off for full-speed downloads."
         type: boolean
         default: false
 
@@ -69,10 +69,11 @@ jobs:
           } >> "$GITHUB_ENV"
 
       # Cargo.toml's release profile is fat LTO with one codegen unit: the best
-      # code, but the final crate then compiles on a single thread and nothing
-      # can be cached. Everyday builds use thin LTO and 16 units instead.
+      # code for a JIT/emulator, but the final crate compiles on a single
+      # thread. That is the default so every download runs at full speed. A
+      # manual "quick_build" run trades emulation speed for a faster build.
       - name: Choose the build profile
-        if: ${{ !inputs.full_optimization }}
+        if: ${{ inputs.quick_build }}
         run: |
           {
             echo "CARGO_PROFILE_RELEASE_LTO=thin"
