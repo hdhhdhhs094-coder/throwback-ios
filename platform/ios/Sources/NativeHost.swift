@@ -1,6 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
+import Foundation
 
 // MARK: - iOS 15 compatibility
 //
@@ -367,6 +368,18 @@ private final class GameLibrary: ObservableObject {
                 launchOrientation: launchOrientation
             ) { [weak self] in
                 guard let self else { return }
+                // Present mode = how the finished frame reaches the screen.
+                // "Automatic" lets the core decide; "Direct" is the fast GPU
+                // path; "Compatible" (readback) copies each frame through RAM
+                // and rescues games that otherwise boot to a black screen while
+                // their audio plays. This is a global default read from the
+                // settings; a per-game --present-mode in the options file still
+                // overrides it.
+                switch UserDefaults.standard.integer(forKey: "presentMode") {
+                case 1: setenv("TOUCHHLE_PRESENT_MODE", "direct", 1)
+                case 2: setenv("TOUCHHLE_PRESENT_MODE", "readback", 1)
+                default: setenv("TOUCHHLE_PRESENT_MODE", "auto", 1)
+                }
                 let result = EmulatorCore.withRunning(core) {
                     game.url.path.withCString { path in
                         touchhle_ios_launch_game(
@@ -1292,6 +1305,7 @@ private struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage("scaleHack") private var scaleHack = 1
     @AppStorage("orientation") private var orientation = 0
+    @AppStorage("presentMode") private var presentMode = 0
     @AppStorage("networkAccess") private var networkAccess = false
     @AppStorage("analogTilt") private var analogTilt = true
     @AppStorage("defaultCore") private var defaultCoreRaw = ""
@@ -1335,7 +1349,7 @@ private struct SettingsView: View {
                                 }
                             }
                         }
-                        ClassicGroup(title: "Display") {
+                        ClassicGroup(title: "Display", footer: "Display Mode: if a game plays sound but shows a black screen, switch it to Compatible.") {
                             ClassicChoiceRow(title: "Resolution Scale", selection: $scaleHack,
                                 choices: [("Off", 1), ("2×", 2), ("3×", 3), ("4×", 4)])
                             Divider()
@@ -1344,6 +1358,9 @@ private struct SettingsView: View {
                                           ("Portrait", OrientationSetting.portrait),
                                           ("Landscape Left", OrientationSetting.landscapeLeft),
                                           ("Landscape Right", OrientationSetting.landscapeRight)])
+                            Divider()
+                            ClassicChoiceRow(title: "Display Mode", selection: $presentMode,
+                                choices: [("Automatic", 0), ("Direct", 1), ("Compatible", 2)])
                         }
                         ClassicGroup(title: "Permissions", footer: "Lets every game use the internet. Some games also get it from their own built-in settings.") {
                             Toggle("Network Access", isOn: $networkAccess)
