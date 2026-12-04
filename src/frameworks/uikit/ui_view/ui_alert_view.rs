@@ -654,7 +654,31 @@ pub const CLASSES: ClassExports = objc_classes! {
     if btn_strings.is_empty() { btn_strings.push("OK".into()); }
 
     let btn_refs: Vec<&str> = btn_strings.iter().map(|s| s.as_str()).collect();
-    let clicked = window::show_alert_dialog(env, &title_str, &message_str, &btn_refs);
+
+    // On iOS the SDL2 system message box runs a *nested, blocking* modal on
+    // the same thread that drives the guest's run loop, so any alert the game
+    // puts up — most commonly a "Rate this app" / "Please update" prompt shown
+    // once the menu loads — hangs the whole app: the box appears but the guest
+    // never runs again, so nothing responds. Real `-[UIAlertView show]` is
+    // asynchronous, so on iOS we match that: do not open the blocking dialog,
+    // and instead resolve the alert to its dismissive (cancel) button right
+    // away. The delegate callbacks fired by `dismissWithClickedButtonIndex:`
+    // below carry the guest on exactly as if the user had tapped that button —
+    // for a rate/nag prompt that is the "Later"/"No thanks" choice, which is
+    // what we want. Desktop keeps the real tappable dialog.
+    #[cfg(target_os = "ios")]
+    let clicked: i32 = {
+        let _ = (&message_str, &btn_refs);
+        log!(
+            "UIAlertView show: resolving without the blocking iOS dialog \
+             (title={:?}, {} button(s)); dismissing so the guest keeps running",
+            title_str,
+            btn_count,
+        );
+        -1
+    };
+    #[cfg(not(target_os = "ios"))]
+    let clicked: i32 = window::show_alert_dialog(env, &title_str, &message_str, &btn_refs);
 
     let dismiss_index = if clicked >= 0 && (clicked as NSUInteger) < btn_count {
         clicked as NSInteger

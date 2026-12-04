@@ -805,7 +805,7 @@ private struct LibraryView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
 
-    @AppStorage("scaleHack") private var scaleHack = 3
+    @AppStorage("scaleHack") private var scaleHack = 1
     @AppStorage("orientation") private var orientation = 0
     @AppStorage("networkAccess") private var networkAccess = false
     @AppStorage("analogTilt") private var analogTilt = true
@@ -1290,7 +1290,7 @@ private struct GameRow: View {
 
 private struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
-    @AppStorage("scaleHack") private var scaleHack = 3
+    @AppStorage("scaleHack") private var scaleHack = 1
     @AppStorage("orientation") private var orientation = 0
     @AppStorage("networkAccess") private var networkAccess = false
     @AppStorage("analogTilt") private var analogTilt = true

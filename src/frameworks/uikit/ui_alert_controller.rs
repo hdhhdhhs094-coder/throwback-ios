@@ -319,6 +319,30 @@ pub const CLASSES: ClassExports = objc_classes! {
         ns_string::to_rust_string(env, message).into_owned()
     };
 
+    // On iOS the SDL2 message box blocks the guest's run-loop thread, so an
+    // alert controller presented from a game (e.g. a "Rate this app" prompt)
+    // hangs the whole app. Real presentation is asynchronous, so on iOS do not
+    // open the blocking dialog: resolve to the Cancel action (appended last
+    // above) when there is one, else the first action, and run its handler
+    // below so the guest carries on as if the user had tapped it. Desktop
+    // keeps the real tappable dialog.
+    #[cfg(target_os = "ios")]
+    let clicked: i32 = {
+        let _ = (&title_str, &message_str, &ordered_titles);
+        let idx = if cancel_action != nil {
+            ordered_actions.len().saturating_sub(1)
+        } else {
+            0
+        };
+        log!(
+            "UIAlertController: resolving without the blocking iOS dialog \
+             (title={:?}); dismissing with action index {} so the guest keeps running",
+            title_str,
+            idx,
+        );
+        idx as i32
+    };
+    #[cfg(not(target_os = "ios"))]
     let clicked = window::show_alert_dialog(
         env,
         &title_str,
